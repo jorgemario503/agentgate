@@ -837,6 +837,11 @@ class DeepInfraRunner:
         self._usage_sink = None
         # Optional per-agent tool scope; None keeps the existing approval ladder.
         self._tool_policy = None
+        # Whether this AgentDB can exclude managed-guidance records from injection
+        # by key. Set when the middleware is first used; guidance is omitted when
+        # the exclusion is unavailable, because it could otherwise reach the model
+        # through recall as well as through its configured selection.
+        self._guidance_filtered: bool | None = None
 
     def set_tool_policy(self, policy) -> None:
         """Install (or clear) a scoped ToolPolicy for this runner.
@@ -888,6 +893,13 @@ class DeepInfraRunner:
         self._agentdb = db
         self._agentdb_middleware = AgentDBMiddleware(
             db=db, agent_id=platform.agent_id, capabilities=CAPABILITIES
+        )
+        # Applied at construction, before any turn is rendered: the exclusion has
+        # to be in place when prepare_turn_async builds the memory block, not after
+        # it has already rendered one.
+        from core.context.managed_guidance import exclude_guidance_from_injection
+        self._guidance_filtered = exclude_guidance_from_injection(
+            self._agentdb_middleware
         )
         self._agentdb_api.bind(self._agentdb_middleware)
 
@@ -1072,16 +1084,34 @@ class DeepInfraRunner:
             select_unique = getattr(self._agentdb, "select_unique", None)
             if select_unique is None:
                 return ""
+            # Without the key-based exclusion, an instruction could reach the model
+            # through recall as well as through this selection, so the feature is
+            # omitted rather than delivered twice.
+            if self._guidance_filtered is not True:
+                return ""
 
-            # The binding belongs to the *work item*, not to the process. A shared
-            # bot handles sessions for several repositories, so a process-wide
-            # binding would send one repository's instruction to all of them.
-            # `managed_guidance_binding_for` compares the session's own work item
-            # against the configured one and returns None for anything else.
-            work_repo, work_task = self._work_item(thread_id, workspace_path, store_base)
-            binding = _c.managed_guidance_binding_for(work_repo, work_task)
+            # The binding is the host's, and it must match exactly.
+            #
+            # There is no authoritative per-session repository binding on this
+            # runtime path: the host supplies the scratch workspace (what tools are
+            # bound to) and the ADDITIONAL_DIRS registry (what the agent may reach),
+            # and neither says which repository *this* work item is for. Deriving it
+            # from a path mentioned in conversation history is not a binding — the
+            # model or the user can name any path, including one for a repository
+            # the guidance was never configured for.
+            #
+            # So the configured binding is treated as the runner's active work item,
+            # and guidance flows only when the task also matches it. This is the
+            # dedicated-worker posture: the process serves one repository and one
+            # task, and anything it cannot bind is omitted (see
+            # `managed_guidance_unavailable_reason`).
+            binding = _c.managed_guidance_binding_for(
+                getattr(_c, "AGENTGATE_MANAGED_GUIDANCE_REPOSITORY", "") or None,
+                getattr(_c, "AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE", "") or None,
+            )
             if binding is None:
                 return ""
+            work_repo, work_task = binding
 
             scope = ResolvedScope(
                 repository_id=work_repo,
@@ -1101,38 +1131,6 @@ class DeepInfraRunner:
         except Exception:
             # Guidance is optional: never cost a turn.
             return ""
-
-    def _work_item(
-        self, thread_id: str, workspace_path: str, store_base: str,
-    ) -> tuple[str | None, str | None]:
-        """The (repository, task_type) this session is a work item *for*.
-
-        V1 is a dedicated worker: the process is configured to serve one repository
-        and one task, and a session is that work item when the repository it has
-        evidence for matches. The repository comes from the same evidence the repo
-        map uses — paths the session's own turns named — never the operator
-        registry and never the scratch workspace basename, which is ``workspace``
-        and names nothing.
-
-        A session working in a different repository returns that repository, so the
-        binding lookup declines it: a shared bot must not send komper's instruction
-        to a session working somewhere else. A session with no resolved repository
-        returns ``(None, ...)``, which declines too.
-        """
-        from core.context.repo_map import find_repo_root
-
-        try:
-            candidates = self._repo_candidates(thread_id, workspace_path, store_base) or []
-            root = find_repo_root(workspace_path, candidates=candidates)
-        except Exception:
-            return (None, None)
-
-        repository = getattr(root, "name", None) or None
-        # The task is the one this worker is configured for; a session in the right
-        # repository is that work item. There is no taxonomy in V1.
-        import core.config as _c
-        task = getattr(_c, "AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE", "") or None
-        return (repository, task)
 
     def _paths_named_in_history(
         self, thread_id: str, store_base: str, limit: int = 40,
@@ -1218,15 +1216,6 @@ class DeepInfraRunner:
                         m["content"] for m in _messages
                         if m.get("role") in ("system", "user") and m["content"] != prompt
                     ]
-                    # Managed guidance reaches the model through exactly one path:
-                    # its configured selection. Records in that namespace are
-                    # dropped from recalled memory unconditionally — before the
-                    # selection is even resolved — so a withdrawn, ambiguous or
-                    # out-of-scope instruction cannot arrive through recall in its
-                    # place. Gating this on the selection would reintroduce exactly
-                    # that path.
-                    from core.context.managed_guidance import strip_guidance_record_lines
-                    _memory_parts = strip_guidance_record_lines(_memory_parts)
 
                 _managed_text = self._managed_guidance_text(
                     thread_id, workspace_path, platform.session_store.base,

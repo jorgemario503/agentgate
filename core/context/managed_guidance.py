@@ -206,65 +206,71 @@ def is_guidance_key(key: str) -> bool:
     """True for a key in the managed-guidance namespace."""
     return isinstance(key, str) and key.startswith(GUIDANCE_KEY_PREFIX)
 
+#: Substring matched against a record's *key* to exclude it from injection.
+#: AgentDB's existing pattern has the same shape (``/directory_tracking/``).
+_GUIDANCE_EXCLUSION_PATTERN = "/guidance/"
 
-def strip_guidance_record_lines(parts: "list[str]") -> "list[str]":
-    """Remove managed-guidance records from recalled memory, whole.
 
-    Generic recall renders each record as a bullet followed by its value, and a
-    value may span several lines::
+def guidance_filtering_available(middleware: Any) -> bool:
+    """Whether this AgentDB middleware can exclude records from injection by key."""
+    return hasattr(middleware, "_INJECTION_EXCLUDED_KEY_PATTERNS")
 
-        - memory/note/komper: deploy checklist covers index usage
-        - memory/guidance/komper/bug-fix: Verify the upgrade path.
-          Then run the migration twice.
 
-    Dropping only the line bearing the key leaves the continuation lines behind —
-    the instruction is still partly delivered. This removes the **entire record**:
-    from the matching bullet until the next bullet begins.
+def exclude_guidance_from_injection(middleware: Any) -> bool:
+    """Stop generic recall from rendering managed-guidance records.
 
-    The exclusion is unconditional and runs before any selection is resolved, so a
-    withdrawn, ambiguous or out-of-scope instruction cannot arrive through recall in
-    place of the configured path. Ordinary memories in the same block are preserved.
+    Applied to the middleware instance, so it affects this process only.
+
+    Filtering on the *structured record key*, before the value is rendered, is what
+    makes this reliable. A rendered block is text: a value may legitimately contain
+    Markdown bullets, and any line-based filter has to guess where one record ends
+    and the next begins — ``- Rollback: revert the migration`` reads exactly like the
+    start of a new record, which truncated the managed instruction and leaked the
+    rest of it.
+
+    AgentDB already excludes operational records from injection this way
+    (``_INJECTION_EXCLUDED_KEY_PATTERNS``, matched against ``record.key``). Extending
+    it means the whole record is dropped before rendering, so no part of a managed
+    instruction can reach the prompt through recall, and ordinary records — before
+    or after it in the block — render exactly as usual.
+
+    Returns ``True`` when the exclusion is in place, ``False`` when the installed
+    AgentDB exposes no such surface, in which case the caller must not assume
+    guidance is filtered.
     """
-    kept: list[str] = []
-    for part in parts or []:
-        if not isinstance(part, str):
-            kept.append(part)
-            continue
-
-        survivors: list[str] = []
-        skipping = False
-        for line in part.splitlines():
-            key = _record_key_of(line)
-            if key is not None:
-                # A new record begins here; decide about it and what follows.
-                skipping = is_guidance_key(key)
-                if skipping:
-                    continue
-            elif skipping:
-                # Continuation of a managed record: part of it, so drop it.
-                continue
-            survivors.append(line)
-
-        remaining = "\n".join(survivors).strip()
-        if remaining:
-            kept.append(remaining)
-    return kept
+    patterns = getattr(middleware, "_INJECTION_EXCLUDED_KEY_PATTERNS", None)
+    if patterns is None:
+        return False
+    if _GUIDANCE_EXCLUSION_PATTERN in patterns or GUIDANCE_KEY_PREFIX in patterns:
+        return True
+    try:
+        middleware._INJECTION_EXCLUDED_KEY_PATTERNS = tuple(patterns) + (
+            _GUIDANCE_EXCLUSION_PATTERN,
+        )
+    except Exception:
+        return False
+    return True
 
 
-def _record_key_of(line: str) -> "Optional[str]":
-    """The record key a rendered recall line introduces, or ``None``.
+def managed_guidance_unavailable_reason(
+    *, configured: bool, filtered: "bool | None", has_select_unique: bool,
+) -> "str | None":
+    """Why guidance cannot be delivered here, or ``None`` when it can.
 
-    A rendered record begins with ``- <key>:``. Prose, bullets without a colon, and
-    continuation lines yield ``None``, so ordinary text is never mistaken for a
-    record boundary.
+    Recorded so a runtime path where the feature is silently unavailable can be
+    reported rather than guessed at. Each reason names a distinct condition:
+
+    * ``"not configured"``        — no selection is configured on this process
+    * ``"no select_unique"``      — AgentDB older than 0.9.0
+    * ``"no key exclusion"``      — the installed AgentDB cannot exclude records
+      from injection by key, so an instruction could reach the model through
+      recall as well as through its configured selection
+    * ``"scope unresolved"``      — the runner has no binding for its work item
     """
-    stripped = line.lstrip()
-    if not stripped.startswith("- "):
-        return None
-    head, sep, _ = stripped[2:].partition(":")
-    if not sep:
-        return None
-    head = head.strip()
-    if not head or " " in head:
-        return None
-    return head
+    if not configured:
+        return "not configured"
+    if not has_select_unique:
+        return "no select_unique"
+    if filtered is not True:
+        return "no key exclusion"
+    return None
