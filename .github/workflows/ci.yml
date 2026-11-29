@@ -53,7 +53,20 @@ jobs:
           if not hasattr(AgentDB, "select_unique"):
               sys.exit(
                   f"agentdatabase {v} lacks AgentDB.select_unique(), which managed "
-                  "guidance requires — bump requirements.txt to >=0.9.0"
+                  "guidance requires — bump requirements.txt to >=0.10.0"
+              )
+
+          # Exact key-prefix exclusion from injection (0.10.0+). Without it a managed
+          # record could reach the model through recall as well as through its
+          # selection, so the feature declines to deliver.
+          import inspect
+          from agentdb.adapters.middleware import AgentDBMiddleware
+          if "exclude_key_prefixes" not in inspect.signature(
+              AgentDBMiddleware.__init__
+          ).parameters:
+              sys.exit(
+                  f"agentdatabase {v} lacks AgentDBMiddleware(exclude_key_prefixes), "
+                  "which managed guidance requires — bump requirements.txt to >=0.10.0"
               )
 
           from agentdb.adapters.middleware import AgentDBMiddleware

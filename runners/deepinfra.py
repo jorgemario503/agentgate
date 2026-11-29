@@ -61,6 +61,23 @@ def _cfg_tool_compression_enabled() -> bool:
     return bool(_c.TOOL_COMPRESSION_ENABLED)
 
 
+def _mentions_managed_record(block: str) -> bool:
+    """True when a rendered recall block references a managed-guidance record.
+
+    Last-resort check for the case where the middleware cannot exclude records from
+    injection by key. It looks for the namespace on a rendered record line, so an
+    ordinary key that merely contains the word "guidance" is not matched.
+    """
+    from core.context.managed_guidance import GUIDANCE_KEY_PREFIX
+
+    if not isinstance(block, str) or GUIDANCE_KEY_PREFIX not in block:
+        return False
+    return any(
+        line.strip().startswith(f"- {GUIDANCE_KEY_PREFIX}")
+        for line in block.splitlines()
+    )
+
+
 def _skills_context():
     """Build the shared skills context from config (OFF by default).
 
@@ -891,16 +908,27 @@ class DeepInfraRunner:
             ) from e
         self._agent_id = platform.agent_id
         self._agentdb = db
+        from core.context.managed_guidance import (
+            guidance_exclusion_prefixes, install_guidance_exclusion,
+        )
+
+        # The exclusion is passed at construction, not applied afterwards: it has to
+        # be in place when prepare_turn_async renders the memory block, not after a
+        # turn has already rendered one.
+        #
+        # The option is only passed when this agentdb supports it, so an older
+        # install constructs the middleware exactly as before rather than raising.
+        from core.context.managed_guidance import guidance_filtering_available
+        _kwargs = {}
+        if guidance_filtering_available(AgentDBMiddleware):
+            _kwargs["exclude_key_prefixes"] = guidance_exclusion_prefixes()
         self._agentdb_middleware = AgentDBMiddleware(
-            db=db, agent_id=platform.agent_id, capabilities=CAPABILITIES
+            db=db, agent_id=platform.agent_id, capabilities=CAPABILITIES, **_kwargs
         )
-        # Applied at construction, before any turn is rendered: the exclusion has
-        # to be in place when prepare_turn_async builds the memory block, not after
-        # it has already rendered one.
-        from core.context.managed_guidance import exclude_guidance_from_injection
-        self._guidance_filtered = exclude_guidance_from_injection(
-            self._agentdb_middleware
-        )
+        # Recorded so the runner declines to deliver guidance when the exclusion did
+        # not take effect — an instruction that could arrive through recall as well
+        # as through its selection would be delivered twice.
+        self._guidance_filtered = install_guidance_exclusion(self._agentdb_middleware)
         self._agentdb_api.bind(self._agentdb_middleware)
 
     # --- AgentDB shared surfaces (see core/agentdb.py) -------------------
@@ -1243,6 +1271,16 @@ class DeepInfraRunner:
                         m["content"] for m in _messages
                         if m.get("role") in ("system", "user") and m["content"] != prompt
                     ]
+                    if self._guidance_filtered is not True and _memory_parts:
+                        # The middleware cannot exclude managed records from
+                        # injection, so recalled memory could carry an instruction
+                        # that should only ever arrive through its selection — and
+                        # could carry it on a turn where its scope does not apply.
+                        # The affected block is omitted rather than risked.
+                        _memory_parts = [
+                            p for p in _memory_parts
+                            if not _mentions_managed_record(p)
+                        ]
 
                 _managed_text = self._managed_guidance_text(
                     thread_id, workspace_path, platform.session_store.base,

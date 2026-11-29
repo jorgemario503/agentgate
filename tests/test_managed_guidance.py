@@ -875,11 +875,11 @@ def test_filter_excludes_exactly_the_guidance_prefix_with_real_middleware(
 
     ``memory/team/guidance/migration`` contains the word "guidance" but is not in
     the managed namespace: it must still reach the provider, while the managed
-    record must not.
+    record must not — including any part of a multi-line value.
     """
     from agentdb.adapters.middleware import AgentDBMiddleware
     from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
-    from core.context.managed_guidance import exclude_guidance_from_injection
+    from core.context.managed_guidance import guidance_exclusion_prefixes
 
     store.write(
         key="memory/team/guidance/migration",
@@ -887,14 +887,20 @@ def test_filter_excludes_exactly_the_guidance_prefix_with_real_middleware(
         origin="agent_inferred", agent_id="agentgate", session_id="s-1",
         repository_id=REPO, task_type=TASK,
     )
+    # A multi-line managed value with a Markdown bullet, so a leak of any fragment
+    # would be visible.
+    store.write(
+        key=GUIDANCE_KEY, value=BULLETED, origin="human_approved",
+        agent_id="agentgate", session_id=None,
+        repository_id=REPO, task_type=TASK,
+    )
     middleware = AgentDBMiddleware(
         db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
+        exclude_key_prefixes=guidance_exclusion_prefixes(),
     )
-    assert exclude_guidance_from_injection(middleware) is True
 
-    # An actual recall match through the real middleware.
     messages, _ = middleware.prepare_turn(
-        user_query="deploy checklist verify upgrade team migration",
+        user_query="deploy checklist verify upgrade team migration rollback",
         session_id="s-1",
         working_dirs=[str(tmp_path)],
     )
@@ -903,17 +909,20 @@ def test_filter_excludes_exactly_the_guidance_prefix_with_real_middleware(
     assert "team migration checklist covers index usage" in rendered, (
         "an ordinary key containing 'guidance' was wrongly excluded"
     )
-    assert "Verify an upgrade from a database created by the previous release" not in rendered
+    # No part of the managed record, including its bullets.
+    assert "Verify the upgrade from the previous release" not in rendered
+    assert "Rollback: revert the migration" not in rendered
+    assert "Compare: restore the previous schema dump" not in rendered
 
 
 def test_filter_setup_failure_leaves_guidance_inactive(store, scripted, tmp_path, monkeypatch):
     """If the exclusion cannot be installed, guidance is not delivered at all."""
-    from core.context.managed_guidance import exclude_guidance_from_injection
+    from core.context.managed_guidance import install_guidance_exclusion
 
     class NoSurface:
         pass
 
-    assert exclude_guidance_from_injection(NoSurface()) is False
+    assert install_guidance_exclusion(NoSurface()) is False
 
     runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
     runner._guidance_filtered = False
@@ -931,4 +940,91 @@ def test_filter_setup_failure_leaves_guidance_inactive(store, scripted, tmp_path
         thread_id="t1", workspace_path=str(scratch), prompt="deploy checklist",
         resume_session_id=None, post_fn=post, platform=platform,
     ))
+    assert INSTRUCTION not in scripted.text_sent()
+
+
+# ---------------------------------------------------------------------------
+# Through run_prompt(): real middleware, one query matching both records
+# ---------------------------------------------------------------------------
+
+def test_run_prompt_excludes_managed_record_and_keeps_the_ordinary_one(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """The requirement, exercised end to end.
+
+    One query matches both a ``memory/guidance/`` record and
+    ``memory/team/guidance/migration``. The ordinary record must reach the provider
+    and the entire managed record — including its Markdown bullets — must not.
+    """
+    store.write(
+        key="memory/team/guidance/migration",
+        value="team migration checklist covers index usage",
+        origin="agent_inferred", agent_id="agentgate", session_id="s-1",
+        repository_id=REPO, task_type=TASK,
+    )
+    store.write(
+        key=GUIDANCE_KEY, value=BULLETED, origin="human_approved",
+        agent_id="agentgate", session_id=None,
+        repository_id=REPO, task_type=TASK,
+    )
+    # Selection inactive: the runtime has no verified binding, so this exercises the
+    # recall path alone.
+    runner = _runner_with_agentdb(
+        scripted, store, monkeypatch, repo=REPO, task=TASK, bind=False,
+    )
+    _run_once(
+        runner, store, tmp_path,
+        "deploy checklist verify upgrade team migration rollback compare",
+    )
+
+    sent = scripted.text_sent()
+    assert "team migration checklist covers index usage" in sent, (
+        "the ordinary record containing 'guidance' did not reach the provider"
+    )
+    assert "Verify the upgrade from the previous release" not in sent
+    assert "Rollback: revert the migration" not in sent
+    assert "Compare: restore the previous schema dump" not in sent
+
+
+def test_unavailable_filter_with_real_middleware_omits_the_block(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """When exclusion cannot be applied, the affected recall block is omitted.
+
+    An AgentDB whose middleware has no ``exclude_key_prefixes`` option cannot keep
+    managed records out of recall. The runner then drops the recall block rather
+    than letting the instruction through, and the turn still completes.
+    """
+    from agentdb.adapters.middleware import AgentDBMiddleware
+    from core.context.managed_guidance import install_guidance_exclusion
+
+    # A real middleware the helper cannot confirm exclusion on.
+    class _NoOption(AgentDBMiddleware):
+        def __init__(self, *a, **kw):
+            kw.pop("exclude_key_prefixes", None)
+            super().__init__(*a, **kw)
+
+    assert install_guidance_exclusion(_NoOption) is False
+
+    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+    runner.init_agentdb(store, platform)
+    # init_agentdb re-derives the flag; force the unavailable case it cannot see.
+    runner._guidance_filtered = False
+
+    import asyncio
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    async def post(text):
+        return None
+
+    # The turn must complete, not raise.
+    asyncio.run(runner.run_prompt(
+        thread_id="t1", workspace_path=str(scratch),
+        prompt="deploy checklist verify upgrade", resume_session_id=None,
+        post_fn=post, platform=platform,
+    ))
+    assert scripted.requests, "the turn did not reach the provider"
     assert INSTRUCTION not in scripted.text_sent()

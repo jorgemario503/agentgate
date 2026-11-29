@@ -207,83 +207,53 @@ def is_guidance_key(key: str) -> bool:
     return isinstance(key, str) and key.startswith(GUIDANCE_KEY_PREFIX)
 
 def guidance_filtering_available(middleware: Any) -> bool:
-    """Whether this middleware can be asked to exclude keys from injection.
+    """Whether this middleware supports exact key-prefix exclusion.
 
-    Requires the two surfaces the exclusion is built from: the rendering method
-    that turns a retrieval result into the memory block, and the budget field it
-    reads. Both are read-only dependencies; nothing about them is modified.
+    Requires the public ``exclude_key_prefixes`` option added in agentdb 0.10.0. An
+    earlier release offers only the substring list, which cannot express a namespace
+    boundary, so the caller must not assume guidance is filtered.
     """
-    return hasattr(middleware, "_build_memory_context") and hasattr(
-        middleware, "_resolved"
-    )
+    import inspect
+
+    # Accepts a class or an instance, so the capability can be checked before the
+    # middleware is constructed.
+    target = middleware if isinstance(middleware, type) else type(middleware)
+    try:
+        return "exclude_key_prefixes" in inspect.signature(target.__init__).parameters
+    except (TypeError, ValueError):
+        return False
 
 
-def exclude_guidance_from_injection(middleware: Any) -> bool:
-    """Stop generic recall from rendering records under ``memory/guidance/``.
+def guidance_exclusion_prefixes() -> "tuple[str, ...]":
+    """The key prefixes generic recall must not render."""
+    return (GUIDANCE_KEY_PREFIX,)
 
-    Applied to the middleware instance, so it affects this process only.
 
-    **Exact prefix, not substring.** AgentDB's own exclusion list
-    (``_INJECTION_EXCLUDED_KEY_PATTERNS``) is matched with ``pat in record.key``,
-    which cannot express "starts with": adding ``memory/guidance/`` there would also
-    drop an unrelated key that merely contains the text, and a shorter pattern such
-    as ``/guidance/`` would drop ordinary keys like ``memory/team/guidance/migration``
-    while still not pinning the namespace. So the exclusion is installed as a
-    per-instance wrapper around the renderer, which tests ``record.key`` with
-    :func:`is_guidance_key` — a real prefix check — before delegating.
+def install_guidance_exclusion(middleware: Any) -> bool:
+    """Record that managed records must be excluded from injected context.
 
-    Filtering here, on the structured key and before any value is rendered, is what
-    makes the exclusion reliable. A rendered block is text: a value may legitimately
-    contain Markdown bullets, and any line-based filter has to guess where one
-    record ends and the next begins — ``- Rollback: revert the migration`` reads
-    exactly like the start of a new record, which truncated the managed instruction
-    and leaked the rest of it.
+    A check rather than a mutation: the exclusion is applied when the middleware is
+    *constructed* (``exclude_key_prefixes=guidance_exclusion_prefixes()``), because
+    applying it afterwards would run after a turn had already rendered its memory
+    block. This confirms the option took effect so the runner can decline to deliver
+    guidance when it did not.
 
-    Returns ``True`` when the exclusion is in place, ``False`` when this middleware
-    exposes no such surface, in which case the caller must not assume guidance is
-    filtered.
+    Matching is an exact prefix — ``memory/guidance/`` — not a substring, so an
+    ordinary key such as ``memory/team/guidance/migration`` is unaffected. A whole
+    record is dropped before its value is rendered, so no part of a multi-line value,
+    including a Markdown bullet inside one, can reach the prompt.
+
+    Returns ``True`` when the exclusion is in place.
     """
     if not guidance_filtering_available(middleware):
         return False
-    if getattr(middleware, "_guidance_exclusion_installed", False):
-        return True
-
-    original = middleware._build_memory_context
-
-    def _render_without_guidance(retrieval: Any) -> str:
-        records = getattr(retrieval, "records", None)
-        if not records:
-            return original(retrieval)
-        kept = [r for r in records if not is_guidance_key(getattr(r, "key", ""))]
-        if len(kept) == len(records):
-            return original(retrieval)
-        # Render with the guidance records removed; everything else — ordering,
-        # budget packing, headings — is the middleware's own behaviour.
-        filtered = _copy_without(retrieval, kept)
-        return original(filtered)
-
+    configured = getattr(middleware, "excluded_key_prefixes", None)
+    if configured is None:
+        return False
     try:
-        middleware._build_memory_context = _render_without_guidance
-        middleware._guidance_exclusion_installed = True
+        return GUIDANCE_KEY_PREFIX in tuple(configured())
     except Exception:
         return False
-    return True
-
-
-def _copy_without(retrieval: Any, records: "list[Any]") -> Any:
-    """A shallow copy of a RetrievalResult carrying only ``records``.
-
-    Avoids mutating the caller's result, which is also returned to the host for
-    inspection.
-    """
-    import copy as _copy
-
-    try:
-        clone = _copy.copy(retrieval)
-        clone.records = records
-        return clone
-    except Exception:
-        return retrieval
 
 
 def managed_guidance_unavailable_reason(

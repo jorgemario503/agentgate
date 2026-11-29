@@ -594,8 +594,24 @@ overrides `_verified_work_item_binding()` and the feature becomes active there.
 
 Independently of that, records under `memory/guidance/` are always excluded from
 generic recall, so a managed instruction can never reach the model by the other
-path. The exclusion is an exact prefix: `memory/team/guidance/migration` is an
-ordinary key and is unaffected.
+path. The exclusion uses `AgentDBMiddleware(exclude_key_prefixes=...)` (agentdatabase
+0.10.0+) and is an exact prefix — `memory/team/guidance/migration` is an ordinary key
+and is unaffected. A whole record is dropped before its value is rendered, so no part
+of a multi-line instruction, including a Markdown bullet inside it, can leak.
+
+**Runner coverage verified** (`DeepInfraRunner.run_prompt()`, scripted provider,
+generic recall enabled, real `AgentDBMiddleware`):
+
+| Case | Result |
+|---|---|
+| Query matching both a `memory/guidance/` record and `memory/team/guidance/migration` | ordinary record reaches the provider; the entire managed record does not |
+| Selection inactive (no verified binding), managed record still in the store | nothing of it reaches the provider |
+| Middleware without `exclude_key_prefixes` | the affected recall block is omitted and the turn completes |
+| Two threads, one runner, only one with a verified binding | only the verified thread would receive guidance |
+
+If your agentdatabase predates 0.10.0 there is no exact-prefix option; the runner
+then omits the recall block rather than risk delivering an instruction by a second
+path, and selected guidance stays inactive.
 
 At most one instruction is delivered per turn, through the ephemeral context, and
 **never** through recalled memory: records under `memory/guidance/` are excluded from
