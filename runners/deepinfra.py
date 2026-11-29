@@ -61,23 +61,6 @@ def _cfg_tool_compression_enabled() -> bool:
     return bool(_c.TOOL_COMPRESSION_ENABLED)
 
 
-def _mentions_managed_record(block: str) -> bool:
-    """True when a rendered recall block references a managed-guidance record.
-
-    Last-resort check for the case where the middleware cannot exclude records from
-    injection by key. It looks for the namespace on a rendered record line, so an
-    ordinary key that merely contains the word "guidance" is not matched.
-    """
-    from core.context.managed_guidance import GUIDANCE_KEY_PREFIX
-
-    if not isinstance(block, str) or GUIDANCE_KEY_PREFIX not in block:
-        return False
-    return any(
-        line.strip().startswith(f"- {GUIDANCE_KEY_PREFIX}")
-        for line in block.splitlines()
-    )
-
-
 def _skills_context():
     """Build the shared skills context from config (OFF by default).
 
@@ -993,7 +976,13 @@ class DeepInfraRunner:
             state=state,
             history_path=str(history_store.directory / f"{thread_id}.json"),
             workspace_path=workspace_path,
-            agentdb_middleware=self._agentdb_middleware,
+            # The system prompt also injects AgentDB memory (build_agentdb_block).
+            # Same rule as the per-turn path: if the managed-guidance exclusion is
+            # not confirmed active, AgentDB recall is not injected at all, so an
+            # instruction cannot reach the model by a route nobody configured.
+            agentdb_middleware=(
+                self._agentdb_middleware if self._guidance_filtered is True else None
+            ),
             session_id=thread_id,
             skills_manifest=skills_ctx.manifest,
         )
@@ -1258,7 +1247,14 @@ class DeepInfraRunner:
                 # boundary-only asset is injected on the turn that opens the
                 # session, not on every turn inside it.
                 _memory_parts = None
-                if self._agentdb_middleware is not None:
+                # AgentDB recall is skipped entirely when the managed-guidance
+                # exclusion is not confirmed active. Without it a recalled block
+                # could carry an instruction that must only arrive through its
+                # selection, and could carry it on a turn whose scope does not
+                # apply. Skipping the whole recall path is honest: the turn
+                # completes with no recalled memory rather than with memory that
+                # may contain guidance by the wrong route.
+                if self._agentdb_middleware is not None and self._guidance_filtered is True:
                     # Entries whose directory is gone would otherwise be
                     # re-injected as "session directories" every turn.
                     prune_session_directories(self._agentdb_middleware, thread_id)
@@ -1271,17 +1267,6 @@ class DeepInfraRunner:
                         m["content"] for m in _messages
                         if m.get("role") in ("system", "user") and m["content"] != prompt
                     ]
-                    if self._guidance_filtered is not True and _memory_parts:
-                        # The middleware cannot exclude managed records from
-                        # injection, so recalled memory could carry an instruction
-                        # that should only ever arrive through its selection — and
-                        # could carry it on a turn where its scope does not apply.
-                        # The affected block is omitted rather than risked.
-                        _memory_parts = [
-                            p for p in _memory_parts
-                            if not _mentions_managed_record(p)
-                        ]
-
                 _managed_text = self._managed_guidance_text(
                     thread_id, workspace_path, platform.session_store.base,
                 )

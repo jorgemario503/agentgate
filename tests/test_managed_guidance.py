@@ -986,32 +986,54 @@ def test_run_prompt_excludes_managed_record_and_keeps_the_ordinary_one(
     assert "Compare: restore the previous schema dump" not in sent
 
 
-def test_unavailable_filter_with_real_middleware_omits_the_block(
+def test_unconfirmed_exclusion_skips_agentdb_recall_entirely(
     store, scripted, tmp_path, monkeypatch,
 ):
-    """When exclusion cannot be applied, the affected recall block is omitted.
+    """When the exclusion is not confirmed active, AgentDB recall is not injected.
 
-    An AgentDB whose middleware has no ``exclude_key_prefixes`` option cannot keep
-    managed records out of recall. The runner then drops the recall block rather
-    than letting the instruction through, and the turn still completes.
+    The runner's middleware is built **without** ``exclude_key_prefixes``, which is
+    what an AgentDB too old to support it would give. The query is verified to match
+    the managed record first — otherwise "no recall block" would prove nothing — and
+    the provider must then receive the user turn with no recall and no guidance.
     """
     from agentdb.adapters.middleware import AgentDBMiddleware
-    from core.context.managed_guidance import install_guidance_exclusion
+    from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
 
-    # A real middleware the helper cannot confirm exclusion on.
-    class _NoOption(AgentDBMiddleware):
-        def __init__(self, *a, **kw):
-            kw.pop("exclude_key_prefixes", None)
-            super().__init__(*a, **kw)
+    # 1. The query matches the managed record, through middleware with no exclusion.
+    unfiltered = AgentDBMiddleware(
+        db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
+    )
+    messages, result = unfiltered.prepare_turn(
+        user_query="deploy checklist verify upgrade",
+        session_id="s-1", working_dirs=[str(tmp_path)],
+    )
+    assert any(r.key == GUIDANCE_KEY for r in result.records), (
+        "the query does not match the managed record; the assertion below would be vacuous"
+    )
+    assert INSTRUCTION in "\n".join(m["content"] for m in messages), (
+        "the managed record did not render without exclusion"
+    )
 
-    assert install_guidance_exclusion(_NoOption) is False
-
+    # 2. The runner, built as an AgentDB without the option would leave it.
     runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
     platform = _platform(tmp_path, store)
     runner._agentdb = store
     runner.init_agentdb(store, platform)
-    # init_agentdb re-derives the flag; force the unavailable case it cannot see.
     runner._guidance_filtered = False
+
+    # Rebuild the middleware without the option, as an older AgentDB would.
+    runner._agentdb_middleware = AgentDBMiddleware(
+        db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
+    )
+    plain = AgentDBMiddleware(db=store, agent_id="agentgate",
+                              capabilities=SERVERLESS_CAPABILITIES)
+    _, plain_result = plain.prepare_turn(
+        user_query="deploy checklist verify upgrade", session_id="t1",
+        working_dirs=[str(tmp_path)],
+    )
+    assert any(r.key == GUIDANCE_KEY for r in plain_result.records), (
+        "the rebuilt middleware does not surface the managed record"
+    )
 
     import asyncio
     scratch = tmp_path / "scratch"
@@ -1020,11 +1042,16 @@ def test_unavailable_filter_with_real_middleware_omits_the_block(
     async def post(text):
         return None
 
-    # The turn must complete, not raise.
     asyncio.run(runner.run_prompt(
         thread_id="t1", workspace_path=str(scratch),
         prompt="deploy checklist verify upgrade", resume_session_id=None,
         post_fn=post, platform=platform,
     ))
+
     assert scripted.requests, "the turn did not reach the provider"
-    assert INSTRUCTION not in scripted.text_sent()
+    sent = scripted.text_sent()
+    assert "deploy checklist verify upgrade" in sent, "the user turn did not reach the provider"
+    assert "Background context from previous sessions" not in sent, (
+        "AgentDB recall was injected despite unconfirmed exclusion"
+    )
+    assert INSTRUCTION not in sent

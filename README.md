@@ -606,12 +606,14 @@ generic recall enabled, real `AgentDBMiddleware`):
 |---|---|
 | Query matching both a `memory/guidance/` record and `memory/team/guidance/migration` | ordinary record reaches the provider; the entire managed record does not |
 | Selection inactive (no verified binding), managed record still in the store | nothing of it reaches the provider |
-| Middleware without `exclude_key_prefixes` | the affected recall block is omitted and the turn completes |
+| Middleware without `exclude_key_prefixes` | **no AgentDB recall is injected at all** — neither the per-turn context nor the system-prompt memory block — and the turn completes |
 | Two threads, one runner, only one with a verified binding | only the verified thread would receive guidance |
 
-If your agentdatabase predates 0.10.0 there is no exact-prefix option; the runner
-then omits the recall block rather than risk delivering an instruction by a second
-path, and selected guidance stays inactive.
+If your agentdatabase predates 0.10.0 there is no exact-prefix option. The runner
+then skips AgentDB recall entirely rather than risk delivering an instruction by a
+second path: the turn completes with no recalled memory, and selected guidance stays
+inactive. This is deliberate — a missing exclusion is not recoverable by inspecting
+rendered text, so the safe move is to inject no recall rather than guess.
 
 At most one instruction is delivered per turn, through the ephemeral context, and
 **never** through recalled memory: records under `memory/guidance/` are excluded from
