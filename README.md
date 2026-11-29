@@ -582,10 +582,20 @@ AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE=bug_fix
 AGENTGATE_MANAGED_GUIDANCE_AGENT_ID=agentgate
 ```
 
-**The binding is per work item, not per process.** V1 is a dedicated worker: it
-serves the one repository and task named above, and a session working in a different
-repository receives **no** guidance — even on a bot that handles several
-repositories. A session with no resolved repository receives none either.
+**Selected guidance is currently inactive on the open-model runtime.** The feature
+delivers only when the host can establish the *current work item's* repository and
+task, and this runtime cannot: the workspace path is a scratch directory and
+`ADDITIONAL_DIRS` is a registry of what the agent may reach, neither of which says
+what this thread is working on. A process-wide setting is not a substitute, because a
+shared bot serves several threads. The configuration above is therefore accepted but
+not delivered; `managed_guidance_unavailable_reason(...)` reports
+`"no verified work item binding"`. A runtime path with a real per-session binding
+overrides `_verified_work_item_binding()` and the feature becomes active there.
+
+Independently of that, records under `memory/guidance/` are always excluded from
+generic recall, so a managed instruction can never reach the model by the other
+path. The exclusion is an exact prefix: `memory/team/guidance/migration` is an
+ordinary key and is unaffected.
 
 At most one instruction is delivered per turn, through the ephemeral context, and
 **never** through recalled memory: records under `memory/guidance/` are excluded from

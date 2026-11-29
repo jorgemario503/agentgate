@@ -206,66 +206,103 @@ def is_guidance_key(key: str) -> bool:
     """True for a key in the managed-guidance namespace."""
     return isinstance(key, str) and key.startswith(GUIDANCE_KEY_PREFIX)
 
-#: Substring matched against a record's *key* to exclude it from injection.
-#: AgentDB's existing pattern has the same shape (``/directory_tracking/``).
-_GUIDANCE_EXCLUSION_PATTERN = "/guidance/"
-
-
 def guidance_filtering_available(middleware: Any) -> bool:
-    """Whether this AgentDB middleware can exclude records from injection by key."""
-    return hasattr(middleware, "_INJECTION_EXCLUDED_KEY_PATTERNS")
+    """Whether this middleware can be asked to exclude keys from injection.
+
+    Requires the two surfaces the exclusion is built from: the rendering method
+    that turns a retrieval result into the memory block, and the budget field it
+    reads. Both are read-only dependencies; nothing about them is modified.
+    """
+    return hasattr(middleware, "_build_memory_context") and hasattr(
+        middleware, "_resolved"
+    )
 
 
 def exclude_guidance_from_injection(middleware: Any) -> bool:
-    """Stop generic recall from rendering managed-guidance records.
+    """Stop generic recall from rendering records under ``memory/guidance/``.
 
     Applied to the middleware instance, so it affects this process only.
 
-    Filtering on the *structured record key*, before the value is rendered, is what
-    makes this reliable. A rendered block is text: a value may legitimately contain
-    Markdown bullets, and any line-based filter has to guess where one record ends
-    and the next begins — ``- Rollback: revert the migration`` reads exactly like the
-    start of a new record, which truncated the managed instruction and leaked the
-    rest of it.
+    **Exact prefix, not substring.** AgentDB's own exclusion list
+    (``_INJECTION_EXCLUDED_KEY_PATTERNS``) is matched with ``pat in record.key``,
+    which cannot express "starts with": adding ``memory/guidance/`` there would also
+    drop an unrelated key that merely contains the text, and a shorter pattern such
+    as ``/guidance/`` would drop ordinary keys like ``memory/team/guidance/migration``
+    while still not pinning the namespace. So the exclusion is installed as a
+    per-instance wrapper around the renderer, which tests ``record.key`` with
+    :func:`is_guidance_key` — a real prefix check — before delegating.
 
-    AgentDB already excludes operational records from injection this way
-    (``_INJECTION_EXCLUDED_KEY_PATTERNS``, matched against ``record.key``). Extending
-    it means the whole record is dropped before rendering, so no part of a managed
-    instruction can reach the prompt through recall, and ordinary records — before
-    or after it in the block — render exactly as usual.
+    Filtering here, on the structured key and before any value is rendered, is what
+    makes the exclusion reliable. A rendered block is text: a value may legitimately
+    contain Markdown bullets, and any line-based filter has to guess where one
+    record ends and the next begins — ``- Rollback: revert the migration`` reads
+    exactly like the start of a new record, which truncated the managed instruction
+    and leaked the rest of it.
 
-    Returns ``True`` when the exclusion is in place, ``False`` when the installed
-    AgentDB exposes no such surface, in which case the caller must not assume
-    guidance is filtered.
+    Returns ``True`` when the exclusion is in place, ``False`` when this middleware
+    exposes no such surface, in which case the caller must not assume guidance is
+    filtered.
     """
-    patterns = getattr(middleware, "_INJECTION_EXCLUDED_KEY_PATTERNS", None)
-    if patterns is None:
+    if not guidance_filtering_available(middleware):
         return False
-    if _GUIDANCE_EXCLUSION_PATTERN in patterns or GUIDANCE_KEY_PREFIX in patterns:
+    if getattr(middleware, "_guidance_exclusion_installed", False):
         return True
+
+    original = middleware._build_memory_context
+
+    def _render_without_guidance(retrieval: Any) -> str:
+        records = getattr(retrieval, "records", None)
+        if not records:
+            return original(retrieval)
+        kept = [r for r in records if not is_guidance_key(getattr(r, "key", ""))]
+        if len(kept) == len(records):
+            return original(retrieval)
+        # Render with the guidance records removed; everything else — ordering,
+        # budget packing, headings — is the middleware's own behaviour.
+        filtered = _copy_without(retrieval, kept)
+        return original(filtered)
+
     try:
-        middleware._INJECTION_EXCLUDED_KEY_PATTERNS = tuple(patterns) + (
-            _GUIDANCE_EXCLUSION_PATTERN,
-        )
+        middleware._build_memory_context = _render_without_guidance
+        middleware._guidance_exclusion_installed = True
     except Exception:
         return False
     return True
 
 
+def _copy_without(retrieval: Any, records: "list[Any]") -> Any:
+    """A shallow copy of a RetrievalResult carrying only ``records``.
+
+    Avoids mutating the caller's result, which is also returned to the host for
+    inspection.
+    """
+    import copy as _copy
+
+    try:
+        clone = _copy.copy(retrieval)
+        clone.records = records
+        return clone
+    except Exception:
+        return retrieval
+
+
 def managed_guidance_unavailable_reason(
-    *, configured: bool, filtered: "bool | None", has_select_unique: bool,
+    *, configured: bool, filtered: "bool | None", bound: bool,
+    has_select_unique: bool = True,
 ) -> "str | None":
-    """Why guidance cannot be delivered here, or ``None`` when it can.
+    """Why selected guidance cannot be delivered here, or ``None`` when it can.
 
-    Recorded so a runtime path where the feature is silently unavailable can be
-    reported rather than guessed at. Each reason names a distinct condition:
+    Reported so a runtime path where the feature is inactive can be stated rather
+    than guessed at. Each reason names a distinct condition, checked in order:
 
-    * ``"not configured"``        — no selection is configured on this process
-    * ``"no select_unique"``      — AgentDB older than 0.9.0
-    * ``"no key exclusion"``      — the installed AgentDB cannot exclude records
-      from injection by key, so an instruction could reach the model through
-      recall as well as through its configured selection
-    * ``"scope unresolved"``      — the runner has no binding for its work item
+    * ``"not configured"``    — no selection is configured on this process
+    * ``"no select_unique"``  — AgentDB older than 0.9.0
+    * ``"no key exclusion"``  — the middleware cannot exclude records from
+      injection, so an instruction could reach the model through recall as well as
+      through its configured selection
+    * ``"no verified work item binding"`` — the host cannot establish which
+      repository and task the current work item is for. **This is the state on the
+      open-model runtime path.**
     """
     if not configured:
         return "not configured"
@@ -273,4 +310,6 @@ def managed_guidance_unavailable_reason(
         return "no select_unique"
     if filtered is not True:
         return "no key exclusion"
+    if not bound:
+        return "no verified work item binding"
     return None

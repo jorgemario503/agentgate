@@ -446,20 +446,39 @@ def _platform(tmp_path, store):
     return PlatformConfig(session_store=SessionStore(base=str(base)), agent_id="agentgate")
 
 
-def _runner_with_agentdb(scripted, store, monkeypatch, *, repo, task, key=GUIDANCE_KEY):
-    """A DeepInfraRunner wired to a real AgentDB, as the bots wire it."""
+def _runner_with_agentdb(
+    scripted, store, monkeypatch, *, repo, task, key=GUIDANCE_KEY, bind=True,
+):
+    """A DeepInfraRunner wired to a real AgentDB, as the bots wire it.
+
+    ``bind`` controls the runtime seam. The open-model path has no verified
+    per-thread work-item binding, so it returns None and selected guidance is
+    inactive there. ``bind=True`` overrides the seam to simulate a runtime that
+    does have one — the configuration the feature is built for, and the only way to
+    exercise delivery.
+    """
     import core.config as config
     import runners.deepinfra as di
 
     monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE",
-                        f"{repo}:{task}:{key}")
+                        f"{repo}:{task}:{key}" if task else f"{repo}:bug_fix:{key}")
     monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_REPOSITORY", repo)
-    monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE", task)
+    monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE", task or "")
     monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_AGENT_ID", "agentgate")
     # Generic memory recall must be on, so the exclusion is actually exercised.
     monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
 
     runner = di.DeepInfraRunner(model="test-model")
+    if bind:
+        # A runtime with a verified per-thread binding. The task is the operator's
+        # configured value, so an unset task means no binding either.
+        def _verified(self, thread_id, workspace_path, store_base):
+            if not task:
+                return None
+            return (repo, task)
+        runner._verified_work_item_binding = _verified.__get__(runner, type(runner))
+    else:
+        runner._verified_work_item_binding = lambda *a, **k: None
     return runner
 
 
@@ -739,4 +758,177 @@ def test_guidance_is_omitted_when_key_exclusion_is_unavailable(
     scratch = tmp_path / "scratch"
     scratch.mkdir(exist_ok=True)
     asyncio.run(_drive(runner, platform, "t1", str(scratch), "deploy checklist"))
+    assert INSTRUCTION not in scripted.text_sent()
+
+
+# ---------------------------------------------------------------------------
+# No verified binding on this runtime: selected guidance stays inactive
+# ---------------------------------------------------------------------------
+
+def test_selected_guidance_is_inactive_without_a_verified_binding(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """The open-model path has no verified work-item binding.
+
+    Two threads through the *same* configured runner: one whose runtime could
+    establish the binding, one where it cannot. The unverified thread receives no
+    guidance, even with a selection configured for it.
+    """
+    import asyncio
+
+    runner = _runner_with_agentdb(
+        scripted, store, monkeypatch, repo=REPO, task=TASK, bind=False,
+    )
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+    runner.init_agentdb(store, platform)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    async def post(text):
+        return None
+
+    asyncio.run(runner.run_prompt(
+        thread_id="unbound", workspace_path=str(scratch), prompt="deploy checklist",
+        resume_session_id=None, post_fn=post, platform=platform,
+    ))
+    assert INSTRUCTION not in scripted.text_sent(), (
+        "guidance was delivered without a verified work-item binding"
+    )
+
+
+def test_two_threads_one_runner_only_the_bound_thread_gets_guidance(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """The regression the requirement names.
+
+    One configured runner, two threads. Only the thread whose runtime can verify
+    the work item receives the instruction; the other is silent.
+    """
+    import asyncio
+
+    runner = _runner_with_agentdb(
+        scripted, store, monkeypatch, repo=REPO, task=TASK, bind=True,
+    )
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+    runner.init_agentdb(store, platform)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    async def post(text):
+        return None
+
+    # Thread A: the seam verifies the binding.
+    asyncio.run(runner.run_prompt(
+        thread_id="bound", workspace_path=str(scratch), prompt="deploy checklist",
+        resume_session_id=None, post_fn=post, platform=platform,
+    ))
+    assert scripted.text_sent().count(INSTRUCTION) == 1
+
+    # Thread B: the same runner, but the seam cannot verify a binding for it.
+    runner._verified_work_item_binding = lambda *a, **k: None
+    asyncio.run(runner.run_prompt(
+        thread_id="unbound", workspace_path=str(scratch), prompt="deploy checklist",
+        resume_session_id=None, post_fn=post, platform=platform,
+    ))
+    assert len(scripted.requests) == 2, f"expected two requests, got {len(scripted.requests)}"
+    b = json.dumps(scripted.requests[-1]["messages"])
+    a = json.dumps(scripted.requests[0]["messages"])
+    assert "Repository guidance for this task" not in b, (
+        f"unbound thread received guidance; A had={INSTRUCTION in a} B has={INSTRUCTION in b}"
+    )
+
+
+def test_unavailable_reason_names_the_missing_binding():
+    from core.context.managed_guidance import managed_guidance_unavailable_reason
+
+    assert managed_guidance_unavailable_reason(
+        configured=True, filtered=True, bound=False,
+    ) == "no verified work item binding"
+    assert managed_guidance_unavailable_reason(
+        configured=True, filtered=True, bound=True,
+    ) is None
+
+
+# ---------------------------------------------------------------------------
+# Exact prefix: memory/guidance/ only, not a substring
+# ---------------------------------------------------------------------------
+
+def test_the_exclusion_is_an_exact_prefix_not_a_substring():
+    from core.context.managed_guidance import is_guidance_key
+
+    # Managed namespace.
+    assert is_guidance_key("memory/guidance/komper/bug-fix")
+    assert is_guidance_key("memory/guidance/a")
+    # Ordinary keys that contain the same text elsewhere must survive.
+    assert not is_guidance_key("memory/team/guidance/migration")
+    assert not is_guidance_key("xmemory/guidance/y")
+    assert not is_guidance_key("memory/guidance")          # no trailing slash
+    assert not is_guidance_key("memory/guidance-notes/x")
+
+
+def test_filter_excludes_exactly_the_guidance_prefix_with_real_middleware(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """A real middleware, an actual recall match, and an ordinary look-alike key.
+
+    ``memory/team/guidance/migration`` contains the word "guidance" but is not in
+    the managed namespace: it must still reach the provider, while the managed
+    record must not.
+    """
+    from agentdb.adapters.middleware import AgentDBMiddleware
+    from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
+    from core.context.managed_guidance import exclude_guidance_from_injection
+
+    store.write(
+        key="memory/team/guidance/migration",
+        value="team migration checklist covers index usage",
+        origin="agent_inferred", agent_id="agentgate", session_id="s-1",
+        repository_id=REPO, task_type=TASK,
+    )
+    middleware = AgentDBMiddleware(
+        db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
+    )
+    assert exclude_guidance_from_injection(middleware) is True
+
+    # An actual recall match through the real middleware.
+    messages, _ = middleware.prepare_turn(
+        user_query="deploy checklist verify upgrade team migration",
+        session_id="s-1",
+        working_dirs=[str(tmp_path)],
+    )
+    rendered = "\n".join(m["content"] for m in messages)
+
+    assert "team migration checklist covers index usage" in rendered, (
+        "an ordinary key containing 'guidance' was wrongly excluded"
+    )
+    assert "Verify an upgrade from a database created by the previous release" not in rendered
+
+
+def test_filter_setup_failure_leaves_guidance_inactive(store, scripted, tmp_path, monkeypatch):
+    """If the exclusion cannot be installed, guidance is not delivered at all."""
+    from core.context.managed_guidance import exclude_guidance_from_injection
+
+    class NoSurface:
+        pass
+
+    assert exclude_guidance_from_injection(NoSurface()) is False
+
+    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
+    runner._guidance_filtered = False
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+
+    import asyncio
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    async def post(text):
+        return None
+
+    asyncio.run(runner.run_prompt(
+        thread_id="t1", workspace_path=str(scratch), prompt="deploy checklist",
+        resume_session_id=None, post_fn=post, platform=platform,
+    ))
     assert INSTRUCTION not in scripted.text_sent()

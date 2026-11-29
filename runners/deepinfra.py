@@ -1090,24 +1090,22 @@ class DeepInfraRunner:
             if self._guidance_filtered is not True:
                 return ""
 
-            # The binding is the host's, and it must match exactly.
+            # Requirement: deliver selected guidance only when the host can
+            # establish the current work item's repository and task.
             #
-            # There is no authoritative per-session repository binding on this
-            # runtime path: the host supplies the scratch workspace (what tools are
-            # bound to) and the ADDITIONAL_DIRS registry (what the agent may reach),
-            # and neither says which repository *this* work item is for. Deriving it
-            # from a path mentioned in conversation history is not a binding — the
-            # model or the user can name any path, including one for a repository
-            # the guidance was never configured for.
+            # This runtime cannot. The host supplies the scratch workspace path
+            # (what `build_tools` binds tool cwds to) and the ADDITIONAL_DIRS
+            # registry; neither says which repository *this* work item is for. A
+            # process-wide configured binding is not that either: it would send one
+            # repository's instruction to every thread on a shared bot.
             #
-            # So the configured binding is treated as the runner's active work item,
-            # and guidance flows only when the task also matches it. This is the
-            # dedicated-worker posture: the process serves one repository and one
-            # task, and anything it cannot bind is omitted (see
-            # `managed_guidance_unavailable_reason`).
-            binding = _c.managed_guidance_binding_for(
-                getattr(_c, "AGENTGATE_MANAGED_GUIDANCE_REPOSITORY", "") or None,
-                getattr(_c, "AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE", "") or None,
+            # So selected guidance is inactive here, deliberately and visibly,
+            # rather than approximated. `_verified_work_item_binding()` is the seam a
+            # runtime with a real per-session binding overrides; until one exists,
+            # nothing is delivered. The recall exclusion below still applies, so a
+            # managed record cannot arrive by the other path either.
+            binding = self._verified_work_item_binding(
+                thread_id, workspace_path, store_base,
             )
             if binding is None:
                 return ""
@@ -1131,6 +1129,35 @@ class DeepInfraRunner:
         except Exception:
             # Guidance is optional: never cost a turn.
             return ""
+
+    def _verified_work_item_binding(
+        self, thread_id: str, workspace_path: str, store_base: str,
+    ) -> tuple[str, str] | None:
+        """The verified (repository, task_type) for this thread, or ``None``.
+
+        **Returns None on this runtime, and that is the intended behaviour.**
+
+        Managing guidance needs the host to establish which repository and task the
+        *current work item* is for. Nothing in the open-model runtime path does:
+
+        * ``workspace_path`` is a scratch directory
+          (``agent-sessions/<platform>/<thread>/workspace``), which every tool is
+          bound to but which names no repository;
+        * ``ADDITIONAL_DIRS`` is the operator's registry of everything the agent may
+          reach, not what this thread is working on;
+        * a path mentioned in conversation history is not a binding — the model or
+          the user can name any path;
+        * a process-wide configured value is not a binding either, because a shared
+          bot serves several threads.
+
+        Overriding this in a runtime that *does* have a per-session binding is the
+        intended extension point: return the verified pair and selected guidance
+        becomes active, still gated on an exact match and on ``select_unique``.
+
+        ``managed_guidance_unavailable_reason(filtered=..., bound=False)`` reports
+        this state.
+        """
+        return None
 
     def _paths_named_in_history(
         self, thread_id: str, store_base: str, limit: int = 40,
