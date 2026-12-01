@@ -561,14 +561,16 @@ opt-in live model probes and how to run them safely, see
 > is the single source of truth — every context asset, which backend receives it, and
 > which session event triggers it. The sections below expand it.
 
-## Managed repository guidance (opt-in, OFF by default)
+## Maintainer-managed guidance (opt-in, OFF by default)
 
-A maintainer can publish **one short instruction** that reaches the agent only on a
-task it applies to — for example "when fixing a SQLite migration, verify an upgrade
-from a database created by the previous release".
+**One short instruction for a specific decision.** A maintainer publishes it as an
+ordinary AgentDB record and points the host at its key:
 
-The instruction is an ordinary AgentDB record. **You** state the binding; nothing is
-inferred:
+> When fixing a SQLite migration, verify an upgrade from a database created by the
+> previous release.
+
+That is the whole asset: one instruction, applied to one kind of decision. It is not a
+knowledge base, not distilled guidance, and not a search index.
 
 ```env
 # The record a maintainer published, with repository_id and task_type set on it.
@@ -582,74 +584,55 @@ AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE=bug_fix
 AGENTGATE_MANAGED_GUIDANCE_AGENT_ID=agentgate
 ```
 
-**Selected guidance is currently inactive on the open-model runtime.** The feature
-delivers only when the host can establish the *current work item's* repository and
-task, and this runtime cannot: the workspace path is a scratch directory and
-`ADDITIONAL_DIRS` is a registry of what the agent may reach, neither of which says
-what this thread is working on. A process-wide setting is not a substitute, because a
-shared bot serves several threads. The configuration above is therefore accepted but
-not delivered; `managed_guidance_unavailable_reason(...)` reports
-`"no verified work item binding"`.
+### Selected guidance is inactive
 
-**Activating it later.** The seam is `DeepInfraRunner._verified_work_item_binding()`.
-Override it on a runtime that can supply a *per-thread* answer and the feature becomes
-live, with no other change. A binding only counts as verified if it:
+Delivery requires the **current logical work item's** verified repository and task,
+supplied from trusted host state before each request. The open-model runtime cannot
+supply it: the workspace path is a scratch directory, `ADDITIONAL_DIRS` is a registry
+of what the agent may reach, neither says what this thread is working on, conversation
+history is user- or model-controlled, and a process-wide setting cannot serve a shared
+bot. The configuration above is accepted but **not delivered**;
+`managed_guidance_unavailable_reason(...)` reports `"no verified work item binding"`.
 
-1. is derived from trusted runtime state, not from the prompt or from conversation
-   history — a path either can name is not evidence;
-2. identifies **this thread's** work item, not a process-wide default, so one shared
-   bot cannot serve guidance configured for another repository;
-3. is available before the turn's context is assembled, so the lookup can gate
-   delivery;
-4. is re-derived on every request, so a repository switch or a withdrawn record takes
-   effect on the next turn.
+Activation needs a real workflow that provides that binding. The seam is
+`DeepInfraRunner._verified_work_item_binding()`, and a binding only counts as verified
+if it:
 
-Until such a binding exists, leave the seam returning `None`. The recall exclusion
-below is independent of it and is already active.
+1. comes from trusted runtime state, not the prompt or conversation history;
+2. identifies **this thread's** work item, not a process-wide default;
+3. is available before the turn's context is assembled, so it can gate delivery;
+4. is re-derived on every request, so a repository switch takes effect next turn.
 
-Independently of that, records under `memory/guidance/` are always excluded from
-generic recall, so a managed instruction can never reach the model by the other
-path. The exclusion uses `AgentDBMiddleware(exclude_key_prefixes=...)` (agentdatabase
-0.10.0+) and is an exact prefix — `memory/team/guidance/migration` is an ordinary key
-and is unaffected. A whole record is dropped before its value is rendered, so no part
-of a multi-line instruction, including a Markdown bullet inside it, can leak.
+Until such a workflow exists, leave the seam returning `None`.
 
-**Runner coverage verified** (`DeepInfraRunner.run_prompt()`, scripted provider,
-generic recall enabled, real `AgentDBMiddleware`):
+### Withdrawal is a consequence of the per-request lookup
 
-| Case | Result |
-|---|---|
-| Query matching both a `memory/guidance/` record and `memory/team/guidance/migration` | ordinary record reaches the provider; the entire managed record does not |
-| Selection inactive (no verified binding), managed record still in the store | nothing of it reaches the provider |
-| Middleware without `exclude_key_prefixes` | **no AgentDB recall is injected at all** — neither the per-turn context nor the system-prompt memory block — and the turn completes |
-| Two threads, one runner, only one with a verified binding | only the verified thread would receive guidance |
+There is no separate withdrawal mechanism. Each request resolves the configured key
+through `AgentDB.select_unique()` (agentdatabase 0.10.0), which returns the sole live,
+readable record for that key or nothing. So a maintainer withdrawing guidance by
+deleting or re-scoping the record is observed on the **next request** — no cache to
+invalidate, no notification to send. The same lookup reports a missing record, an
+ambiguous key (a repeated `write()` leaves live siblings), and a record the caller may
+not read, all as "no guidance".
 
-If your agentdatabase predates 0.10.0 there is no exact-prefix option. The runner
-then skips AgentDB recall entirely rather than risk delivering an instruction by a
-second path: the turn completes with no recalled memory, and selected guidance stays
-inactive. This is deliberate — a missing exclusion is not recoverable by inspecting
-rendered text, so the safe move is to inject no recall rather than guess.
+### Recall exclusion is separate, and DeepInfra-specific
 
-At most one instruction is delivered per turn, through the ephemeral context, and
-**never** through recalled memory: records under `memory/guidance/` are excluded from
-generic recall unconditionally, so a withdrawn or out-of-scope instruction cannot
-arrive by that path instead.
+Independently of selected guidance, records under `memory/guidance/` are excluded from
+**generic recall** so an instruction cannot reach the model by a route nobody
+configured. This is active today and does not depend on the activation seam above.
 
-Guidance is omitted when the scope is unresolved, the record is missing or
-unreadable, the key resolves to more than one live record, the record's own scope no
-longer matches, or the maintainer withdraws it. A turn without guidance is normal.
+Two caveats worth stating plainly:
 
-**Restart required for the binding.** These are process environment read at import.
-Everything else — the record's content, its scope, whether it still exists — is
-resolved every turn, so a maintainer withdrawing or replacing the *record* takes
-effect on the next turn without a restart.
+* **DeepInfra only.** `runners/deepinfra.py` passes
+  `exclude_key_prefixes=["memory/guidance/"]` when it builds its middleware. The
+  Local and Fireworks runners do not, so on those runners a guidance record is still
+  eligible for generic recall.
+* If the installed agentdatabase cannot exclude records by key, the DeepInfra runner
+  skips AgentDB recall entirely rather than risk a second delivery path, and lets the
+  turn complete.
 
-**Requires `agentdatabase>=0.9.0`** for `AgentDB.select_unique()`. On an older
-install the feature omits itself rather than falling back to `read()`, which returns
-an arbitrary sibling when a repeat write has left several records under one key.
-
-Give each published instruction an unambiguous key: a repeated `write()` leaves
-sibling records under the same key, which reads as ambiguous and sends nothing.
+The exclusion is an exact prefix: `memory/team/guidance/migration` is an ordinary key
+and is unaffected.
 
 ## Repo map and `ADDITIONAL_DIRS`
 
