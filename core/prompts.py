@@ -211,6 +211,46 @@ def _load_messages(history_path: str) -> tuple[list[dict], bool]:
     return [m for m in data if isinstance(m, dict)], False
 
 
+#: How a compaction handoff begins in a retained transcript. Written by the
+#: runners when they compact history, so it is a structural marker rather than a
+#: guess at wording.
+COMPACTION_SUMMARY_MARKER = "[Summary of"
+
+
+def is_compaction_handoff(message: dict) -> bool:
+    """True when this message is a compaction handoff retained in the transcript.
+
+    Recognised by the marker the runners emit, not by comparing text: two sessions
+    can produce handoffs that read alike, and this question is only "does the
+    current transcript already carry one", which is structural.
+    """
+    if not isinstance(message, dict):
+        return False
+    if message.get("role") != "user":
+        return False
+    content = message.get("content")
+    return isinstance(content, str) and content.lstrip().startswith(COMPACTION_SUMMARY_MARKER)
+
+
+def retained_handoff(messages: list[dict]) -> str:
+    """The handoff already present in the transcript, or "".
+
+    A resume must not re-supply what the conversation can already see. When this
+    returns text, the resume block describes the session without replaying the
+    handoff a second time.
+    """
+    for message in _turn_groups(messages)[:1]:
+        for entry in message:
+            if is_compaction_handoff(entry):
+                return str(entry.get("content", "")).strip()
+    # A compacted transcript puts the handoff first; scan the whole list as a
+    # fallback so an unusual ordering does not cause a silent duplicate.
+    for message in messages:
+        if is_compaction_handoff(message):
+            return str(message.get("content", "")).strip()
+    return ""
+
+
 def _turn_groups(messages: list[dict]) -> list[list[dict]]:
     """Group into turns, each starting at a user message.
 
@@ -292,9 +332,26 @@ def build_resume_block(
         header.append(f"(The history file {note})")
         return "\n".join(header)
 
-    digest = [_render_turn(t) for t in turns[-last_turns:]]
+    # A handoff already retained in the transcript is state the conversation can
+    # see. Replaying it here delivers the same objective, decisions and next step a
+    # second time, which is the duplicate this block exists to avoid.
+    handoff = retained_handoff(messages)
+    replay_turns = [
+        t for t in turns
+        if not any(is_compaction_handoff(m) for m in t)
+    ]
+
+    if handoff:
+        # One short line, not a paragraph: the pointer must cost less than the
+        # handoff it replaces, or deduplication would be a net loss on short ones.
+        header.append("### Session state\nA compaction handoff is already in the retained turns; not repeated here.")
+
+    digest = [_render_turn(t) for t in replay_turns[-last_turns:]]
     rendered = "\n\n".join(d for d in digest if d)
     if not rendered:
+        if handoff:
+            # The handoff is the state; nothing else worth replaying.
+            return "\n".join(header)
         # Turns exist but none carried visible text (e.g. only tool output).
         header.append(f"(The history file {_HISTORY_NONE})")
         return "\n".join(header)
