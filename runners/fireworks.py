@@ -1041,8 +1041,16 @@ class FireworksRunner:
             agent_id = self._agent_id
 
             def on_compact(summary: str) -> None:
+                # Persist the handover text. ``checkpoint()`` used to be called
+                # first, as a tombstone marking that a session had compacted; it was
+                # removed in agentdb 0.8.0 because nothing read it and it rendered as
+                # content-free noise. It is gone from this call site too.
+                #
+                # Deliberately one operation, not two: the previous version shared a
+                # single ``try`` with the removed call, so its AttributeError meant
+                # the summary was never written — a missing method silently disabled
+                # persistence instead of reporting it.
                 try:
-                    db.checkpoint(agent_id=agent_id, session_id=thread_id)
                     db.write_compaction_summary(
                         agent_id=agent_id, session_id=thread_id, summary=summary
                     )
