@@ -28,6 +28,9 @@ REPO = "komper"
 
 TASK = "bug_fix"
 GUIDANCE_KEY = "memory/guidance/komper/bug-fix"
+#: A second guidance record, so tests that need a different value do not leave a
+#: sibling under GUIDANCE_KEY (which would read as ambiguous and send nothing).
+BULLET_KEY = "memory/guidance/komper/bug-fix-bulleted"
 INSTRUCTION = "Verify an upgrade from a database created by the previous release."
 
 
@@ -413,39 +416,6 @@ def test_guidance_coexists_with_generic_memory_recall(store, scripted):
     assert sent.count(INSTRUCTION) == 1, "managed guidance did not arrive exactly once"
 
 
-def test_recalled_memory_is_stripped_of_the_managed_record(store):
-    """A managed record recovered by generic recall is removed before injection.
-
-    The record is a normal governed record, so `retrieve()` can return it. The
-    guarantee is not that it is unretrievable — it is that it does not *reach the
-    model* by that second path. The runner strips it from recalled memory before
-    assembling the turn.
-    """
-    from core.context.managed_guidance import strip_guidance_record_lines
-
-    hits = store.retrieve("Verify upgrade database previous release",
-                          agent_id="agentgate", limit=20)
-    recalled = [r for r in hits.records if r.key == GUIDANCE_KEY]
-    assert recalled, "expected generic recall to surface the managed record"
-
-    # Recall renders records as "- key: value"; the namespace is dropped wholesale.
-    rendered = f"- {GUIDANCE_KEY}: {INSTRUCTION}"
-    assert strip_guidance_record_lines([rendered]) == []
-
-
-def test_stripping_keeps_other_recalled_records(store):
-    from core.context.managed_guidance import strip_guidance_record_lines
-
-    block = (
-        "- memory/note/komper: the deploy checklist covers index usage\n"
-        f"- {GUIDANCE_KEY}: {INSTRUCTION}"
-    )
-    kept = strip_guidance_record_lines([block])
-    assert len(kept) == 1
-    assert "deploy checklist" in kept[0]
-    assert GUIDANCE_KEY not in kept[0]
-
-
 def test_an_older_agentdb_omits_guidance_rather_than_guessing(monkeypatch):
     """Without select_unique, the feature is omitted — not degraded to read()."""
     import runners.deepinfra as di
@@ -476,20 +446,39 @@ def _platform(tmp_path, store):
     return PlatformConfig(session_store=SessionStore(base=str(base)), agent_id="agentgate")
 
 
-def _runner_with_agentdb(scripted, store, monkeypatch, *, repo, task):
-    """A DeepInfraRunner wired to a real AgentDB, as the bots wire it."""
+def _runner_with_agentdb(
+    scripted, store, monkeypatch, *, repo, task, key=GUIDANCE_KEY, bind=True,
+):
+    """A DeepInfraRunner wired to a real AgentDB, as the bots wire it.
+
+    ``bind`` controls the runtime seam. The open-model path has no verified
+    per-thread work-item binding, so it returns None and selected guidance is
+    inactive there. ``bind=True`` overrides the seam to simulate a runtime that
+    does have one — the configuration the feature is built for, and the only way to
+    exercise delivery.
+    """
     import core.config as config
     import runners.deepinfra as di
 
     monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE",
-                        f"{repo}:{task}:{GUIDANCE_KEY}")
+                        f"{repo}:{task}:{key}" if task else f"{repo}:bug_fix:{key}")
     monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_REPOSITORY", repo)
-    monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE", task)
+    monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_TASK_TYPE", task or "")
     monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_AGENT_ID", "agentgate")
     # Generic memory recall must be on, so the exclusion is actually exercised.
     monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
 
     runner = di.DeepInfraRunner(model="test-model")
+    if bind:
+        # A runtime with a verified per-thread binding. The task is the operator's
+        # configured value, so an unset task means no binding either.
+        def _verified(self, thread_id, workspace_path, store_base):
+            if not task:
+                return None
+            return (repo, task)
+        runner._verified_work_item_binding = _verified.__get__(runner, type(runner))
+    else:
+        runner._verified_work_item_binding = lambda *a, **k: None
     return runner
 
 
@@ -569,8 +558,8 @@ def test_run_prompt_keeps_guidance_out_of_recall_even_when_not_selected(
 ):
     """The namespace is excluded from recall regardless of the binding.
 
-    With the binding unresolved, no instruction is selected — but the record must
-    still not arrive through generic recall.
+    With the task unset no instruction is selected — but the record must still not
+    arrive through generic recall, so nothing of it appears in the request.
     """
     runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=None)
     _run_once(runner, store, tmp_path, "Verify upgrade database previous release")
@@ -578,69 +567,117 @@ def test_run_prompt_keeps_guidance_out_of_recall_even_when_not_selected(
 
 
 # ---------------------------------------------------------------------------
-# Work-item binding: one bot, several repositories
+# Scope comes from the host binding, never from conversation history
 # ---------------------------------------------------------------------------
 
-def test_the_same_bot_does_not_send_guidance_to_another_repository(
+def test_history_mentioning_the_repository_does_not_establish_scope(
     store, scripted, tmp_path, monkeypatch,
 ):
-    """Finding 1: the binding is per work item, not per process.
+    """A path in conversation history is not a binding.
 
-    The process is configured for komper:bug_fix. A session working in another
-    repository on the same bot must receive nothing.
+    Guards the property rather than reproducing a defect: the previous head also
+    declined here, but for the accidental reason that the task type was unset. This
+    test states the rule directly, so a future change that reintroduces
+    history-derived scope fails it.
+
+    The session's saved history names the configured repository. That is evidence
+    the guidance *could* apply, not proof this work item is that repository — and
+    with the task unset the runner has no binding, so nothing is sent.
     """
-    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
+    import json
 
-    # A session in a different repository.
-    _run_once(runner, store, tmp_path, "deploy checklist", thread_id="other", repo="another-repo")
+    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=None)
+
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+    runner.init_agentdb(store, platform)
+
+    history = platform.session_store.base + "/deepinfra_history"
+    import os
+    os.makedirs(history, exist_ok=True)
+    with open(f"{history}/t1.json", "w") as f:
+        json.dump([
+            {"role": "system", "content": "SYS"},
+            {"role": "user", "content": f"let's work on /Users/jm/Documents/github/{REPO}"},
+            {"role": "assistant", "content": "ok"},
+        ], f)
+
+    workspace = tmp_path / "scratch"
+    workspace.mkdir(exist_ok=True)          # not a repository
+    import asyncio
+    asyncio.run(_drive(runner, platform, "t1", str(workspace), "deploy checklist"))
+
     assert INSTRUCTION not in scripted.text_sent(), (
-        "the configured repository's instruction reached a different repository"
+        "a repository named in history was treated as the work-item binding"
     )
 
-    # The same bot, the matching work item, still gets it once.
-    _run_once(runner, store, tmp_path, "deploy checklist", thread_id="komper")
-    assert scripted.text_sent().count(INSTRUCTION) == 1
+
+def test_a_conflicting_binding_omits_guidance(store, scripted, tmp_path, monkeypatch):
+    """A record whose own scope conflicts with the binding yields nothing.
+
+    The binding names the work item; the record must agree with it. A record
+    published for another repository cannot be delivered just because the operator
+    pointed the mapping at it.
+    """
+    store.write(
+        key=GUIDANCE_KEY, value=INSTRUCTION, origin="human_approved",
+        agent_id="agentgate", session_id=None,
+        repository_id="another-repo", task_type=TASK,      # not the bound repo
+    )
+    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
+    _run_once(runner, store, tmp_path, "deploy checklist")
+    assert INSTRUCTION not in scripted.text_sent()
 
 
-def test_a_session_with_no_resolved_repository_gets_nothing(
+def test_a_session_with_no_repository_evidence_still_follows_the_binding(
     store, scripted, tmp_path, monkeypatch,
 ):
-    """No work-item evidence and no configuration means no guidance."""
+    """The configured binding is the worker's active work item.
+
+    A dedicated worker serves one repository and one task. The scratch directory is
+    not a repository, and the binding is what says which work item this is — so a
+    matching request still receives the instruction exactly once.
+    """
     runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
 
     import asyncio
     platform = _platform(tmp_path, store)
     runner._agentdb = store
     runner.init_agentdb(store, platform)
-    bare = tmp_path / "scratch"
-    bare.mkdir(exist_ok=True)          # not a repository
-    asyncio.run(_drive(runner, platform, "t1", str(bare), "deploy checklist"))
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+    asyncio.run(_drive(runner, platform, "t1", str(scratch), "deploy checklist"))
 
-    assert INSTRUCTION not in scripted.text_sent()
+    assert scripted.text_sent().count(INSTRUCTION) == 1
 
 
 # ---------------------------------------------------------------------------
-# Whole-record exclusion: a multi-line instruction must not leak
+# Whole-record exclusion, including Markdown bullets inside a value
 # ---------------------------------------------------------------------------
 
-MULTILINE = (
+BULLETED = (
     "Verify the upgrade from the previous release.\n"
-    "Then run the migration twice.\n"
-    "Finally compare the schemas."
+    "Steps:\n"
+    "- Rollback: revert the migration if it fails\n"
+    "- Compare: restore the previous schema dump"
 )
 
 
-def test_a_multiline_instruction_is_excluded_whole_from_recall(
+def test_a_bulleted_instruction_is_excluded_whole_from_recall(
     store, scripted, tmp_path, monkeypatch,
 ):
-    """Finding 2: continuation lines are part of the record, not loose text.
+    """A Markdown bullet inside a value is part of the record, not a new one.
 
-    A line filter dropped only the bullet bearing the key, leaving the rest of the
-    value in the request. The whole record is excluded now, and an ordinary memory
-    in the same recall result still reaches the provider.
+    A line filter read ``- Rollback: ...`` as the start of a new record, ended the
+    managed record there, and leaked the rest. Excluding on the structured key drops
+    the whole record before rendering, so no bullet of it survives — and an ordinary
+    memory in the same recall result still arrives.
     """
+    # A distinct key: the fixture already published one record under GUIDANCE_KEY,
+    # and a second write there would leave two live siblings — correctly read as
+    # ambiguous, which would make this test pass for the wrong reason.
     store.write(
-        key=GUIDANCE_KEY, value=MULTILINE, origin="human_approved",
+        key=BULLET_KEY, value=BULLETED, origin="human_approved",
         agent_id="agentgate", session_id=None,
         repository_id=REPO, task_type=TASK,
     )
@@ -649,32 +686,372 @@ def test_a_multiline_instruction_is_excluded_whole_from_recall(
         origin="agent_inferred", agent_id="agentgate", session_id="s-1",
         repository_id=REPO, task_type=TASK,
     )
-    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=None)
-    # One query that matches BOTH records, so the exclusion is exercised against a
-    # recall result that also carries an ordinary memory.
-    _run_once(runner, store, tmp_path, "deploy checklist verify upgrade migration")
+    runner = _runner_with_agentdb(
+        scripted, store, monkeypatch, repo=REPO, task=TASK, key=BULLET_KEY,
+    )
+    _run_once(runner, store, tmp_path, "deploy checklist verify upgrade rollback compare")
 
     sent = scripted.text_sent()
-    # No selected guidance (task unset), so the whole instruction must be absent.
-    assert "Then run the migration twice" not in sent, (
-        "a continuation line of the managed instruction leaked into the request"
+    # Delivered exactly once — through the selection. Recall contributes no second
+    # copy, and none of the value's bullets leak independently.
+    assert sent.count("Verify the upgrade from the previous release") == 1, (
+        "the instruction was delivered more than once"
     )
-    assert "Finally compare the schemas" not in sent
-    assert "Verify the upgrade from the previous release" not in sent
-    # The ordinary memory in the same recall result still arrives.
+    assert sent.count("Rollback: revert the migration") == 1
+    assert sent.count("Compare: restore the previous schema dump") == 1
+    # The ordinary memory in the same recall result still reaches the provider.
     assert "deploy checklist covers index usage" in sent
 
 
-def test_multiline_exclusion_keeps_following_records():
-    """A managed record's continuation must not swallow the next record."""
-    from core.context.managed_guidance import strip_guidance_record_lines
-
-    block = (
-        "- memory/guidance/komper/bug-fix: line one\n"
-        "  line two continues\n"
-        "- memory/note/komper: an ordinary memory"
+def test_records_after_a_managed_one_still_reach_the_provider(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """Exclusion must not swallow records that follow the managed one."""
+    # A distinct key: the fixture already published one record under GUIDANCE_KEY,
+    # and a second write there would leave two live siblings — correctly read as
+    # ambiguous, which would make this test pass for the wrong reason.
+    store.write(
+        key=BULLET_KEY, value=BULLETED, origin="human_approved",
+        agent_id="agentgate", session_id=None,
+        repository_id=REPO, task_type=TASK,
     )
-    kept = strip_guidance_record_lines([block])
-    assert len(kept) == 1
-    assert "an ordinary memory" in kept[0]
-    assert "line one" not in kept[0] and "line two" not in kept[0]
+    store.write(
+        key="memory/note/after", value="deploy checklist verify rollback procedure",
+        origin="agent_inferred", agent_id="agentgate", session_id="s-1",
+        repository_id=REPO, task_type=TASK,
+    )
+    runner = _runner_with_agentdb(
+        scripted, store, monkeypatch, repo=REPO, task=TASK, key=BULLET_KEY,
+    )
+    _run_once(runner, store, tmp_path, "deploy checklist verify rollback")
+
+    sent = scripted.text_sent()
+    # The record written *after* the managed one still reaches the provider. (The
+    # managed instruction itself is present exactly once, through its selection —
+    # exclusion from recall is what the other test asserts.)
+    assert "deploy checklist verify rollback procedure" in sent
+    assert sent.count("Rollback: revert the migration") == 1, (
+        "the managed record's bullet either leaked a second time or was lost"
+    )
+
+
+def test_guidance_is_omitted_when_key_exclusion_is_unavailable(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """Without a key-based exclusion the feature is omitted, not delivered twice.
+
+    Guards the ordering requirement as well: the exclusion is applied when the
+    middleware is built. Applying it inside the turn would run after
+    ``prepare_turn_async`` had already rendered the memory block, which is the bug
+    this whole mechanism exists to prevent.
+
+    An AgentDB that cannot filter records from injection by key would let the
+    instruction arrive through recall as well as through its selection, so the
+    runner declines rather than risk a second path.
+    """
+    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
+    runner._guidance_filtered = False
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+
+    import asyncio
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+    asyncio.run(_drive(runner, platform, "t1", str(scratch), "deploy checklist"))
+    assert INSTRUCTION not in scripted.text_sent()
+
+
+# ---------------------------------------------------------------------------
+# No verified binding on this runtime: selected guidance stays inactive
+# ---------------------------------------------------------------------------
+
+def test_selected_guidance_is_inactive_without_a_verified_binding(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """The open-model path has no verified work-item binding.
+
+    Two threads through the *same* configured runner: one whose runtime could
+    establish the binding, one where it cannot. The unverified thread receives no
+    guidance, even with a selection configured for it.
+    """
+    import asyncio
+
+    runner = _runner_with_agentdb(
+        scripted, store, monkeypatch, repo=REPO, task=TASK, bind=False,
+    )
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+    runner.init_agentdb(store, platform)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    async def post(text):
+        return None
+
+    asyncio.run(runner.run_prompt(
+        thread_id="unbound", workspace_path=str(scratch), prompt="deploy checklist",
+        resume_session_id=None, post_fn=post, platform=platform,
+    ))
+    assert INSTRUCTION not in scripted.text_sent(), (
+        "guidance was delivered without a verified work-item binding"
+    )
+
+
+def test_two_threads_one_runner_only_the_bound_thread_gets_guidance(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """The regression the requirement names.
+
+    One configured runner, two threads. Only the thread whose runtime can verify
+    the work item receives the instruction; the other is silent.
+    """
+    import asyncio
+
+    runner = _runner_with_agentdb(
+        scripted, store, monkeypatch, repo=REPO, task=TASK, bind=True,
+    )
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+    runner.init_agentdb(store, platform)
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    async def post(text):
+        return None
+
+    # Thread A: the seam verifies the binding.
+    asyncio.run(runner.run_prompt(
+        thread_id="bound", workspace_path=str(scratch), prompt="deploy checklist",
+        resume_session_id=None, post_fn=post, platform=platform,
+    ))
+    assert scripted.text_sent().count(INSTRUCTION) == 1
+
+    # Thread B: the same runner, but the seam cannot verify a binding for it.
+    runner._verified_work_item_binding = lambda *a, **k: None
+    asyncio.run(runner.run_prompt(
+        thread_id="unbound", workspace_path=str(scratch), prompt="deploy checklist",
+        resume_session_id=None, post_fn=post, platform=platform,
+    ))
+    assert len(scripted.requests) == 2, f"expected two requests, got {len(scripted.requests)}"
+    b = json.dumps(scripted.requests[-1]["messages"])
+    a = json.dumps(scripted.requests[0]["messages"])
+    assert "Repository guidance for this task" not in b, (
+        f"unbound thread received guidance; A had={INSTRUCTION in a} B has={INSTRUCTION in b}"
+    )
+
+
+def test_unavailable_reason_names_the_missing_binding():
+    from core.context.managed_guidance import managed_guidance_unavailable_reason
+
+    assert managed_guidance_unavailable_reason(
+        configured=True, filtered=True, bound=False,
+    ) == "no verified work item binding"
+    assert managed_guidance_unavailable_reason(
+        configured=True, filtered=True, bound=True,
+    ) is None
+
+
+# ---------------------------------------------------------------------------
+# Exact prefix: memory/guidance/ only, not a substring
+# ---------------------------------------------------------------------------
+
+def test_the_exclusion_is_an_exact_prefix_not_a_substring():
+    from core.context.managed_guidance import is_guidance_key
+
+    # Managed namespace.
+    assert is_guidance_key("memory/guidance/komper/bug-fix")
+    assert is_guidance_key("memory/guidance/a")
+    # Ordinary keys that contain the same text elsewhere must survive.
+    assert not is_guidance_key("memory/team/guidance/migration")
+    assert not is_guidance_key("xmemory/guidance/y")
+    assert not is_guidance_key("memory/guidance")          # no trailing slash
+    assert not is_guidance_key("memory/guidance-notes/x")
+
+
+def test_filter_excludes_exactly_the_guidance_prefix_with_real_middleware(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """A real middleware, an actual recall match, and an ordinary look-alike key.
+
+    ``memory/team/guidance/migration`` contains the word "guidance" but is not in
+    the managed namespace: it must still reach the provider, while the managed
+    record must not — including any part of a multi-line value.
+    """
+    from agentdb.adapters.middleware import AgentDBMiddleware
+    from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
+    from core.context.managed_guidance import guidance_exclusion_prefixes
+
+    store.write(
+        key="memory/team/guidance/migration",
+        value="team migration checklist covers index usage",
+        origin="agent_inferred", agent_id="agentgate", session_id="s-1",
+        repository_id=REPO, task_type=TASK,
+    )
+    # A multi-line managed value with a Markdown bullet, so a leak of any fragment
+    # would be visible.
+    store.write(
+        key=GUIDANCE_KEY, value=BULLETED, origin="human_approved",
+        agent_id="agentgate", session_id=None,
+        repository_id=REPO, task_type=TASK,
+    )
+    middleware = AgentDBMiddleware(
+        db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
+        exclude_key_prefixes=guidance_exclusion_prefixes(),
+    )
+
+    messages, _ = middleware.prepare_turn(
+        user_query="deploy checklist verify upgrade team migration rollback",
+        session_id="s-1",
+        working_dirs=[str(tmp_path)],
+    )
+    rendered = "\n".join(m["content"] for m in messages)
+
+    assert "team migration checklist covers index usage" in rendered, (
+        "an ordinary key containing 'guidance' was wrongly excluded"
+    )
+    # No part of the managed record, including its bullets.
+    assert "Verify the upgrade from the previous release" not in rendered
+    assert "Rollback: revert the migration" not in rendered
+    assert "Compare: restore the previous schema dump" not in rendered
+
+
+def test_filter_setup_failure_leaves_guidance_inactive(store, scripted, tmp_path, monkeypatch):
+    """If the exclusion cannot be installed, guidance is not delivered at all."""
+    from core.context.managed_guidance import install_guidance_exclusion
+
+    class NoSurface:
+        pass
+
+    assert install_guidance_exclusion(NoSurface()) is False
+
+    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
+    runner._guidance_filtered = False
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+
+    import asyncio
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    async def post(text):
+        return None
+
+    asyncio.run(runner.run_prompt(
+        thread_id="t1", workspace_path=str(scratch), prompt="deploy checklist",
+        resume_session_id=None, post_fn=post, platform=platform,
+    ))
+    assert INSTRUCTION not in scripted.text_sent()
+
+
+# ---------------------------------------------------------------------------
+# Through run_prompt(): real middleware, one query matching both records
+# ---------------------------------------------------------------------------
+
+def test_run_prompt_excludes_managed_record_and_keeps_the_ordinary_one(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """The requirement, exercised end to end.
+
+    One query matches both a ``memory/guidance/`` record and
+    ``memory/team/guidance/migration``. The ordinary record must reach the provider
+    and the entire managed record — including its Markdown bullets — must not.
+    """
+    store.write(
+        key="memory/team/guidance/migration",
+        value="team migration checklist covers index usage",
+        origin="agent_inferred", agent_id="agentgate", session_id="s-1",
+        repository_id=REPO, task_type=TASK,
+    )
+    store.write(
+        key=GUIDANCE_KEY, value=BULLETED, origin="human_approved",
+        agent_id="agentgate", session_id=None,
+        repository_id=REPO, task_type=TASK,
+    )
+    # Selection inactive: the runtime has no verified binding, so this exercises the
+    # recall path alone.
+    runner = _runner_with_agentdb(
+        scripted, store, monkeypatch, repo=REPO, task=TASK, bind=False,
+    )
+    _run_once(
+        runner, store, tmp_path,
+        "deploy checklist verify upgrade team migration rollback compare",
+    )
+
+    sent = scripted.text_sent()
+    assert "team migration checklist covers index usage" in sent, (
+        "the ordinary record containing 'guidance' did not reach the provider"
+    )
+    assert "Verify the upgrade from the previous release" not in sent
+    assert "Rollback: revert the migration" not in sent
+    assert "Compare: restore the previous schema dump" not in sent
+
+
+def test_unconfirmed_exclusion_skips_agentdb_recall_entirely(
+    store, scripted, tmp_path, monkeypatch,
+):
+    """When the exclusion is not confirmed active, AgentDB recall is not injected.
+
+    The runner's middleware is built **without** ``exclude_key_prefixes``, which is
+    what an AgentDB too old to support it would give. The query is verified to match
+    the managed record first — otherwise "no recall block" would prove nothing — and
+    the provider must then receive the user turn with no recall and no guidance.
+    """
+    from agentdb.adapters.middleware import AgentDBMiddleware
+    from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
+
+    # 1. The query matches the managed record, through middleware with no exclusion.
+    unfiltered = AgentDBMiddleware(
+        db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
+    )
+    messages, result = unfiltered.prepare_turn(
+        user_query="deploy checklist verify upgrade",
+        session_id="s-1", working_dirs=[str(tmp_path)],
+    )
+    assert any(r.key == GUIDANCE_KEY for r in result.records), (
+        "the query does not match the managed record; the assertion below would be vacuous"
+    )
+    assert INSTRUCTION in "\n".join(m["content"] for m in messages), (
+        "the managed record did not render without exclusion"
+    )
+
+    # 2. The runner, built as an AgentDB without the option would leave it.
+    runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
+    platform = _platform(tmp_path, store)
+    runner._agentdb = store
+    runner.init_agentdb(store, platform)
+    runner._guidance_filtered = False
+
+    # Rebuild the middleware without the option, as an older AgentDB would.
+    runner._agentdb_middleware = AgentDBMiddleware(
+        db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
+    )
+    plain = AgentDBMiddleware(db=store, agent_id="agentgate",
+                              capabilities=SERVERLESS_CAPABILITIES)
+    _, plain_result = plain.prepare_turn(
+        user_query="deploy checklist verify upgrade", session_id="t1",
+        working_dirs=[str(tmp_path)],
+    )
+    assert any(r.key == GUIDANCE_KEY for r in plain_result.records), (
+        "the rebuilt middleware does not surface the managed record"
+    )
+
+    import asyncio
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(exist_ok=True)
+
+    async def post(text):
+        return None
+
+    asyncio.run(runner.run_prompt(
+        thread_id="t1", workspace_path=str(scratch),
+        prompt="deploy checklist verify upgrade", resume_session_id=None,
+        post_fn=post, platform=platform,
+    ))
+
+    assert scripted.requests, "the turn did not reach the provider"
+    sent = scripted.text_sent()
+    assert "deploy checklist verify upgrade" in sent, "the user turn did not reach the provider"
+    assert "Background context from previous sessions" not in sent, (
+        "AgentDB recall was injected despite unconfirmed exclusion"
+    )
+    assert INSTRUCTION not in sent

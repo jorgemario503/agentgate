@@ -206,65 +206,80 @@ def is_guidance_key(key: str) -> bool:
     """True for a key in the managed-guidance namespace."""
     return isinstance(key, str) and key.startswith(GUIDANCE_KEY_PREFIX)
 
+def guidance_filtering_available(middleware: Any) -> bool:
+    """Whether this middleware supports exact key-prefix exclusion.
 
-def strip_guidance_record_lines(parts: "list[str]") -> "list[str]":
-    """Remove managed-guidance records from recalled memory, whole.
-
-    Generic recall renders each record as a bullet followed by its value, and a
-    value may span several lines::
-
-        - memory/note/komper: deploy checklist covers index usage
-        - memory/guidance/komper/bug-fix: Verify the upgrade path.
-          Then run the migration twice.
-
-    Dropping only the line bearing the key leaves the continuation lines behind —
-    the instruction is still partly delivered. This removes the **entire record**:
-    from the matching bullet until the next bullet begins.
-
-    The exclusion is unconditional and runs before any selection is resolved, so a
-    withdrawn, ambiguous or out-of-scope instruction cannot arrive through recall in
-    place of the configured path. Ordinary memories in the same block are preserved.
+    Requires the public ``exclude_key_prefixes`` option added in agentdb 0.10.0. An
+    earlier release offers only the substring list, which cannot express a namespace
+    boundary, so the caller must not assume guidance is filtered.
     """
-    kept: list[str] = []
-    for part in parts or []:
-        if not isinstance(part, str):
-            kept.append(part)
-            continue
+    import inspect
 
-        survivors: list[str] = []
-        skipping = False
-        for line in part.splitlines():
-            key = _record_key_of(line)
-            if key is not None:
-                # A new record begins here; decide about it and what follows.
-                skipping = is_guidance_key(key)
-                if skipping:
-                    continue
-            elif skipping:
-                # Continuation of a managed record: part of it, so drop it.
-                continue
-            survivors.append(line)
-
-        remaining = "\n".join(survivors).strip()
-        if remaining:
-            kept.append(remaining)
-    return kept
+    # Accepts a class or an instance, so the capability can be checked before the
+    # middleware is constructed.
+    target = middleware if isinstance(middleware, type) else type(middleware)
+    try:
+        return "exclude_key_prefixes" in inspect.signature(target.__init__).parameters
+    except (TypeError, ValueError):
+        return False
 
 
-def _record_key_of(line: str) -> "Optional[str]":
-    """The record key a rendered recall line introduces, or ``None``.
+def guidance_exclusion_prefixes() -> "tuple[str, ...]":
+    """The key prefixes generic recall must not render."""
+    return (GUIDANCE_KEY_PREFIX,)
 
-    A rendered record begins with ``- <key>:``. Prose, bullets without a colon, and
-    continuation lines yield ``None``, so ordinary text is never mistaken for a
-    record boundary.
+
+def install_guidance_exclusion(middleware: Any) -> bool:
+    """Record that managed records must be excluded from injected context.
+
+    A check rather than a mutation: the exclusion is applied when the middleware is
+    *constructed* (``exclude_key_prefixes=guidance_exclusion_prefixes()``), because
+    applying it afterwards would run after a turn had already rendered its memory
+    block. This confirms the option took effect so the runner can decline to deliver
+    guidance when it did not.
+
+    Matching is an exact prefix — ``memory/guidance/`` — not a substring, so an
+    ordinary key such as ``memory/team/guidance/migration`` is unaffected. A whole
+    record is dropped before its value is rendered, so no part of a multi-line value,
+    including a Markdown bullet inside one, can reach the prompt.
+
+    Returns ``True`` when the exclusion is in place.
     """
-    stripped = line.lstrip()
-    if not stripped.startswith("- "):
-        return None
-    head, sep, _ = stripped[2:].partition(":")
-    if not sep:
-        return None
-    head = head.strip()
-    if not head or " " in head:
-        return None
-    return head
+    if not guidance_filtering_available(middleware):
+        return False
+    configured = getattr(middleware, "excluded_key_prefixes", None)
+    if configured is None:
+        return False
+    try:
+        return GUIDANCE_KEY_PREFIX in tuple(configured())
+    except Exception:
+        return False
+
+
+def managed_guidance_unavailable_reason(
+    *, configured: bool, filtered: "bool | None", bound: bool,
+    has_select_unique: bool = True,
+) -> "str | None":
+    """Why selected guidance cannot be delivered here, or ``None`` when it can.
+
+    Reported so a runtime path where the feature is inactive can be stated rather
+    than guessed at. Each reason names a distinct condition, checked in order:
+
+    * ``"not configured"``    — no selection is configured on this process
+    * ``"no select_unique"``  — AgentDB older than 0.9.0
+    * ``"no key exclusion"``  — the middleware cannot exclude records from
+      injection, so an instruction could reach the model through recall as well as
+      through its configured selection
+    * ``"no verified work item binding"`` — the host cannot establish which
+      repository and task the current work item is for. **This is the state on the
+      open-model runtime path.**
+    """
+    if not configured:
+        return "not configured"
+    if not has_select_unique:
+        return "no select_unique"
+    if filtered is not True:
+        return "no key exclusion"
+    if not bound:
+        return "no verified work item binding"
+    return None
