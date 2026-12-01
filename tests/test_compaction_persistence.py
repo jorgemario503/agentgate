@@ -351,3 +351,135 @@ def test_the_summary_retained_in_the_compacted_transcript_survives(tmp_path, mon
     ]
     assert len(retained) == 1, "the compacted transcript lost its own summary"
     assert ScriptedProvider.SUMMARY in retained[0]["content"]
+
+
+# ---------------------------------------------------------------------------
+# The exclusion must be wired by every runner that injects generic recall
+# ---------------------------------------------------------------------------
+
+def _store_a_summary(store, session_id="A"):
+    store.write_compaction_summary(
+        agent_id="agentgate", session_id=session_id,
+        summary=ScriptedProvider.SUMMARY,
+    )
+
+
+def _ordinary(store):
+    store.write(
+        key="memory/note/komper", value="the migration index checklist covers the upgrade",
+        origin="agent_inferred", agent_id="agentgate", session_id="A",
+        repository_id="komper", task_type="bug_fix",
+    )
+
+
+def _platform(tmp_path):
+    """A PlatformConfig with its session store under tmp_path."""
+    from core.sessions import SessionStore
+    from runners.base import PlatformConfig
+
+    base = tmp_path / "sessions"
+    base.mkdir(parents=True, exist_ok=True)
+    return PlatformConfig(session_store=SessionStore(base=str(base)), agent_id="agentgate")
+
+
+def _runner(name):
+    """Construct the real runner, with whatever its constructor needs."""
+    import runners.claude as claude
+    import runners.deepinfra as di
+    import runners.fireworks as fw
+    import runners.local as local
+
+    if name == "deepinfra":
+        return di.DeepInfraRunner(model="test-model")
+    if name == "fireworks":
+        return fw.FireworksRunner(model="test-model")
+    if name == "local":
+        return local.LocalRunner(
+            name="ollama", base_url="http://localhost:11434/v1", model="test-model",
+        )
+    if name == "claude":
+        return claude.ClaudeRunner()
+    raise AssertionError(name)
+
+
+ALL_RUNNERS = ("deepinfra", "fireworks", "local", "claude")
+
+
+@pytest.mark.parametrize("runner_name", ALL_RUNNERS)
+def test_the_runner_wires_the_summary_exclusion(runner_name, tmp_path, monkeypatch):
+    """Each runner builds its middleware with the summary exclusion in place.
+
+    Driven through the runner's own ``init_agentdb`` — the deployed wiring — rather
+    than by constructing a middleware in the test.
+    """
+    import core.config as config
+
+    monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
+
+    store = _agentdb_store(tmp_path)
+    platform = _platform(tmp_path)
+    runner = _runner(runner_name)
+    runner.init_agentdb(store, platform)
+
+    from core.context.recall_exclusion import summary_exclusion_is_active
+
+    middleware = runner._agentdb_middleware
+    assert middleware is not None, f"{runner_name} did not build a middleware"
+    assert summary_exclusion_is_active(middleware), (
+        f"{runner_name} does not exclude compaction summaries from generic recall"
+    )
+
+
+@pytest.mark.parametrize("runner_name", ALL_RUNNERS)
+def test_session_b_gets_ordinary_memory_but_not_a_summary(
+    runner_name, tmp_path, monkeypatch,
+):
+    """Through each runner's wired middleware: B keeps its ordinary memory.
+
+    Session A compacts and persists a summary. Session B asks a query that matches
+    both it and an ordinary record. A's handoff must not arrive; the ordinary record
+    must.
+    """
+    import asyncio
+
+    import core.config as config
+
+    monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
+
+    store = _agentdb_store(tmp_path)
+    _ordinary(store)
+    _store_a_summary(store, "A")
+
+    platform = _platform(tmp_path)
+    runner = _runner(runner_name)
+    runner.init_agentdb(store, platform)
+    middleware = runner._agentdb_middleware
+
+    query = "migration objective decisions index checklist upgrade"
+
+    # Premise: the summary really is recallable for this query without the exclusion.
+    from agentdb.adapters.middleware import AgentDBMiddleware
+    from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
+
+    unfiltered = AgentDBMiddleware(
+        db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
+    )
+    _, raw = asyncio.run(unfiltered.prepare_turn_async(
+        user_query=query, session_id="B", working_dirs=[str(tmp_path)],
+    ))
+    assert any(r.key.startswith("memory/compaction/summary/") for r in raw.records), (
+        "the query does not reach the persisted summary; the assertion below is vacuous"
+    )
+
+    messages, _ = asyncio.run(middleware.prepare_turn_async(
+        user_query=query, session_id="B", working_dirs=[str(tmp_path)],
+    ))
+    rendered = "\n".join(m.get("content", "") for m in messages)
+
+    assert "migration index checklist covers the upgrade" in rendered, (
+        f"{runner_name}: ordinary memory did not reach session B"
+    )
+    for fragment in ("Objective:", "Decisions:", ScriptedProvider.SUMMARY):
+        assert fragment not in rendered, (
+            f"{runner_name}: session A's handoff reached session B ({fragment!r})"
+        )

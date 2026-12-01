@@ -945,8 +945,15 @@ class LocalRunner:
             ) from e
         self._agent_id = platform.agent_id
         self._agentdb = db
+        from core.context.recall_exclusion import middleware_kwargs
+
+        # Compaction summaries are excluded from generic recall here too: a handover
+        # belongs to the session that wrote it, whichever runner reads the store.
+        # Selected guidance is not delivered by this runner, so its namespace is not
+        # part of this runner's exclusion (see the managed-guidance policy in #50).
         self._agentdb_middleware = AgentDBMiddleware(
-            db=db, agent_id=platform.agent_id, capabilities=LOCAL_CAPABILITIES
+            db=db, agent_id=platform.agent_id, capabilities=LOCAL_CAPABILITIES,
+            **middleware_kwargs(AgentDBMiddleware, include_guidance=False),
         )
         self._agentdb_api.bind(self._agentdb_middleware)
 

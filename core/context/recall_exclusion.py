@@ -88,8 +88,31 @@ def exclusion_is_active(middleware: Any) -> bool:
     return all(p in in_place for p in EXCLUDED_RECALL_PREFIXES)
 
 
-def middleware_kwargs(middleware: Any) -> dict:
-    """Constructor kwargs that install the exclusion, when the package supports it."""
+def middleware_kwargs(middleware: Any, *, include_guidance: bool = True) -> dict:
+    """Constructor kwargs that install the exclusion, when the package supports it.
+
+    ``include_guidance`` is False for runners where selected guidance is not
+    delivered. The maintained-guidance policy is DeepInfra's (see #50); every runner
+    that injects generic recall still excludes compaction summaries, which carry no
+    such policy — a handover belongs to its own session whichever runner reads it.
+    """
     if not prefix_exclusion_supported(middleware):
         return {}
-    return {"exclude_key_prefixes": excluded_recall_prefixes()}
+    prefixes = (
+        excluded_recall_prefixes() if include_guidance
+        else (COMPACTION_SUMMARY_KEY_PREFIX,)
+    )
+    return {"exclude_key_prefixes": prefixes}
+
+
+def summary_exclusion_is_active(middleware: Any) -> bool:
+    """Whether the compaction-summary exclusion is in place on this middleware."""
+    if not prefix_exclusion_supported(middleware):
+        return False
+    configured = getattr(middleware, "excluded_key_prefixes", None)
+    if configured is None:
+        return False
+    try:
+        return COMPACTION_SUMMARY_KEY_PREFIX in set(configured())
+    except Exception:
+        return False
