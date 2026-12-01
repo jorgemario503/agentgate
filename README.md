@@ -589,8 +589,23 @@ task, and this runtime cannot: the workspace path is a scratch directory and
 what this thread is working on. A process-wide setting is not a substitute, because a
 shared bot serves several threads. The configuration above is therefore accepted but
 not delivered; `managed_guidance_unavailable_reason(...)` reports
-`"no verified work item binding"`. A runtime path with a real per-session binding
-overrides `_verified_work_item_binding()` and the feature becomes active there.
+`"no verified work item binding"`.
+
+**Activating it later.** The seam is `DeepInfraRunner._verified_work_item_binding()`.
+Override it on a runtime that can supply a *per-thread* answer and the feature becomes
+live, with no other change. A binding only counts as verified if it:
+
+1. is derived from trusted runtime state, not from the prompt or from conversation
+   history — a path either can name is not evidence;
+2. identifies **this thread's** work item, not a process-wide default, so one shared
+   bot cannot serve guidance configured for another repository;
+3. is available before the turn's context is assembled, so the lookup can gate
+   delivery;
+4. is re-derived on every request, so a repository switch or a withdrawn record takes
+   effect on the next turn.
+
+Until such a binding exists, leave the seam returning `None`. The recall exclusion
+below is independent of it and is already active.
 
 Independently of that, records under `memory/guidance/` are always excluded from
 generic recall, so a managed instruction can never reach the model by the other
