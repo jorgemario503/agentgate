@@ -252,3 +252,102 @@ def test_compaction_via_the_runner_callback_persists_without_checkpoint(tmp_path
     assert db.summaries, "compaction ran but nothing was persisted"
     assert db.summaries[0][0] == "t1"
     assert db.summaries[0][1] == ScriptedProvider.SUMMARY
+
+
+# ---------------------------------------------------------------------------
+# A persisted summary must not reach another session's prompt by generic recall
+# ---------------------------------------------------------------------------
+
+def _agentdb_store(tmp_path):
+    """A real AgentDB 0.10.0 store, as AgentGate configures it."""
+    from agentdb import AgentDB
+
+    policy = tmp_path / "permissions.yaml"
+    policy.write_text(
+        "default_policy: deny\n"
+        "agents:\n"
+        "  agentgate:\n"
+        "    can_read:\n      - 'memory/**'\n"
+        "    can_write:\n      - 'memory/**'\n"
+    )
+    return AgentDB(memory_dir=str(tmp_path / "agentdb"), permissions_path=str(policy))
+
+
+def _render(store, query, *, session_id, tmp_path, exclude):
+    """One render through real middleware, with or without the exclusion."""
+    from agentdb.adapters.middleware import AgentDBMiddleware
+    from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
+
+    kwargs = {}
+    if exclude:
+        from core.context.recall_exclusion import middleware_kwargs
+        kwargs = middleware_kwargs(AgentDBMiddleware)
+    middleware = AgentDBMiddleware(
+        db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES, **kwargs
+    )
+    messages, result = middleware.prepare_turn(
+        user_query=query, session_id=session_id, working_dirs=[str(tmp_path)],
+    )
+    return "\n".join(m.get("content", "") for m in messages), result
+
+
+def _persist_summary(store, session_id="A"):
+    """Persist a compaction summary as the runner's callback does."""
+    store.write_compaction_summary(
+        agent_id="agentgate", session_id=session_id,
+        summary=ScriptedProvider.SUMMARY,
+    )
+
+
+def test_a_persisted_summary_does_not_reach_another_session(tmp_path):
+    """Session B must not receive session A's handoff.
+
+    The ordinary record matching the same query still arrives: the exclusion is a
+    namespace boundary, not a blanket suppression of recall.
+    """
+    store = _agentdb_store(tmp_path)
+    store.write(
+        key="memory/note/komper", value="the migration index checklist covers the upgrade",
+        origin="agent_inferred", agent_id="agentgate", session_id="A",
+        repository_id="komper", task_type="bug_fix",
+    )
+    _persist_summary(store, "A")
+
+    query = "migration objective decisions index checklist upgrade"
+
+    # Premise: the summary really is recallable for this query without the exclusion,
+    # otherwise "B receives nothing" would prove nothing.
+    leaked, result = _render(store, query, session_id="B", tmp_path=tmp_path, exclude=False)
+    assert any(r.key.startswith("memory/compaction/summary/") for r in result.records), (
+        "the query does not reach the persisted summary; the assertion below is vacuous"
+    )
+    assert ScriptedProvider.SUMMARY in leaked
+
+    rendered, _ = _render(store, query, session_id="B", tmp_path=tmp_path, exclude=True)
+    assert "migration index checklist covers the upgrade" in rendered, (
+        "an ordinary record matching the query did not reach the prompt"
+    )
+    for fragment in ("Objective:", "Decisions:", ScriptedProvider.SUMMARY):
+        assert fragment not in rendered, (
+            f"session A's handoff reached session B: found {fragment!r}"
+        )
+
+
+def test_the_summary_retained_in_the_compacted_transcript_survives(tmp_path, monkeypatch):
+    """Excluding the record must not cost the session its own retained copy.
+
+    The compacted transcript keeps its ``[Summary of N earlier turn(s)…]`` turn; only
+    the AgentDB record is withheld from generic recall. A resume reads the transcript.
+    """
+    store = _agentdb_store(tmp_path)
+    provider = ScriptedProvider()
+    client = _deepinfra_client(monkeypatch, provider, store, tmp_path=tmp_path)
+
+    asyncio.run(client._maybe_compact_history())
+
+    retained = [
+        m for m in client.messages
+        if m.get("role") == "user" and m["content"].startswith("[Summary of")
+    ]
+    assert len(retained) == 1, "the compacted transcript lost its own summary"
+    assert ScriptedProvider.SUMMARY in retained[0]["content"]

@@ -206,54 +206,10 @@ def is_guidance_key(key: str) -> bool:
     """True for a key in the managed-guidance namespace."""
     return isinstance(key, str) and key.startswith(GUIDANCE_KEY_PREFIX)
 
-def guidance_filtering_available(middleware: Any) -> bool:
-    """Whether this middleware supports exact key-prefix exclusion.
-
-    Requires the public ``exclude_key_prefixes`` option added in agentdb 0.10.0. An
-    earlier release offers only the substring list, which cannot express a namespace
-    boundary, so the caller must not assume guidance is filtered.
-    """
-    import inspect
-
-    # Accepts a class or an instance, so the capability can be checked before the
-    # middleware is constructed.
-    target = middleware if isinstance(middleware, type) else type(middleware)
-    try:
-        return "exclude_key_prefixes" in inspect.signature(target.__init__).parameters
-    except (TypeError, ValueError):
-        return False
-
-
-def guidance_exclusion_prefixes() -> "tuple[str, ...]":
-    """The key prefixes generic recall must not render."""
-    return (GUIDANCE_KEY_PREFIX,)
-
-
-def install_guidance_exclusion(middleware: Any) -> bool:
-    """Record that managed records must be excluded from injected context.
-
-    A check rather than a mutation: the exclusion is applied when the middleware is
-    *constructed* (``exclude_key_prefixes=guidance_exclusion_prefixes()``), because
-    applying it afterwards would run after a turn had already rendered its memory
-    block. This confirms the option took effect so the runner can decline to deliver
-    guidance when it did not.
-
-    Matching is an exact prefix — ``memory/guidance/`` — not a substring, so an
-    ordinary key such as ``memory/team/guidance/migration`` is unaffected. A whole
-    record is dropped before its value is rendered, so no part of a multi-line value,
-    including a Markdown bullet inside one, can reach the prompt.
-
-    Returns ``True`` when the exclusion is in place.
-    """
-    if not guidance_filtering_available(middleware):
-        return False
-    configured = getattr(middleware, "excluded_key_prefixes", None)
-    if configured is None:
-        return False
-    try:
-        return GUIDANCE_KEY_PREFIX in tuple(configured())
-    except Exception:
-        return False
+# Recall exclusion for this namespace lives in ``core.context.recall_exclusion``,
+# which owns the full list — managed guidance *and* compaction summaries — and the
+# prefix-matching rule. Nothing guidance-specific remains here: whether its own
+# records are excluded is one row in that list, not a separate mechanism.
 
 
 def managed_guidance_unavailable_reason(

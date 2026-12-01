@@ -879,7 +879,7 @@ def test_filter_excludes_exactly_the_guidance_prefix_with_real_middleware(
     """
     from agentdb.adapters.middleware import AgentDBMiddleware
     from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
-    from core.context.managed_guidance import guidance_exclusion_prefixes
+    from core.context.recall_exclusion import excluded_recall_prefixes
 
     store.write(
         key="memory/team/guidance/migration",
@@ -896,7 +896,7 @@ def test_filter_excludes_exactly_the_guidance_prefix_with_real_middleware(
     )
     middleware = AgentDBMiddleware(
         db=store, agent_id="agentgate", capabilities=SERVERLESS_CAPABILITIES,
-        exclude_key_prefixes=guidance_exclusion_prefixes(),
+        exclude_key_prefixes=excluded_recall_prefixes(),
     )
 
     messages, _ = middleware.prepare_turn(
@@ -917,12 +917,12 @@ def test_filter_excludes_exactly_the_guidance_prefix_with_real_middleware(
 
 def test_filter_setup_failure_leaves_guidance_inactive(store, scripted, tmp_path, monkeypatch):
     """If the exclusion cannot be installed, guidance is not delivered at all."""
-    from core.context.managed_guidance import install_guidance_exclusion
+    from core.context.recall_exclusion import exclusion_is_active
 
     class NoSurface:
         pass
 
-    assert install_guidance_exclusion(NoSurface()) is False
+    assert exclusion_is_active(NoSurface()) is False
 
     runner = _runner_with_agentdb(scripted, store, monkeypatch, repo=REPO, task=TASK)
     runner._guidance_filtered = False

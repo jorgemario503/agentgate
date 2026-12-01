@@ -891,27 +891,26 @@ class DeepInfraRunner:
             ) from e
         self._agent_id = platform.agent_id
         self._agentdb = db
-        from core.context.managed_guidance import (
-            guidance_exclusion_prefixes, install_guidance_exclusion,
-        )
-
         # The exclusion is passed at construction, not applied afterwards: it has to
         # be in place when prepare_turn_async renders the memory block, not after a
         # turn has already rendered one.
         #
         # The option is only passed when this agentdb supports it, so an older
         # install constructs the middleware exactly as before rather than raising.
-        from core.context.managed_guidance import guidance_filtering_available
-        _kwargs = {}
-        if guidance_filtering_available(AgentDBMiddleware):
-            _kwargs["exclude_key_prefixes"] = guidance_exclusion_prefixes()
+        from core.context.recall_exclusion import exclusion_is_active, middleware_kwargs
+
+        # One exclusion list covers everything that must never be recalled: managed
+        # guidance (delivered through its selection) and compaction summaries (bound
+        # to the session that wrote them). Applied at construction so it is in place
+        # before prepare_turn_async renders a memory block.
         self._agentdb_middleware = AgentDBMiddleware(
-            db=db, agent_id=platform.agent_id, capabilities=CAPABILITIES, **_kwargs
+            db=db, agent_id=platform.agent_id, capabilities=CAPABILITIES,
+            **middleware_kwargs(AgentDBMiddleware),
         )
-        # Recorded so the runner declines to deliver guidance when the exclusion did
-        # not take effect — an instruction that could arrive through recall as well
-        # as through its selection would be delivered twice.
-        self._guidance_filtered = install_guidance_exclusion(self._agentdb_middleware)
+        # Recorded so the runner declines to deliver guidance, and skips AgentDB
+        # recall, when the exclusion did not take effect — either asset could
+        # otherwise arrive by the generic path.
+        self._guidance_filtered = exclusion_is_active(self._agentdb_middleware)
         self._agentdb_api.bind(self._agentdb_middleware)
 
     # --- AgentDB shared surfaces (see core/agentdb.py) -------------------
