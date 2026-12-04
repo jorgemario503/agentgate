@@ -5,13 +5,18 @@ runtime change (see *Findings* at the end).
 **Base:** AgentGate `main` after #52. Agentdatabase 0.10.0.
 **Predecessor:** compaction persistence (#51) — without it there is no summary to hand over.
 
-**Delivered so far.** Compaction persistence (#51) and resume-time handoff
-deduplication (#52): a retained handoff reaches the provider exactly once, recognised
-by position and a complete header ending its line. The remaining items below are
-still open.
+**Delivered.** Compaction persistence (#51) and resume-time handoff deduplication
+(#52): a retained handoff reaches the provider exactly once, recognised by position
+and a complete header ending its line.
 
-**Deferred throughout:** storage recovery, `recall_session`, and managed-guidance
-activation.
+**Deferred.** Everything else in this slice — the bounded handoff for a resume missing
+essential state (criterion 2), cross-session recovery (criterion 3), and replay
+reduction (criterion 4) — plus storage recovery, `recall_session`, and
+managed-guidance activation. The episodic-recall audit is closed with no runtime
+change; its reopening condition is recorded in *Findings*.
+
+Nothing below is in progress. Treat this document as the design of record to pick up
+from, not as an active plan.
 
 ## Goal
 
@@ -19,28 +24,31 @@ At a resume point, give the model **one** bounded handoff when essential session
 is missing, and none when the retained transcript already carries it — while reducing
 the repeated prompt text a resume currently re-sends.
 
-## What happens today (measured, not assumed)
+## Baseline before #52 (measured, not assumed)
 
 `build_resume_block()` describes the session and replays the **last two turns**
-(`RESUME_TAIL_TURNS = 2`, `RESUME_MAX_CHARS = 4000`). Three representative fixtures:
+(`RESUME_TAIL_TURNS = 2`, `RESUME_MAX_CHARS = 4000`). These three fixtures were measured
+on the pre-#52 code and are the **baseline this slice is judged against**:
 
 | Scenario | Resume block | Repeats existing handoff | Turns replayed |
 |---|---|---|---|
 | In-progress turn, sufficient history | 618 chars | no | 2 |
-| **Resume that already has a handoff** (compacted transcript) | **747 chars** | **yes** | 3 |
+| **Resume that already has a handoff** (compacted transcript) | **747 chars** | **yes** — resolved by #52 | 3 |
 | Resume with essential state missing | 613 chars | no | 0 |
 
-Two defects follow.
+Two defects followed.
 
-**1. The handoff can be duplicated.** A compacted transcript begins with a
-`[Summary of N earlier turn(s)…]` turn. Resume replays the last two turns *and* the
-digest, so a summary written at compaction is delivered again — the same objective,
-decisions and next step, twice. This is the "duplicate handoff" the acceptance
-criteria name, and it exists today.
+**1. The handoff could be duplicated — resolved by #52.** A compacted transcript
+begins with a `[Summary of N earlier turn(s)…]` turn, and resume replayed the last two
+turns *and* the digest, delivering the same objective, decisions and next step twice.
+#52 recognises the retained handoff — one candidate, at the position a runner writes
+it, with a complete header ending its line — and omits only that message. The digest is
+left untouched when the handoff falls outside the replay window. Verified through the
+runner: the retained handoff now reaches the provider exactly once.
 
 **2. A resume with nothing retained still spends 613 characters** describing a
 history file that contains no usable state, instead of supplying the one thing that
-would help.
+would help. **Still open** (criterion 2, bounded handoff).
 
 ## Design
 
@@ -94,12 +102,12 @@ Claude's native resume path; model-facing memory mutation.
 
 Deterministic fixtures, no model calls:
 
-| # | Case | Expectation |
-|---|---|---|
-| 1 | Resume whose transcript already carries an equivalent handoff | **zero** duplicate handoffs |
-| 2 | Resume missing essential state | **one** bounded handoff covering objective, decisions, blockers, next step |
-| 3 | Resume where the only matching summary belongs to a **different logical session** (similar wording, and a reused thread ID) | **zero** recovery — no cross-session handoff |
-| 4 | In-progress turn with sufficient history | no handoff added; resume text no larger than today |
+| # | Case | Expectation | Status |
+|---|---|---|---|
+| 1 | Resume whose transcript already carries an equivalent handoff | **zero** duplicate handoffs | ✅ delivered in #52 |
+| 2 | Resume missing essential state | **one** bounded handoff covering objective, decisions, blockers, next step | ⬜ deferred |
+| 3 | Resume where the only matching summary belongs to a **different logical session** (similar wording, and a reused thread ID) | **zero** recovery — no cross-session handoff | ⬜ deferred — needs a trusted logical-session identity |
+| 4 | In-progress turn with sufficient history | no handoff added; resume text no larger than baseline | ⬜ deferred |
 
 Measured per case: repeated context tokens, and whether objective / decisions /
 blockers / next step survive.
