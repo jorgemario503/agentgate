@@ -20,7 +20,6 @@ from __future__ import annotations
 import json
 
 from core.prompts import (
-    COMPACTION_SUMMARY_MARKER,
     build_resume_block,
     is_compaction_handoff,
     retained_handoff,
@@ -68,15 +67,37 @@ def _empty(tmp_path):
 # Recognition
 # ---------------------------------------------------------------------------
 
-def test_a_handoff_is_recognised_by_its_marker():
+def test_a_handoff_is_recognised_by_its_exact_header():
+    """Both headers the runners emit, and nothing looser."""
+    # deepinfra / fireworks
     assert is_compaction_handoff(
-        {"role": "user", "content": f"{COMPACTION_SUMMARY_MARKER} 2 earlier turn(s)]\nx"}
+        {"role": "user",
+         "content": "[Summary of 6 earlier turn(s), compacted to save context]\nObjective: x"}
+    )
+    # local
+    assert is_compaction_handoff(
+        {"role": "user", "content": "[Summary of 3 earlier turn(s)]\nObjective: x"}
     )
     # Leading whitespace tolerated; other roles are not handoffs.
-    assert is_compaction_handoff({"role": "user", "content": "  [Summary of 3 …]"})
-    assert not is_compaction_handoff({"role": "assistant", "content": "[Summary of 3 …]"})
+    assert is_compaction_handoff(
+        {"role": "user", "content": "  [Summary of 3 earlier turn(s)]\nx"}
+    )
+    assert not is_compaction_handoff(
+        {"role": "assistant", "content": "[Summary of 3 earlier turn(s)]"}
+    )
     assert not is_compaction_handoff({"role": "user", "content": "a normal question"})
     assert not is_compaction_handoff("not a dict")
+
+
+def test_a_pasted_summary_is_not_a_handoff():
+    """A user can paste something that starts the same way."""
+    assert not is_compaction_handoff(
+        {"role": "user", "content": "[Summary of yesterday's meeting]\nDecisions: ship it"}
+    )
+    # A turn count that is not a number is not a runner's header either.
+    assert not is_compaction_handoff(
+        {"role": "user", "content": "[Summary of many earlier turn(s)]"}
+    )
 
 
 def test_the_retained_handoff_is_returned(tmp_path):
@@ -164,3 +185,131 @@ def test_the_handoff_text_is_not_paid_for_twice(tmp_path):
         "the handoff is present twice in the prompt"
     )
     assert SUMMARY not in block
+
+
+# ---------------------------------------------------------------------------
+# A pasted look-alike must not suppress the digest
+# ---------------------------------------------------------------------------
+
+def test_a_pasted_summary_does_not_suppress_the_digest(tmp_path):
+    """`[Summary of yesterday's meeting]` + an assistant update is ordinary history.
+
+    The transcript never carried a runner-written handoff, so the digest repeated
+    nothing and must be left exactly as it was — including the pasted message and the
+    assistant's update.
+    """
+    path = _write(tmp_path, "pasted.json", [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "[Summary of yesterday's meeting]\nDecisions: ship it"},
+        {"role": "assistant", "content": "noted, I'll start on the migration"},
+    ])
+    block = build_resume_block(path, "/ws")
+
+    assert "already in the retained turns" not in block, (
+        "a pasted summary was mistaken for a runner-written handoff"
+    )
+    assert "Summary of yesterday's meeting" in block, (
+        "the pasted message was dropped from the digest"
+    )
+    assert "noted, I'll start on the migration" in block, (
+        "the assistant update was dropped from the digest"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Through a scripted provider: the real handoff appears once on resume
+# ---------------------------------------------------------------------------
+
+def test_a_real_handoff_appears_once_in_the_resumed_request(tmp_path, monkeypatch):
+    """Drive a resume through the runner and count occurrences in the request.
+
+    The prompt is built from the same history the runner would load, and sent through
+    a scripted provider, so this measures what the model actually receives rather than
+    what one function returns.
+    """
+    import runners.deepinfra as di
+
+    history = _compacted(tmp_path)
+    system_prompt = di.build_system_prompt(
+        state=di.SessionState.SESSION_RESUME,
+        history_path=history,
+        workspace_path="/ws",
+    )
+
+    class _Provider:
+        def __init__(self):
+            self.chat = self
+            self.completions = self
+            self.requests: list[dict] = []
+
+        async def create(self, **kwargs):
+            self.requests.append(kwargs)
+            return _Completion()
+
+    class _Completion:
+        def model_dump(self, exclude_none=True):
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}]}
+
+    provider = _Provider()
+
+    class _Patched:
+        def __init__(self, *a, **kw):
+            pass
+
+        chat = property(lambda self: provider)
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(di, "AsyncOpenAI", lambda *a, **kw: _Patched())
+
+    import asyncio
+
+    client = di.DeepInfraAgentClient(
+        model="m", api_key="k", tools={}, system_prompt=system_prompt,
+        session_id="t1",
+        session_store=di.JsonFileSessionStore(directory=str(tmp_path / "hist")),
+        context_window=None, max_tool_iterations=1,
+    )
+    # A resume sends the retained transcript, with the system prompt authoritative at
+    # slot 0. The handoff lives in that transcript; the digest beside it must not
+    # repeat it.
+    transcript = json.loads(open(history).read())
+    client.messages = [{"role": "system", "content": system_prompt}] + [
+        m for m in transcript if m.get("role") != "system"
+    ]
+
+    async def _one_turn():
+        await client.query("continue")
+        async for _ in client.receive_response():
+            pass
+
+    asyncio.run(_one_turn())
+
+    sent = json.dumps(provider.requests[-1]["messages"])
+    assert sent.count("Objective: fix the migration") == 1, (
+        "the retained handoff appeared more than once, or not at all"
+    )
+
+
+def test_the_digest_is_untouched_when_it_would_not_have_repeated_the_handoff(tmp_path):
+    """A handoff outside the replay window is not a duplicate.
+
+    Dropping a message the digest never contained would cost tokens and change
+    nothing. The block must be identical to the one an un-deduped builder produces.
+    """
+    # Handoff first, then enough later turns that the last-two window misses it.
+    path = _write(tmp_path, "long.json", [
+        {"role": "system", "content": "SYS"},
+        {"role": "user",
+         "content": f"[Summary of 9 earlier turn(s), compacted to save context]\n{SUMMARY}"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "q2"}, {"role": "assistant", "content": "a2"},
+        {"role": "user", "content": "q3"}, {"role": "assistant", "content": "a3"},
+    ])
+    block = build_resume_block(path, "/ws")
+
+    assert "already in the retained turns" not in block, (
+        "the digest was rewritten for a handoff it did not contain"
+    )
+    assert "q3" in block and "a3" in block

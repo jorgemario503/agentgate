@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -214,22 +215,46 @@ def _load_messages(history_path: str) -> tuple[list[dict], bool]:
 #: How a compaction handoff begins in a retained transcript. Written by the
 #: runners when they compact history, so it is a structural marker rather than a
 #: guess at wording.
-COMPACTION_SUMMARY_MARKER = "[Summary of"
+#: The headers the runners emit for a compaction handoff, verbatim.
+#:
+#: A prefix such as ``"[Summary of"`` is not enough: a user can paste
+#: ``[Summary of yesterday's meeting]`` into the conversation, and treating that as a
+#: handoff would suppress a resume digest that never repeated it. These are the exact
+#: strings the runners write, so recognition is a shape check rather than a guess at
+#: wording.
+#: The fixed text each header continues with, after the turn count.
+#:
+#: ``[Summary of <n> earlier turn(s), compacted to save context]`` — deepinfra, fireworks
+#: ``[Summary of <n> earlier turn(s>]``                      — local
+_COMPACTION_HEADER_PATTERNS: tuple["re.Pattern[str]", ...] = (
+    re.compile(r"^\[Summary of \d+ earlier turn\(s\), compacted to save context\]"),
+    re.compile(r"^\[Summary of \d+ earlier turn\(s\)\]"),
+)
 
 
 def is_compaction_handoff(message: dict) -> bool:
-    """True when this message is a compaction handoff retained in the transcript.
+    """True when this message is a compaction handoff, where a runner writes one.
 
-    Recognised by the marker the runners emit, not by comparing text: two sessions
-    can produce handoffs that read alike, and this question is only "does the
-    current transcript already carry one", which is structural.
+    Two conditions, both structural:
+
+    * **position** — a runner writes the handoff as a user-role message at the head
+      of the compacted transcript, and it is the only turn a compaction produces;
+    * **header** — one of the exact strings the runners emit, with a numeric turn
+      count. A looser match would accept ``[Summary of yesterday's meeting]``.
+
+    Deliberately not a comparison of the summary's wording: two sessions can produce
+    handoffs that read alike while describing different work, and this question is
+    only "did a runner write one here".
     """
     if not isinstance(message, dict):
         return False
     if message.get("role") != "user":
         return False
     content = message.get("content")
-    return isinstance(content, str) and content.lstrip().startswith(COMPACTION_SUMMARY_MARKER)
+    if not isinstance(content, str):
+        return False
+    head = content.lstrip()
+    return any(p.match(head) for p in _COMPACTION_HEADER_PATTERNS)
 
 
 def retained_handoff(messages: list[dict]) -> str:
@@ -332,25 +357,33 @@ def build_resume_block(
         header.append(f"(The history file {note})")
         return "\n".join(header)
 
-    # A handoff already retained in the transcript is state the conversation can
-    # see. Replaying it here delivers the same objective, decisions and next step a
-    # second time, which is the duplicate this block exists to avoid.
-    handoff = retained_handoff(messages)
-    replay_turns = [
-        t for t in turns
-        if not any(is_compaction_handoff(m) for m in t)
-    ]
+    # The digest replays the last turns. If one of those *would* have repeated a
+    # handoff the transcript already carries, drop just that message — the turn it
+    # belongs to keeps its ordinary user and assistant messages.
+    #
+    # When the handoff falls outside the replay window, the digest never repeated it,
+    # so it is left exactly as it was. Rewriting a block to remove something that was
+    # not there costs tokens without removing a duplicate.
+    window = turns[-last_turns:]
+    repeated = any(is_compaction_handoff(m) for t in window for m in t)
 
-    if handoff:
-        # One short line, not a paragraph: the pointer must cost less than the
-        # handoff it replaces, or deduplication would be a net loss on short ones.
-        header.append("### Session state\nA compaction handoff is already in the retained turns; not repeated here.")
+    if repeated:
+        replay_turns = [
+            [m for m in t if not is_compaction_handoff(m)] for t in window
+        ]
+        replay_turns = [t for t in replay_turns if t]
+        header.append(
+            "### Session state\n"
+            "A compaction handoff is already in the retained turns; not repeated here."
+        )
+    else:
+        replay_turns = window
 
-    digest = [_render_turn(t) for t in replay_turns[-last_turns:]]
+    digest = [_render_turn(t) for t in replay_turns]
     rendered = "\n\n".join(d for d in digest if d)
     if not rendered:
-        if handoff:
-            # The handoff is the state; nothing else worth replaying.
+        if repeated:
+            # The handoff was the state; nothing else in the window to replay.
             return "\n".join(header)
         # Turns exist but none carried visible text (e.g. only tool output).
         header.append(f"(The history file {_HISTORY_NONE})")
