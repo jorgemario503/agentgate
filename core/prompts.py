@@ -226,54 +226,88 @@ def _load_messages(history_path: str) -> tuple[list[dict], bool]:
 #:
 #: ``[Summary of <n> earlier turn(s), compacted to save context]`` — deepinfra, fireworks
 #: ``[Summary of <n> earlier turn(s>]``                      — local
+#: Each header continues with ``<n> earlier turn(s)`` and then a closing bracket,
+#: which must be the end of the header's line — ``\n`` or end of content.
+#: ``re.MULTILINE`` is not used: the header has to be at the start of the message.
+#: The header ends at its closing bracket; summary text may follow on the same line
+#: or on the next one. What matters is that the header is complete and that *some*
+#: text follows it — a bare header is not a handoff.
 _COMPACTION_HEADER_PATTERNS: tuple["re.Pattern[str]", ...] = (
-    re.compile(r"^\[Summary of \d+ earlier turn\(s\), compacted to save context\]"),
-    re.compile(r"^\[Summary of \d+ earlier turn\(s\)\]"),
+    re.compile(r"\A\[Summary of \d+ earlier turn\(s\), compacted to save context\]"),
+    re.compile(r"\A\[Summary of \d+ earlier turn\(s\)\]"),
 )
 
 
-def is_compaction_handoff(message: dict) -> bool:
-    """True when this message is a compaction handoff, where a runner writes one.
+def handoff_candidate(messages: list[dict]) -> tuple[int, str] | None:
+    """The one message that may be a runner-written compaction handoff, or None.
 
-    Two conditions, both structural:
+    **Exactly one candidate is considered**: the first message after any leading
+    system messages. A runner writes the handoff there, at the head of the compacted
+    transcript, and nowhere else. Looking further down the transcript would let a
+    later message that merely resembles a handoff — a user pasting a header, an
+    assistant quoting one — be treated as session state.
 
-    * **position** — a runner writes the handoff as a user-role message at the head
-      of the compacted transcript, and it is the only turn a compaction produces;
-    * **header** — one of the exact strings the runners emit, with a numeric turn
-      count. A looser match would accept ``[Summary of yesterday's meeting]``.
+    Two header forms are accepted, one per runner family::
 
-    Deliberately not a comparison of the summary's wording: two sessions can produce
-    handoffs that read alike while describing different work, and this question is
-    only "did a runner write one here".
+        [Summary of <n> earlier turn(s), compacted to save context]   deepinfra, fireworks
+        [Summary of <n> earlier turn(s)]                              local
+
+    The header must occupy its own line, and summary text must follow it: a bare
+    header with nothing after it is not a handoff.
+
+    Returns ``(index, content)`` or ``None``.
     """
-    if not isinstance(message, dict):
-        return False
-    if message.get("role") != "user":
+    index = 0
+    while index < len(messages) and isinstance(messages[index], dict) \
+            and messages[index].get("role") == "system":
+        index += 1
+    if index >= len(messages):
+        return None
+
+    message = messages[index]
+    if not isinstance(message, dict) or message.get("role") != "user":
+        return None
+    content = message.get("content")
+    if not isinstance(content, str):
+        return None
+
+    for pattern in _COMPACTION_HEADER_PATTERNS:
+        match = pattern.match(content)
+        if not match:
+            continue
+        # Summary text must follow the header line.
+        body = content[match.end():].strip()
+        return (index, content.strip()) if body else None
+    return None
+
+
+def is_compaction_handoff(message: dict) -> bool:
+    """True for the message shape a runner writes for a compaction handoff.
+
+    Position is not considered here — :func:`handoff_candidate` decides *which*
+    message is eligible. This answers only "does this text look like a handoff a
+    runner wrote", and is used to skip that one message when replaying a digest.
+    """
+    if not isinstance(message, dict) or message.get("role") != "user":
         return False
     content = message.get("content")
     if not isinstance(content, str):
         return False
-    head = content.lstrip()
-    return any(p.match(head) for p in _COMPACTION_HEADER_PATTERNS)
+    for pattern in _COMPACTION_HEADER_PATTERNS:
+        match = pattern.match(content)
+        if match and content[match.end():].strip():
+            return True
+    return False
 
 
 def retained_handoff(messages: list[dict]) -> str:
     """The handoff already present in the transcript, or "".
 
-    A resume must not re-supply what the conversation can already see. When this
-    returns text, the resume block describes the session without replaying the
-    handoff a second time.
+    Only the single candidate position is consulted; a handoff anywhere else is not
+    session state, it is conversation.
     """
-    for message in _turn_groups(messages)[:1]:
-        for entry in message:
-            if is_compaction_handoff(entry):
-                return str(entry.get("content", "")).strip()
-    # A compacted transcript puts the handoff first; scan the whole list as a
-    # fallback so an unusual ordering does not cause a silent duplicate.
-    for message in messages:
-        if is_compaction_handoff(message):
-            return str(message.get("content", "")).strip()
-    return ""
+    candidate = handoff_candidate(messages)
+    return candidate[1] if candidate else ""
 
 
 def _turn_groups(messages: list[dict]) -> list[list[dict]]:
@@ -364,12 +398,21 @@ def build_resume_block(
     # When the handoff falls outside the replay window, the digest never repeated it,
     # so it is left exactly as it was. Rewriting a block to remove something that was
     # not there costs tokens without removing a duplicate.
-    window = turns[-last_turns:]
-    repeated = any(is_compaction_handoff(m) for t in window for m in t)
+    # The candidate is identified by *index*, so exactly that message is omitted —
+    # not any message that resembles one. A later user message that pastes a header,
+    # and the assistant's reply to it, are conversation and must survive.
+    candidate = handoff_candidate(messages)
+    handoff = candidate[1] if candidate else ""
+    candidate_id = id(messages[candidate[0]]) if candidate else None
 
-    if repeated:
+    window = turns[-last_turns:]
+    in_window = bool(candidate) and any(
+        id(m) == candidate_id for t in window for m in t
+    )
+
+    if in_window:
         replay_turns = [
-            [m for m in t if not is_compaction_handoff(m)] for t in window
+            [m for m in t if id(m) != candidate_id] for t in window
         ]
         replay_turns = [t for t in replay_turns if t]
         header.append(
@@ -377,12 +420,15 @@ def build_resume_block(
             "A compaction handoff is already in the retained turns; not repeated here."
         )
     else:
+        # Either there is no handoff, or it sits outside the replay window and the
+        # digest never repeated it. Leave the block exactly as it was.
         replay_turns = window
+        handoff = "" if not candidate else handoff
 
     digest = [_render_turn(t) for t in replay_turns]
     rendered = "\n\n".join(d for d in digest if d)
     if not rendered:
-        if repeated:
+        if in_window:
             # The handoff was the state; nothing else in the window to replay.
             return "\n".join(header)
         # Turns exist but none carried visible text (e.g. only tool output).

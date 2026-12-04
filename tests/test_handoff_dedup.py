@@ -78,8 +78,9 @@ def test_a_handoff_is_recognised_by_its_exact_header():
     assert is_compaction_handoff(
         {"role": "user", "content": "[Summary of 3 earlier turn(s)]\nObjective: x"}
     )
-    # Leading whitespace tolerated; other roles are not handoffs.
-    assert is_compaction_handoff(
+    # Runners write the header at the start of the message; leading whitespace means
+    # it is not the shape a runner produced.
+    assert not is_compaction_handoff(
         {"role": "user", "content": "  [Summary of 3 earlier turn(s)]\nx"}
     )
     assert not is_compaction_handoff(
@@ -313,3 +314,90 @@ def test_the_digest_is_untouched_when_it_would_not_have_repeated_the_handoff(tmp
         "the digest was rewritten for a handoff it did not contain"
     )
     assert "q3" in block and "a3" in block
+
+
+# ---------------------------------------------------------------------------
+# Only the candidate position counts as session state
+# ---------------------------------------------------------------------------
+
+HEADER = "[Summary of 4 earlier turn(s), compacted to save context]"
+
+
+def test_a_later_user_message_pasting_a_header_keeps_both_messages(tmp_path):
+    """A header further down the transcript is conversation, not session state.
+
+    The user pastes an exact runner header; the assistant replies. Neither message is
+    the handoff candidate — that position is the head of the transcript — so both must
+    stay in the digest.
+    """
+    path = _write(tmp_path, "pasted_later.json", [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": "let's pick up the migration work"},
+        {"role": "assistant", "content": "sure, where were we?"},
+        {"role": "user", "content": f"{HEADER}\nI found this in the logs, is it ours?"},
+        {"role": "assistant", "content": "that is our compaction handoff, yes"},
+    ])
+    block = build_resume_block(path, "/ws")
+
+    assert "already in the retained turns" not in block, (
+        "a later pasted header was treated as the session's handoff"
+    )
+    assert "I found this in the logs, is it ours?" in block, (
+        "the user's message was dropped"
+    )
+    assert "that is our compaction handoff, yes" in block, (
+        "the assistant's reply was dropped"
+    )
+
+
+def test_a_header_with_same_line_text_is_recognised(tmp_path):
+    """The header may share its line with the summary text."""
+    path = _write(tmp_path, "sameline.json", [
+        {"role": "system", "content": "SYS"},
+        {"role": "user",
+         "content": f"{HEADER} Objective: fix the migration. Next: review."},
+        {"role": "user", "content": "continue"},
+        {"role": "assistant", "content": "next step is the index"},
+    ])
+    block = build_resume_block(path, "/ws")
+
+    assert "already in the retained turns" in block, (
+        "a same-line header was not recognised as the retained handoff"
+    )
+    assert "Objective: fix the migration" not in block
+
+
+def test_a_bare_header_with_no_summary_text_is_not_a_handoff(tmp_path):
+    """A header line with nothing after it is not session state."""
+    path = _write(tmp_path, "bare.json", [
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": HEADER},
+        {"role": "user", "content": "continue"},
+        {"role": "assistant", "content": "next step is the index"},
+    ])
+    block = build_resume_block(path, "/ws")
+    assert "already in the retained turns" not in block
+
+
+def test_the_candidate_is_the_first_message_after_leading_system_messages():
+    """Position, not a scan: leading system messages are skipped, nothing else."""
+    from core.prompts import handoff_candidate
+
+    messages = [
+        {"role": "system", "content": "SYS"},
+        {"role": "system", "content": "MORE"},
+        {"role": "user", "content": f"{HEADER}\nObjective: x"},
+        {"role": "user", "content": "continue"},
+    ]
+    candidate = handoff_candidate(messages)
+    assert candidate is not None
+    assert candidate[0] == 2
+
+    # A system message *after* a user message is not leading, so the candidate is
+    # whatever comes first — here a normal user turn.
+    other = [
+        {"role": "user", "content": "just a question"},
+        {"role": "system", "content": "SYS"},
+        {"role": "user", "content": f"{HEADER}\nObjective: x"},
+    ]
+    assert handoff_candidate(other) is None
