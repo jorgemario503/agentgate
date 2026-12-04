@@ -1,8 +1,17 @@
 # Session continuity slice — one handoff, only when needed
 
-**Status:** proposed. Specifies the carried-forward session-continuity work.
-**Base:** AgentGate `main` after #49. Agentdatabase 0.10.0.
+**Status:** handoff deduplication delivered (#52); episodic-recall audit closed with no
+runtime change (see *Findings* at the end).
+**Base:** AgentGate `main` after #52. Agentdatabase 0.10.0.
 **Predecessor:** compaction persistence (#51) — without it there is no summary to hand over.
+
+**Delivered so far.** Compaction persistence (#51) and resume-time handoff
+deduplication (#52): a retained handoff reaches the provider exactly once, recognised
+by position and a complete header ending its line. The remaining items below are
+still open.
+
+**Deferred throughout:** storage recovery, `recall_session`, and managed-guidance
+activation.
 
 ## Goal
 
@@ -43,9 +52,20 @@ for the same logical session.
 **One logical session, never a similarity match.** Two different questions, two
 different rules:
 
-* **Already in the transcript** — recognise it *there*. If the current transcript
-  carries a handoff (the compaction summary turn), no second one is added. This is a
-  structural check on the message list, not a comparison of wording.
+* **Already in the transcript** — recognise it *there*, by position and header. A
+  runner writes the handoff as a user-role message at the head of the compacted
+  transcript, with one of two exact headers:
+
+  ```
+  [Summary of <n> earlier turn(s), compacted to save context]   deepinfra, fireworks
+  [Summary of <n> earlier turn(s)]                              local
+  ```
+
+  A prefix match is not enough: a user can paste `[Summary of yesterday's meeting]`,
+  and treating that as a handoff would suppress a digest that never repeated it.
+  Skip only the handoff message — the turn keeps its ordinary user and assistant
+  messages. Leave the digest alone entirely when the handoff falls outside the replay
+  window, because then it never repeated it.
 * **Recovered from storage** — require an **exact, trusted logical-session identity**.
   Similar wording is insufficient: two sessions can produce summaries that read alike
   while describing different work. A reused thread ID is also insufficient: thread ids
@@ -86,11 +106,16 @@ blockers / next step survive.
 
 ## Order
 
-1. **Compaction persistence** (#51) — without a persisted summary there is nothing to
-   deduplicate against. Verify through actual compaction that the compacted transcript
-   keeps its summary and AgentDB persists it.
-2. **Dedupe and bounded handoff** — criteria 1–3.
-3. **Replay reduction** — criterion 4, measured against today's numbers above.
+1. ✅ **Compaction persistence** (#51) — delivered. Verified through actual compaction
+   that the compacted transcript keeps its summary and AgentDB persists it.
+2. ✅ **Dedupe of a retained handoff** (#52) — delivered for the in-transcript case and
+   the in-progress/resume criteria. Recognition is position + a complete header ending
+   its line; only that message is omitted, and the digest is untouched when the
+   handoff falls outside the replay window.
+3. ⬜ **Bounded handoff when state is missing** — criterion 2. Still open: a resume
+   with nothing retained supplies no handoff today.
+4. ⬜ **Replay reduction** — criterion 4, measured against today's numbers above.
+5. ✅ **Episodic-recall audit** — closed without a runtime change; see *Findings*.
 
 ## Open questions
 
@@ -100,4 +125,51 @@ blockers / next step survive.
   that identity comes from is the open question, because the thread id is an address,
   not a session.
 - **`recall_session` remains unjustified.** It is specified only if the fixtures show
-  older detail is still needed after a bounded handoff — no evidence of that yet.
+  older detail is still needed after a bounded handoff — no evidence of that yet, and
+  the episodic-recall audit below added none.
+- **Does episodic recall ever duplicate the transcript in a deployed target?** Not in
+  the audited `budget_optimized` deployment, where capture is off. Reopening that
+  question requires a deployment with response capture enabled *and* traces showing
+  meaningful duplication — see *Findings* for what would need to change to filter it
+  safely.
+
+## Findings — episodic recall audit (closed, no runtime change)
+
+**Question.** Does DeepInfra inject AgentDB episodic records whose content the agent
+already has in its retained transcript?
+
+**Audited deployment: response capture is disabled.** The effective `budget_optimized`
+profile sets `auto_persist_response: false`, so the runner never writes an agent
+response as an episodic record. Driving a four-turn session through the real
+`run_prompt` path with a scripted provider produced **0 episodic records** in the store
+and **0 recall blocks** in the outgoing request.
+
+The live store's only episodic records are four `directory_tracking` entries under a
+different agent id (`slack_assistant`), already excluded from injection by AgentDB's own
+`_INJECTION_EXCLUDED_KEY_PATTERNS`. None reach the prompt.
+
+**Duplication is real when capture is enabled.** Forcing `auto_persist_response: true`
+and replaying the same four-turn session through the middleware, the agent's own prior
+responses returned as recalled context: **304 of 1,077 recall characters (28%)** were
+text the transcript already held. All four handoff fields — objective, decisions,
+blockers, next step — were present in both the transcript and the recall block.
+
+**Why recall was preserved rather than filtered.**
+
+1. **History is trimmed after recall is assembled.** `_memory_parts` is built in
+   `run_prompt`; `_trim_history()` and `_maybe_compact_history()` run later, inside
+   `_call_deepinfra`. A turn can therefore be recalled for content the trimmed
+   transcript no longer contains — a case where dropping the episode would *lose*
+   state rather than duplicate it. Demonstrated: an old episode was recalled after the
+   turn that produced it had fallen outside the retained history.
+2. **AgentDB 0.10.0 response records lack a stable link to the transcript entry they
+   represent.** A record carries `{response, captured_at, profile}` and a session id —
+   no message id, no turn index. The only available signal is exact text matching,
+   which mis-reads a tool result holding identical text as coverage.
+
+With coverage unestablishable, the instructed default applies: preserve the episode.
+
+**Reopening condition.** Reopen only if a target deployment enables response capture
+**and** representative traces show meaningful duplication. At that point, evaluate a
+stable message identifier against the transcript actually sent to the provider — after
+trimming and compaction — rather than against the pre-trim message list.
