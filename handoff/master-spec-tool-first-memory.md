@@ -1,0 +1,111 @@
+# AgentDB and AgentGate spec — Tool-first memory
+
+This spec supersedes the initial **Scoped learned knowledge** spec.
+
+## Goal
+
+Improve task accuracy and reduce repeated context. Let agents look up learned guidance and older session details on demand. Give the model one brief automatic handoff when essential session state is missing. Keep scope, access, activation, and corrections under host control.
+
+| Asset | Pilot behavior |
+|---|---|
+| Learned guidance | Native search tool. Try a targeted nudge only when replay shows a recurring missed lookup. |
+| Episodic details | Keep the live transcript. Pilot authorized, same-session recall in place of raw episodic replay. |
+| Resume and compaction state | Supply one brief handoff when equivalent state is missing from retained history. |
+| Other governed memory | Preserve existing behavior, including conflict and override handling. |
+
+## Deployment baseline
+
+The November 21 AgentDB 0.7.0 deployment assessment found four directory-tracking records, no curated observations or canonicals, and 596 outcomes. Treat those counts as a dated baseline. The reviewed AgentGate checkout requires AgentDB 0.8.0 or later. Before the pilot, record the installed version, effective capture settings, both legacy consolidation paths, and candidate traces.
+
+A successful runner turn can be recorded as `task_complete`. Capture independent work-item outcomes separately. The automatic consolidation hook counts middleware events and can archive its sources. The AgentGate session-close synthesis flag controls a separate path. Keep pilot evidence outside both paths' candidate pools. [AgentGate dependency](https://github.com/jorgemario503/agentgate/blob/520202f4ac86943423da058fec40dc5e8a7eeea2/pyproject.toml#L43) · [Middleware event](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/src/agentdb/adapters/middleware.py#L169) · [Automatic consolidation](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/src/agentdb/interface/client.py#L676)
+
+## Scope decision (recorded after AgentDB #20)
+
+The pilot below was written before anything shipped. What actually shipped, and what
+that changes about this plan:
+
+| Piece | Status |
+|---|---|
+| **Maintainer-managed guidance** — one short instruction for a specific decision, selected by a maintainer-configured record key | **Delivered** as infrastructure (#48, #49). Selected guidance is **inactive** — see below. |
+| Per-request withdrawal of a record | **Delivered** — a consequence of the `select_unique()` lookup, not a separate mechanism |
+| Recall exclusion for the guidance namespace | **Delivered**, DeepInfra-specific, independent of selected guidance |
+| **Learned-claim lifecycle** (Milestone 1 below) | **Deferred.** Implemented and archived at branch `learned-claims-v1` / tag `learned-claims-v1-archive` in agentdb. No consumer needs it yet. |
+| **Automated distillation** (Milestone 2) | **Deferred.** Promotion thresholds and shadow replay have no evidence to tune against. |
+| **Learned search tool** (Milestone 3) | **Deferred.** Requires a taxonomy decision and a consumer. |
+| **Session continuity** (Milestone 4) | **Carried forward** as its own slice; compaction persistence is the first step. |
+
+### Why selected guidance is inactive
+
+Maintainer-managed guidance delivers only when the host can supply the **current
+logical work item's** verified repository and task. Nothing in the open-model runtime
+does: the workspace path is a scratch directory, `ADDITIONAL_DIRS` is a reach registry,
+conversation history is user- or model-controlled, and a process-wide setting cannot
+serve a shared bot. The runner therefore declines to deliver, and
+`managed_guidance_unavailable_reason()` reports `"no verified work item binding"`.
+
+Activation requires a real workflow that supplies that binding from trusted host state
+before each request. The seam is
+`DeepInfraRunner._verified_work_item_binding()`; its four conditions are documented in
+`README.md`. Until such a workflow exists, maintainer-managed guidance stays available
+but inactive.
+
+### What is actually active today
+
+* records under `memory/guidance/` never reach the model through generic recall
+  (DeepInfra only; the exclusion is a public `AgentDBMiddleware(exclude_key_prefixes=)`
+  option, and the other open-model runners do not pass it);
+* a withdrawn guidance record stops resolving on the next request;
+* the repo map injects at session start or resume, unchanged.
+
+## Milestone 1 — AgentDB claim lifecycle (deferred, see scope decision)
+
+- **Propose.** Create an immutable revision with one conditional claim, a stable knowledge ID, explicit `repository_id` and `task_type`, and snapshots of supporting and contradicting observations pinned to source IDs. Validate source existence, readability, and exact scope. Preserve source observations. Repeating the same proposal operation with the same content and evidence reuses the revision.
+- **Activate.** Publish the exact proposed revision after revalidating evidence and authorization. Enforce one active revision per knowledge ID. Record actor, time, and reason. Human-approval provenance requires an explicit human event.
+- **Suspend or replace.** Remove suspended revisions from search immediately. Replace revisions atomically and preserve history.
+- **Correct evidence.** Preserve `write()` conflict semantics. Durably invalidate dependent revisions when a genuine conflict contests a referenced observation or an authorized action explicitly withdraws, corrects, or rescopes it. Use source-ID-based supersession when a repeat write cannot express the correction, including same-text rescoping. An unrelated record sharing a key leaves the claim valid. Conflict closure, sibling deletion, or restoring the original evidence must not resurrect a revision without explicit revalidation and activation.
+- **Retrieve.** Before candidate caps or ranking, require active state, exact scope, valid evidence, and readability of all required sources. Apply query-dependent relevance and allow an empty result. Return structured claim revisions and metadata without raw source excerpts. Loss of access for one caller affects that caller's results.
+- **Inspect.** Let authorized callers inspect proposal state, revision history, evidence references, lifecycle actors, and withdrawal reasons.
+
+AgentGate supplies repository identity and an opaque, nonempty task type. Generated text cannot establish or broaden scope. Keep learned claims out of generic retrieval and legacy consolidation. Guard their lifecycle against generic writes and deletes. Prefer the existing `memories` table if it can enforce those guarantees. Preserve compatibility with existing record kinds and databases.
+
+Exclude invalidated and superseded claims from search immediately. Preserve enough lineage to explain the decision. Configurable retention and dependency-aware purging are follow-up work. If embeddings are later justified, index active revisions outside the request path. Deduplicate jobs by revision, content digest, and embedding model. Remove withdrawn revisions from the active index.
+
+**Acceptance tests** cover proposal invisibility before activation, exact scope, abstention on unrelated queries, candidate starvation, source authorization under deny-by-default policy, concurrent replacement, same-text rescoping, edit-then-restore before any read, explicit archive or deletion, and unrelated same-key siblings. Confirm that resolving a conflict does not make invalidated guidance reappear. The deterministic fixture exercises the API independently of any promotion threshold.
+
+## Milestone 2 — AgentGate observation capture and shadow distillation (deferred)
+
+Pilot one repository and two common task types. Capture user corrections, verified checks, and confirmed failure causes. Each observation carries a stable source-event ID, work-item ID, repository, task type, author, provenance, and evidence reference. Personal preferences also require an explicit user subject.
+
+Deduplicate repeated delivery by source-event ID. Keep agreeing observations from independent work items. Raw response capture and legacy synthesis are optional deployment choices.
+
+Trigger retryable shadow processing when verified evidence changes, limited to the affected scope. Try three independent work items as a starting threshold for inferred patterns. Retries and summaries of one work item count once. Agents can draft observations and claims. The host owns promotion. Explicit corrections can withdraw affected guidance immediately. Select a synthesis model after comparing grounded claims on chronological replay.
+
+## Milestone 3 — AgentGate learned search and feedback (deferred)
+
+Register `search_learned_knowledge(query)` in the shared native tool registry on one open-model runner. Bind the repository, task type, and caller at dispatch. Expose the tool only with resolved scope. Start with this description:
+
+> Search prior lessons for the current repository and task. Use this when choosing verification steps, diagnosing a recurring failure, or checking an unclear repository convention. Include the component, symptom, or decision.
+
+Start with scoped lexical relevance. Return a few claims with a trigger, action, short rationale, and revision ID, or an empty result. The model decides whether to search. Test a targeted nudge before the relevant decision only when replay shows missed lookups. Test semantic lookup separately.
+
+Record which revisions the agent saw, which checks it performed, and what verified outcomes or user corrections established. Retrieval counts as exposure. A recorded action can establish adoption. Verified evidence can justify revising the claim. Keep model-facing memory mutation outside the pilot.
+
+Bound how long full tool results are replayed. Preserve valid assistant/tool message pairs when pruning. Test that withdrawn or out-of-scope claim text stops replaying after a scope change or correction.
+
+## Milestone 4 — Episodic recall and summary recovery (carried forward)
+
+Fix summary persistence independently on DeepInfra, Fireworks, and Local. Their compaction callbacks call the removed `checkpoint()` before `write_compaction_summary()`, which can skip the AgentDB write. Test the real callback path against an API without `checkpoint()`. [AgentGate callback](https://github.com/jorgemario503/agentgate/blob/520202f4ac86943423da058fec40dc5e8a7eeea2/runners/deepinfra.py#L961) · [AgentDB changelog](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/CHANGELOG.md#L24)
+
+Make compaction handoffs idempotent by logical session and covered history range. Make recovery state durable before dropping the covered history. On resume, look up the handoff by exact logical session. If equivalent state is already loaded, skip the duplicate. Otherwise supply one brief block covering the objective, decisions, open work, and next step.
+
+Pilot a read-only `recall_session(query)` tool for retained details from the authorized current session. Return bounded excerpts with references. Filter automatic raw episodic replay and similarity-selected resume summaries before they consume selection budget. Use representative retained history for evaluation. Test duplicate episodes, intact history, missing history, unrelated summary hits, and reused thread IDs. Keep a rollback flag. Verify Claude's tool and native resume behavior separately before extending the rollout.
+
+## AgentGate decision record
+
+| Decision | Direction |
+|---|---|
+| DEC-507 · Taxonomy | Use a predefined host taxonomy. Prefer explicit workflow or issue labels. Let the classifier abstain. Re-evaluate on intent changes. |
+| DEC-508 · Repository and first turn | Resolve identity from current work-item evidence. Skip learned reads and scoped evidence writes while unresolved. A mature repository can expose search on turn one when scope is known. Rebind on repo switches. |
+| DEC-509 · Promotion | Use evidence-triggered shadow replay. Three independent work items is a trial threshold. Choose the synthesis model using replay quality and cost. |
+| DEC-510 · Relevance and cost | Compare no learned context, tool-only, tool plus targeted nudge, and direct guidance. Measure correct checks and diagnoses, missed or irrelevant calls, total tokens including schemas and replies, and latency. Preserve the generic composite-score default. |
+| Transfer | Keep V1 repository-local. Later require explicit, revocable user approval for the claim revision, destination repository, and task type. |

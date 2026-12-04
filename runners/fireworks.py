@@ -961,8 +961,15 @@ class FireworksRunner:
             ) from e
         self._agent_id = platform.agent_id
         self._agentdb = db
+        from core.context.recall_exclusion import middleware_kwargs
+
+        # Compaction summaries are excluded from generic recall here too: a handover
+        # belongs to the session that wrote it, whichever runner reads the store.
+        # Selected guidance is not delivered by this runner, so its namespace is not
+        # part of this runner's exclusion (see the managed-guidance policy in #50).
         self._agentdb_middleware = AgentDBMiddleware(
-            db=db, agent_id=platform.agent_id, capabilities=SERVERLESS_CAPABILITIES
+            db=db, agent_id=platform.agent_id, capabilities=SERVERLESS_CAPABILITIES,
+            **middleware_kwargs(AgentDBMiddleware, include_guidance=False),
         )
         self._agentdb_api.bind(self._agentdb_middleware)
 
@@ -1041,8 +1048,16 @@ class FireworksRunner:
             agent_id = self._agent_id
 
             def on_compact(summary: str) -> None:
+                # Persist the handover text. ``checkpoint()`` used to be called
+                # first, as a tombstone marking that a session had compacted; it was
+                # removed in agentdb 0.8.0 because nothing read it and it rendered as
+                # content-free noise. It is gone from this call site too.
+                #
+                # Deliberately one operation, not two: the previous version shared a
+                # single ``try`` with the removed call, so its AttributeError meant
+                # the summary was never written — a missing method silently disabled
+                # persistence instead of reporting it.
                 try:
-                    db.checkpoint(agent_id=agent_id, session_id=thread_id)
                     db.write_compaction_summary(
                         agent_id=agent_id, session_id=thread_id, summary=summary
                     )

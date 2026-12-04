@@ -634,6 +634,22 @@ Two caveats worth stating plainly:
 The exclusion is an exact prefix: `memory/team/guidance/migration` is an ordinary key
 and is unaffected.
 
+### Compaction summaries are excluded on every runner
+
+A second namespace is excluded from generic recall, **on every runner** that injects
+recall (DeepInfra, Local, Fireworks, and Claude):
+
+| Prefix | Why |
+|---|---|
+| `memory/compaction/summary/` | A session handover belongs to the session that wrote it. Matching one by wording is the cross-session leak a resume must not have. |
+
+This carries no policy and is not tied to guidance: a summary written by one session
+must not reach another whichever runner reads the store. Unlike the guidance prefix,
+it is applied everywhere rather than DeepInfra-wide.
+
+Excluding the *record* costs nothing on resume — the copy retained in the compacted
+transcript is what a resume reads, and it stays exactly where it is.
+
 ## Repo map and `ADDITIONAL_DIRS`
 
 ### What the repo map is

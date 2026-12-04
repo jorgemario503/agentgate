@@ -191,8 +191,16 @@ class ClaudeRunner:
                 f"AgentDB is enabled but its adapters could not be imported: {e}. "
                 "Reinstall 'agentdatabase' or set AGENTDB_ENABLED=false."
             ) from e
+        from core.context.recall_exclusion import middleware_kwargs
+
+        # Claude injects generic recall through prepare_turn_async into its enriched
+        # prompt, so a compaction summary written by one session would be just as
+        # visible to another here. Excluded for the same reason as the open-model
+        # runners. Selected guidance is not delivered by this runner, so its namespace
+        # is not part of this exclusion (see the managed-guidance policy in #50).
         self._agentdb_middleware = AgentDBMiddleware(
-            db=db, agent_id=platform.agent_id, capabilities=CLAUDE_CAPABILITIES
+            db=db, agent_id=platform.agent_id, capabilities=CLAUDE_CAPABILITIES,
+            **middleware_kwargs(AgentDBMiddleware, include_guidance=False),
         )
 
     def list_pending_conflicts(self) -> list:
