@@ -229,12 +229,15 @@ def _load_messages(history_path: str) -> tuple[list[dict], bool]:
 #: Each header continues with ``<n> earlier turn(s)`` and then a closing bracket,
 #: which must be the end of the header's line — ``\n`` or end of content.
 #: ``re.MULTILINE`` is not used: the header has to be at the start of the message.
-#: The header ends at its closing bracket; summary text may follow on the same line
-#: or on the next one. What matters is that the header is complete and that *some*
-#: text follows it — a bare header is not a handoff.
+#: A complete header, then a line break, then summary text.
+#:
+#: The newline is required, not merely tolerated. A runner writes the header as its
+#: own line and puts the summary underneath, so text on the *same* line as the
+#: bracket is not the shape a runner produced — and accepting it would let a message
+#: that merely starts with a header-shaped phrase be treated as session state.
 _COMPACTION_HEADER_PATTERNS: tuple["re.Pattern[str]", ...] = (
-    re.compile(r"\A\[Summary of \d+ earlier turn\(s\), compacted to save context\]"),
-    re.compile(r"\A\[Summary of \d+ earlier turn\(s\)\]"),
+    re.compile(r"\A\[Summary of \d+ earlier turn\(s\), compacted to save context\]\n"),
+    re.compile(r"\A\[Summary of \d+ earlier turn\(s\)\]\n"),
 )
 
 
@@ -252,8 +255,9 @@ def handoff_candidate(messages: list[dict]) -> tuple[int, str] | None:
         [Summary of <n> earlier turn(s), compacted to save context]   deepinfra, fireworks
         [Summary of <n> earlier turn(s)]                              local
 
-    The header must occupy its own line, and summary text must follow it: a bare
-    header with nothing after it is not a handoff.
+    The header must occupy its own line — a newline follows the closing bracket — and
+    nonblank summary text must follow that newline. A bare header, or one with text
+    on the same line, is not a handoff.
 
     Returns ``(index, content)`` or ``None``.
     """
@@ -275,9 +279,9 @@ def handoff_candidate(messages: list[dict]) -> tuple[int, str] | None:
         match = pattern.match(content)
         if not match:
             continue
-        # Summary text must follow the header line.
-        body = content[match.end():].strip()
-        return (index, content.strip()) if body else None
+        # The pattern consumes the header *and its newline*; summary text must follow.
+        body = content[match.end():]
+        return (index, content.strip()) if body.strip() else None
     return None
 
 

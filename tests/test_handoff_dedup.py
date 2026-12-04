@@ -350,8 +350,12 @@ def test_a_later_user_message_pasting_a_header_keeps_both_messages(tmp_path):
     )
 
 
-def test_a_header_with_same_line_text_is_recognised(tmp_path):
-    """The header may share its line with the summary text."""
+def test_a_header_with_same_line_text_is_not_a_handoff(tmp_path):
+    """A runner puts the header on its own line; text on the same line is not one.
+
+    Treating it as a handoff would drop a message the digest would otherwise have
+    carried, so the user's text must stay.
+    """
     path = _write(tmp_path, "sameline.json", [
         {"role": "system", "content": "SYS"},
         {"role": "user",
@@ -361,10 +365,15 @@ def test_a_header_with_same_line_text_is_recognised(tmp_path):
     ])
     block = build_resume_block(path, "/ws")
 
-    assert "already in the retained turns" in block, (
-        "a same-line header was not recognised as the retained handoff"
+    assert "already in the retained turns" not in block, (
+        "a same-line header was treated as a retained handoff"
     )
-    assert "Objective: fix the migration" not in block
+    assert "Objective: fix the migration" in block, (
+        "the user's text was dropped from the digest"
+    )
+    assert "next step is the index" in block, (
+        "the assistant's reply was dropped from the digest"
+    )
 
 
 def test_a_bare_header_with_no_summary_text_is_not_a_handoff(tmp_path):
