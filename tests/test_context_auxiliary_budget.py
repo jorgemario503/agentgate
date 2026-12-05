@@ -148,9 +148,26 @@ class TestFallbackIsHonest:
         client = aux_client(summary_model="")
         import asyncio
         out = asyncio.run(client._summarize_tool_result("x" * 50_000, "Bash"))
-        assert "truncated" in out.lower()
-        assert "execution archive" in out
+        assert "source was" in out.lower(), "the notice must state the source size"
+        # With no store attached, the notice must NOT claim archival preservation.
+        assert "NOT archived" in out
         assert client.provider.calls == [], "no request should be made without a model"
+
+    def test_the_archival_claim_requires_a_real_artifact(self, aux_client, tmp_path):
+        """The notice may claim preservation only when a reference exists."""
+        from core.context.artifacts import ArtifactStore
+
+        client = aux_client(summary_model="")
+        client._artifact_store = ArtifactStore(tmp_path / "art")
+        client._workspace_id = "ws"
+
+        import asyncio
+        out = asyncio.run(
+            client._summarize_tool_result("y" * 50_000, "Bash", archive_ref_id="abc123")
+        )
+        assert "abc123" in out
+        assert "tool_result_read" in out
+        assert "NOT archived" not in out
 
     def test_an_unfittable_chunk_is_refused_not_sent(self, aux_client, monkeypatch):
         """If even a minimal request cannot fit, nothing is sent."""
@@ -163,7 +180,9 @@ class TestFallbackIsHonest:
         import asyncio
         out = asyncio.run(client._summarize_tool_result("x" * 20_000, "Bash"))
         assert client.provider.calls == [], "an unfittable auxiliary request was sent"
-        assert "preserved in the execution archive" in out
+        # The result is a labelled truncation, not a claim of preservation.
+        assert "source was" in out.lower()
+        assert "NOT archived" in out
 
 
 class TestLegacyCompactionCannotBecomeReachable:

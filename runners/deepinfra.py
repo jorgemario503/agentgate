@@ -121,6 +121,14 @@ SUMMARY_MAX_TOKENS = _SETTINGS.summary_max_tokens
 SUMMARY_TEMPERATURE = _SETTINGS.summary_temperature
 SUMMARY_CHUNK_CHARS = _SETTINGS.summary_chunk_chars
 COMPACT_TRIGGER_RATIO = 0.7
+
+#: Maximum auxiliary summarisation requests in flight at once. Bounds
+#: concurrent expenditure and avoids provider rate-limit bursts.
+AUX_MAX_CONCURRENCY = 3
+#: Maximum chunks one oversized tool result may be split into. Beyond this the
+#: remainder is archived and explicitly reported as not summarised, rather than
+#: silently queued.
+AUX_MAX_CHUNKS = 8
 COMPACT_TARGET_RATIO = 0.5
 
 def _estimate_tokens(obj: Any) -> int:
@@ -316,6 +324,11 @@ class DeepInfraAgentClient:
         self._ephemeral_context: Optional[str] = None
         self.on_compact = on_compact
         self._tool_pipeline = tool_pipeline
+        # Archival store for raw tool results, independent of the optional
+        # compression pipeline. Set by the runner at construction; None here so
+        # a directly-constructed client degrades to "no archival claim" rather
+        # than a false one.
+        self._artifact_store = None
         # Open-model skills (OFF by default); see runners/local.py.
         self._skills_context = skills_context
         self._skill_session = skill_session
@@ -456,21 +469,14 @@ class DeepInfraAgentClient:
             self._emit_budget_event(report, event="rejected")
             raise ContextBudgetExceeded(report)
 
-        # Re-splice the ephemeral context onto the projected view: projection
-        # works on the archive, which does not carry this turn's injection.
-        projected = list(projection.messages)
-        if self._ephemeral_context or outgoing:
-            last_user = None
-            for i in range(len(projected) - 1, -1, -1):
-                if projected[i].get("role") == "user":
-                    last_user = i
-                    break
-            if last_user is not None and self._ephemeral_context:
-                projected.insert(
-                    last_user,
-                    {"role": "system", "content": self._ephemeral_context},
-                )
+        # Re-splice this turn's ephemeral context onto the projected view.
+        # Projection works on the archive, which does not carry it.
+        projected = self._with_ephemeral_context(projection.messages)
 
+        # The gate measures what will ACTUALLY be sent. A projection that fits
+        # the archive can still exceed the budget once ephemeral context, skill
+        # reactivation messages or tool schemas are added — so this final
+        # measurement is the binding one, and it is enforced.
         report = budget.measure(
             projected,
             tool_schemas=schema_list,
@@ -478,7 +484,47 @@ class DeepInfraAgentClient:
             reduction_passes=len(attempted),
         )
         self._last_budget_report = report
+
+        if not report.permitted:
+            # A rejected final report must never become a sent request, and must
+            # never emit a "permitted" event. Earlier versions recorded the
+            # report and returned regardless, which logged a false allow and
+            # shipped an over-budget request: the invariant this gate exists for.
+            self._emit_budget_event(report, event="rejected")
+            raise ContextBudgetExceeded(report)
+
         self._emit_budget_event(report, event="permitted")
+        return projected
+
+    def _with_ephemeral_context(self, messages: list[dict]) -> list[dict]:
+        """Re-attach this turn's per-request messages to a projected view.
+
+        Two things live outside the archive and must be restored:
+
+        * the ephemeral context block (repo map, recalled memory, guidance);
+        * **skill reactivation messages**, which ``_build_outgoing_messages``
+          inserts when a trimmed active skill needs its instructions restored.
+
+        An earlier version restored only the ephemeral block, so when CLM was
+        active a reactivated skill's instructions were silently dropped from the
+        request even though a non-CLM request would have carried them. Skill
+        instructions are mandatory content and keep their lower-trust USER role
+        — they are never re-labelled as system.
+        """
+        projected = list(messages)
+        skill_msgs = self._skill_reactivation_messages()
+        if not (self._ephemeral_context or skill_msgs):
+            return projected
+
+        for i in range(len(projected) - 1, -1, -1):
+            if projected[i].get("role") == "user":
+                for message in reversed(skill_msgs):
+                    projected.insert(i, message)
+                if self._ephemeral_context:
+                    projected.insert(
+                        i, {"role": "system", "content": self._ephemeral_context}
+                    )
+                break
         return projected
 
     def _context_budget(self):
@@ -758,18 +804,58 @@ class DeepInfraAgentClient:
             {"role": "user", "content": prefix + text},
         ]
 
-    async def _summarize_tool_result(self, result: str, tool_name: str) -> str:
+    def _preserve_tool_result(self, text: str, tool_name: str) -> str:
+        """Store the raw tool output and return its artifact id ("" on failure).
+
+        Unconditional: archival preservation must not depend on whether the
+        optional compression feature is enabled. Idempotent — the store is
+        content-addressed per scope, so storing the same bytes twice is free.
+
+        Returns an empty string when no store is available, and callers must
+        then NOT claim archival preservation.
+        """
+        store = self._artifact_store
+        if store is None or not isinstance(text, str) or not text:
+            return ""
+        try:
+            ref = store.put(self.session_id, self._workspace_id, text.encode("utf-8"))
+            return getattr(ref, "artifact_id", "") or str(ref)
+        except Exception as e:
+            print(f"[clm] tool result not archived ({tool_name}): {e}")
+            return ""
+
+    async def _summarize_tool_result(
+        self, result: str, tool_name: str, *, archive_ref_id: str = ""
+    ) -> str:
+        """Reduce an oversized tool result, stating exactly what was lost.
+
+        Every branch names what happened (summarised in full, partially
+        summarised, or truncated), how much of the source it covers, and where
+        the untouched original lives. An earlier version filtered failed chunks
+        out of the concatenation and merged only a leading slice, so the model
+        received a summary that read as complete while whole segments were
+        missing, and the archival claim was made even when nothing had been
+        stored.
+        """
         cap = self._max_tool_result_chars
+        total = len(result)
+        where = (
+            f"original stored as artifact {archive_ref_id}; retrieve it with "
+            f"tool_result_read('{archive_ref_id}')"
+            if archive_ref_id
+            else "the original was NOT archived (no artifact store available)"
+        )
+
+        def composed(text: str) -> str:
+            return f"{text}\n...[source was {total:,} chars; {where}]"
+
         budget = self._auxiliary_budget()
         if budget is None:
-            # No summary model: reduction is a hard truncation, and the notice
-            # says so explicitly rather than implying a summary was produced.
-            return (result[:cap]
-                    + f"\n...[original {len(result):,} chars; truncated to {cap:,} "
-                      f"because no summary model is configured; full output is "
-                      f"preserved in the execution archive]")
+            # No summary model: a deterministic truncation, honestly labelled.
+            return composed(result[:cap])
+
         chunk_size = SUMMARY_CHUNK_CHARS
-        chunks = [result[i:i + chunk_size] for i in range(0, len(result), chunk_size)]
+        chunks = [result[i:i + chunk_size] for i in range(0, total, chunk_size)]
         n = len(chunks)
 
         def build_prefix(label: str) -> str:
@@ -778,21 +864,29 @@ class DeepInfraAgentClient:
                 f"preserving all technical details:\n\n"
             )
 
-        # Reserve output against the summary model's own window, capped by the
-        # configured summary length. Never the old chars/3.5 arithmetic.
         per_chunk_tokens = min(
             SUMMARY_MAX_TOKENS or 2_048,
             max(256, budget.limit.tokens // (2 * max(1, n))),
         )
 
-        async def _do_summarize(text: str, label: str) -> str:
+        async def _do_summarize(text: str, label: str):
+            """Return (summary, coverage_note). Never silently drops content."""
             prefix = build_prefix(label)
             fitted = self._fit_chunk_to_budget(prefix, text, budget)
             if not fitted:
-                print(f"[clm] auxiliary request for {label} cannot fit "
-                      f"{budget.limit.describe} — refusing to send")
-                return ""
+                return "", f"{label}: nothing summarised (could not fit)"
+            coverage = ""
+            if len(fitted) < len(text):
+                # The tail of this chunk was never sent. Say so; it is not lost
+                # (the original is archived) but it is not summarised either.
+                coverage = (
+                    f"{label}: summarised first {len(fitted):,} of "
+                    f"{len(text):,} chars; remainder archived, not summarised"
+                )
             report = budget.measure(self._summary_messages(prefix, fitted))
+            if not report.permitted:
+                self._emit_budget_event(report, event="rejected", auxiliary=True)
+                return "", f"{label}: refused (over budget)"
             self._emit_budget_event(report, event="permitted", auxiliary=True)
             try:
                 completion = await self._client.chat.completions.create(
@@ -802,30 +896,57 @@ class DeepInfraAgentClient:
                        if SUMMARY_TEMPERATURE is not None else {}),
                     messages=self._summary_messages(prefix, fitted),
                 )
-                return completion.model_dump(exclude_none=True)["choices"][0]["message"]["content"].strip()
+                return (completion.model_dump(exclude_none=True)
+                        ["choices"][0]["message"]["content"].strip()), coverage
             except Exception as e:
                 print(f"[deepinfra] tool result summarization failed ({label}): {e}")
-                return ""
+                return "", f"{label}: summarisation FAILED (archived only)"
 
         labels = [f"part {i + 1}/{n}" if n > 1 else "full content" for i in range(n)]
-        summaries = list(await asyncio.gather(*[
-            _do_summarize(c, l) for c, l in zip(chunks, labels)
+
+        # Bounded concurrency. An unbounded gather would fire one request per
+        # chunk simultaneously: unbounded in-flight expenditure, a burst that
+        # trips provider rate limits, and a failure mode where cancelling one
+        # chunk leaves the others' cost already spent. The semaphore caps how
+        # many auxiliary requests exist at once; the per-result chunk count is
+        # capped separately so a single huge result cannot queue hundreds.
+        semaphore = asyncio.Semaphore(AUX_MAX_CONCURRENCY)
+
+        async def _guarded(text: str, label: str):
+            async with semaphore:
+                return await _do_summarize(text, label)
+
+        outcomes = list(await asyncio.gather(*[
+            _guarded(c, l) for c, l in zip(chunks[:AUX_MAX_CHUNKS], labels)
         ]))
-        valid = [s for s in summaries if s]
-        if not valid:
-            return (result[:cap]
-                    + f"\n...[original {len(result):,} chars; summarization could not "
-                      f"fit the summary model's budget, truncated to {cap:,}; full "
-                      f"output is preserved in the execution archive]")
-        combined = "\n\n".join(valid)
+        for skipped in labels[AUX_MAX_CHUNKS:]:
+            outcomes.append(("", f"{skipped}: not summarised (chunk limit); archived only"))
+
+        summaries = [text for text, _ in outcomes if text]
+        notes = [note for _, note in outcomes if note]
+
+        if not summaries:
+            # Nothing summarised: deterministic truncation, labelled as such.
+            return composed(result[:cap])
+
+        combined = "\n\n".join(summaries)
+        partial = len(summaries) < n or bool(notes)
+        header = (
+            f"[summary of {len(summaries)}/{n} source segment(s)"
+            + ("" if not partial else ", PARTIAL — see coverage notes") + "]"
+        )
+        report_lines = ""
+        if notes:
+            report_lines = "\n[coverage]" + "".join(f"\n- {note}" for note in notes)
+
         if len(combined) > cap:
-            final = await _do_summarize(combined[:chunk_size], "final merge")
-            if final:
-                return final
-            return (combined[:cap]
-                    + f"\n...[reduced to {cap:,} chars after summarization; full "
-                      f"output is preserved in the execution archive]")
-        return combined
+            # Do NOT merge a leading slice and present it as the whole. Truncate
+            # deterministically and disclose both facts.
+            return composed(
+                header + "\n" + combined[:cap] + report_lines
+                + f"\n[summary itself exceeded {cap:,} chars; truncated]"
+            )
+        return composed(header + "\n" + combined + report_lines)
 
     async def receive_response(self):
         for _ in range(self.max_tool_iterations):
@@ -891,6 +1012,18 @@ class DeepInfraAgentClient:
                         result_text = await self._run_handler(tool, args)
                 else:
                     result_text = await self._run_handler(tool, args)
+
+                # Preserve the ORIGINAL result before any lossy transformation.
+                #
+                # Everything downstream (compression, summarisation) may reduce
+                # this text and then claim "the full output is preserved in the
+                # execution archive". Before CLM that claim was only true when
+                # the optional compression feature happened to be enabled, which
+                # made a durability guarantee depend on an unrelated flag. Here
+                # the raw handler output is stored unconditionally and the
+                # reference travels with every reduced form.
+                archive_ref_id = self._preserve_tool_result(result_text, name)
+
                 # Skill instructions must be returned exactly: bypass lossy
                 # compression and cap-based summarisation for skill_read.
                 _is_skill_read = self._skill_session is not None and is_skill_read_tool(name)
@@ -901,7 +1034,9 @@ class DeepInfraAgentClient:
                 if not _is_skill_read and len(result_text) > cap:
                     print(f"[deepinfra] tool '{name}' returned {len(result_text):,} chars "
                           f"(cap {cap:,}) — chunk-summarizing")
-                    result_text = await self._summarize_tool_result(result_text, name)
+                    result_text = await self._summarize_tool_result(
+                        result_text, name, archive_ref_id=archive_ref_id
+                    )
                 self.messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -1300,6 +1435,14 @@ class DeepInfraRunner:
         # class of defect where a blank window silently disabled every guard.
         client._budget = self._build_context_budget(self._model.model_id)
         client._workspace_id = workspace_path
+        # The raw-result archive must exist whether or not optional compression
+        # is enabled. Built here unconditionally so "preserved in the archive"
+        # is a guarantee, not a side effect of a feature flag.
+        from core.context.artifacts import ArtifactStore
+        _artifact_root = _cfg.TOOL_ARTIFACT_DIR.strip()
+        client._artifact_store = ArtifactStore(
+            Path(_artifact_root) if _artifact_root else Path(store.base) / "_artifacts"
+        )
         # Resolve the failure-index handler against the live client, so it reads
         # the archive as it stands at call time rather than a stale snapshot.
         _index_holder["client"] = client

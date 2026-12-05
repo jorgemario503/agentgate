@@ -96,8 +96,10 @@ class ProjectionPolicy:
     #: Turns a consolidation checkpoint absorbs. Beyond this the oldest turns
     #: fold into the checkpoint instead of accumulating.
     consolidation_window_turns: int = 60
-    #: Maximum characters of one carried mandate shown in the checkpoint. The
-    #: entry is never dropped, only abbreviated; the archive holds the full text.
+    #: DEPRECATED and inert. Mandates are carried complete; there is no
+    #: character-level abbreviation of mandatory content. Retained only so an
+    #: existing construction site does not raise. Removing this field would be
+    #: preferable once no caller sets it.
     mandate_preview_chars: int = 400
     #: Retained for backward compatibility of the policy object. Mandates are
     #: no longer capped inline: every applicable constraint is preserved and the
@@ -576,11 +578,15 @@ def _consolidate(
         if not text:
             continue
         reference = archive_ref(session_id, workspace_id, index)
-        # Bound each entry's LENGTH, never drop an entry. The archive keeps the
-        # full text; the reference makes it retrievable. A constraint is
-        # therefore always present in the digest, at worst abbreviated.
-        if len(text) > policy.mandate_preview_chars:
-            text = text[: policy.mandate_preview_chars].rstrip() + " ..."
+        # Complete text, always. An earlier version abbreviated each mandate to
+        # 400 characters, which preserved the *entry* while silently discarding
+        # the requirement inside it — a rule stated at character 500 was never
+        # delivered. Preserving every entry is not preserving every mandate's
+        # content, and only the second is what the invariant requires.
+        #
+        # No character, line or length limit is applied here. The budget gate
+        # absorbs the cost: if the complete mandatory set does not fit, the
+        # request is refused rather than shortened.
         mandates.append(f"- [{reference}] {text}")
         mandate_pairs.append((reference, text))
 
