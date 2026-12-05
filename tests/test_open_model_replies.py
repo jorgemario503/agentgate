@@ -178,6 +178,40 @@ _ORDINARY_SHAPES = {
     ),
 }
 
+_VERDICT = "No critical issues were found."
+_COMPONENTS = [
+    "Auth", "Caching", "Config", "Context", "Errors", "History", "Injection",
+    "Logging", "Memory", "Metrics", "Migrations", "Packaging", "Prompts",
+    "Runners", "Sessions", "Skills", "Slack", "Storage", "Telemetry", "Tests",
+    "Timeouts", "Tokens", "Tools", "Tracing", "Utils", "Validation", "Webhooks",
+    "Workers", "Wrappers", "Zones",
+]
+
+#: A report that prints one verdict under 30 distinct headings. The verdict is
+#: most of the reply's words, but it never repeats twice in a row: the headings
+#: between the verdicts are what the user asked for.
+_STRUCTURED_REPORT = "\n".join(f"## {name}\n{_VERDICT}" for name in _COMPONENTS)
+
+#: Loops that a global "how much of this reply is repeated words" measure
+#: accepts as long as the verdict's share stays under its threshold. They are
+#: what a length- or share-only rule lets through.
+_LOOP_HIDING_IN_A_REPORT = {
+    "one heading, then a long loop": f"## Auth\n{_VERDICT}\n"
+    + "\n".join([_VERDICT] * 60),
+    "two headings, a loop under each": "## A\n"
+    + "\n".join([_VERDICT] * 40)
+    + "\n## B\n"
+    + "\n".join([_VERDICT] * 40),
+}
+
+_STRUCTURED_REPORTS = {
+    "30 headings, one verdict each": _STRUCTURED_REPORT,
+    "30 headings, verdict plus detail": "\n".join(
+        f"## {name}\n{_VERDICT} Verified the module endpoints and its guards."
+        for name in _COMPONENTS
+    ),
+}
+
 
 @pytest.mark.parametrize("shape", _LOOPING_SHAPES)
 def test_sustained_loop_is_reported(shape):
@@ -188,6 +222,23 @@ def test_sustained_loop_is_reported(shape):
 @pytest.mark.parametrize("shape", _ORDINARY_SHAPES)
 def test_ordinary_reply_is_published(shape):
     assert completion_error("stop", _ORDINARY_SHAPES[shape], has_tool_calls=False) is None
+
+
+@pytest.mark.parametrize("shape", _STRUCTURED_REPORTS)
+def test_structured_report_is_published(shape):
+    """A verdict repeated under distinct headings is a report, not a loop.
+
+    Regression: the verdict is 71% of the reply's words, so a measure that
+    counts repeated words across the whole reply rejected this as a loop.
+    """
+    assert completion_error("stop", _STRUCTURED_REPORTS[shape], has_tool_calls=False) is None
+
+
+@pytest.mark.parametrize("shape", _LOOP_HIDING_IN_A_REPORT)
+def test_loop_behind_a_heading_is_still_reported(shape):
+    """Publishing structured reports must not create a hole for real loops."""
+    error = completion_error("stop", _LOOP_HIDING_IN_A_REPORT[shape], has_tool_calls=False)
+    assert error and "repeating itself" in error
 
 
 def test_repetition_is_not_checked_when_tools_are_dispatched():
@@ -284,4 +335,209 @@ def test_unsent_reply_marks_warning_without_reposting(tmp_path, monkeypatch):
     posts, reactions = _run_slack(tmp_path, monkeypatch, complete=complete, failing_post=True)
     # The first chunk reached Slack; the second raised. Nothing is reposted.
     assert posts == [long_reply[:slack.CHUNK]]
+    assert reactions == {"warning"}
+
+
+# ---------------------------------------------------------------------------
+# Loop shapes end to end through each runner and the Slack adapter
+#
+# The detector is unit-tested above; these confirm the two shapes actually reach
+# the user as exactly one failure notice, and that nothing was published.
+# ---------------------------------------------------------------------------
+
+_LOOP_CASES = {
+    "original loop shape": _LOOPING_SHAPES["one sentence, one per line"],
+    "run-on repeated sentence": _LOOPING_SHAPES["one sentence, no line breaks"],
+}
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+@pytest.mark.parametrize("shape", _LOOP_CASES)
+def test_loop_posts_one_failure_notice_through_runner(tmp_path, monkeypatch, backend, shape):
+    slack_posts, reactions, model_calls = [], set(), []
+    reply = _LOOP_CASES[shape]
+
+    async def complete(**kwargs):
+        model_calls.append(kwargs)
+        message = {"role": "assistant", "content": reply, "tool_calls": None}
+        return {"choices": [{"message": message, "finish_reason": "stop"}]}
+
+    async def post(**kwargs):
+        slack_posts.append(kwargs["text"])
+
+    async def add_reaction(**kwargs):
+        reactions.add(kwargs["name"])
+
+    async def remove_reaction(**kwargs):
+        reactions.discard(kwargs["name"])
+
+    monkeypatch.setattr(slack, "app", SimpleNamespace(client=SimpleNamespace(
+        chat_postMessage=post, reactions_add=add_reaction, reactions_remove=remove_reaction,
+    )))
+
+    session_store = SessionStore(str(tmp_path / "sessions"))
+    platform = PlatformConfig(session_store=session_store, agent_id="agentgate")
+    runner = _runner_for(backend, monkeypatch, complete)
+    prompt = "Audit the patch."
+    asyncio.run(slack._run_and_reply(
+        runner, platform, "thread", "channel", prompt, str(tmp_path), None, "message",
+    ))
+
+    assert len(model_calls) == 1
+    assert len(slack_posts) == 1
+    assert slack_posts[0].startswith("❌ Error:")
+    assert "repeating itself" in slack_posts[0]
+    assert reactions == {"x"}
+    # The looping reply itself is never published.
+    assert reply.split("\n")[0] not in slack_posts[0]
+    history = JsonFileHistoryStore.for_runner(session_store.base, runner.name).load("thread")
+    assert any(message.get("content") == prompt for message in history)
+    assert all(message.get("role") != "assistant" for message in history)
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_structured_report_is_delivered_through_runner(tmp_path, monkeypatch, backend):
+    """The same path must still publish a report that repeats one verdict."""
+    slack_posts, reactions = [], set()
+
+    async def complete(**kwargs):
+        message = {"role": "assistant", "content": _STRUCTURED_REPORT, "tool_calls": None}
+        return {"choices": [{"message": message, "finish_reason": "stop"}]}
+
+    async def post(**kwargs):
+        slack_posts.append(kwargs["text"])
+
+    async def add_reaction(**kwargs):
+        reactions.add(kwargs["name"])
+
+    async def remove_reaction(**kwargs):
+        reactions.discard(kwargs["name"])
+
+    monkeypatch.setattr(slack, "app", SimpleNamespace(client=SimpleNamespace(
+        chat_postMessage=post, reactions_add=add_reaction, reactions_remove=remove_reaction,
+    )))
+
+    session_store = SessionStore(str(tmp_path / "sessions"))
+    platform = PlatformConfig(session_store=session_store, agent_id="agentgate")
+    runner = _runner_for(backend, monkeypatch, complete)
+    asyncio.run(slack._run_and_reply(
+        runner, platform, "thread", "channel", "Review it.", str(tmp_path), None, "message",
+    ))
+
+    assert "".join(slack_posts) == _STRUCTURED_REPORT
+    assert reactions == {"white_check_mark"}
+
+
+# ---------------------------------------------------------------------------
+# First turn through the real @mention handler
+#
+# A first turn used to post "✅ Session active" unconditionally after the turn,
+# so a model failure showed ❌ on the message and ✅ underneath it. The session
+# instructions now ride on the opening message and the terminal reaction is the
+# only outcome signal.
+# ---------------------------------------------------------------------------
+
+def _first_turn_harness(tmp_path, monkeypatch, reply=None, error=None, delivery_error=False):
+    """Register the real handler against stubs and return a runner to trigger it."""
+    posts, reactions = [], set()
+    store = SessionStore(str(tmp_path / "sessions"))
+
+    async def chat_postMessage(**kwargs):
+        if delivery_error:
+            raise TimeoutError("simulated Slack timeout")
+        posts.append(kwargs["text"])
+
+    async def reactions_add(**kwargs):
+        reactions.add(kwargs["name"])
+
+    async def reactions_remove(**kwargs):
+        reactions.discard(kwargs["name"])
+
+    class _FakeApp:
+        def __init__(self):
+            self.client = SimpleNamespace(
+                chat_postMessage=chat_postMessage,
+                reactions_add=reactions_add,
+                reactions_remove=reactions_remove,
+            )
+
+        def event(self, _name):
+            def register(fn):
+                self.handler = fn
+                return fn
+            return register
+
+    fake_app = _FakeApp()
+    monkeypatch.setattr(slack, "app", fake_app)
+
+    class _Runner:
+        name = "stub"
+
+        def __init__(self):
+            self.calls = 0
+
+        async def run_prompt(self, **kwargs):
+            self.calls += 1
+            if error is not None:
+                raise error
+            return reply, "session"
+
+    runner = _Runner()
+    from core import commands as commands_module
+    monkeypatch.setattr(commands_module, "_runner", runner, raising=False)
+    slack._register_handlers(PlatformConfig(session_store=store, agent_id="agentgate"))
+    return fake_app.handler, runner, posts, reactions
+
+
+def _first_turn_event():
+    # No thread_ts: this is the first message in the thread, which is what
+    # pushes the handler down the session-start path.
+    return {
+        "text": "<@U123> audit the patch",
+        "ts": "1000.1",
+        "channel": "C1",
+        "user": "U123",
+    }
+
+
+def test_first_turn_success_marks_check_and_announces_nothing_extra(tmp_path, monkeypatch):
+    handler, runner, posts, reactions = _first_turn_harness(
+        tmp_path, monkeypatch, reply="All good.",
+    )
+    asyncio.run(handler(_first_turn_event(), say=None))
+
+    assert runner.calls == 1
+    # Opening message (with the session instructions), then the reply. Nothing
+    # after the reply announces success.
+    assert len(posts) == 2
+    assert posts[-1] == "All good."
+    assert "Commands:" in posts[0]
+    assert "Tag me in this thread to continue." in posts[0]
+    assert not any("Session active" in text for text in posts)
+    assert reactions == {"white_check_mark"}
+
+
+def test_first_turn_model_failure_marks_error_without_announcing_success(tmp_path, monkeypatch):
+    handler, runner, posts, reactions = _first_turn_harness(
+        tmp_path, monkeypatch, error=RuntimeError("The model reached its output limit"),
+    )
+    asyncio.run(handler(_first_turn_event(), say=None))
+
+    assert runner.calls == 1
+    assert len(posts) == 2
+    assert posts[-1].startswith("❌ Error:")
+    assert not any("✅ Session active" in text for text in posts)
+    # No success marker survives anywhere in the thread.
+    assert reactions == {"x"}
+
+
+def test_first_turn_unconfirmed_delivery_marks_warning(tmp_path, monkeypatch):
+    handler, runner, posts, reactions = _first_turn_harness(
+        tmp_path, monkeypatch, reply="All good.", delivery_error=True,
+    )
+    asyncio.run(handler(_first_turn_event(), say=None))
+
+    assert runner.calls == 1
+    # The opening message could not be delivered either; nothing was posted.
+    assert posts == []
     assert reactions == {"warning"}

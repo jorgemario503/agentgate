@@ -52,7 +52,10 @@ project's release practice.
   empty final reply, or a sustained prose loop produces one failed-turn notice,
   and the user's message plus any completed tool work stay in the session
   history. Ordinary long replies are unaffected, including repeated log output
-  inside a fenced block and reports that repeat a short marker.
+  inside a fenced block and reports that repeat a short marker. A verdict
+  repeated under distinct headings is a report, not a loop: repetition is only
+  withheld when it sits in a contiguous stretch *and* that stretch is nearly all
+  of the reply, so the same verdict under 30 component headings is published.
 - **The Slack adapter now says whether delivery was confirmed.** It reverted to
   ⏳ immediately after the model finished, so a reply still being posted showed
   no progress and a failed turn showed no outcome at all. ⏳ now stays until
@@ -60,6 +63,14 @@ project's release practice.
   failure notice, 🛑 a cancellation, and ⚠️ means delivery could not be
   confirmed. On ⚠️ the reply is not reposted, because Slack may already have
   accepted earlier chunks and the user would see the answer twice.
+- **A first turn no longer announces "✅ Session active" regardless of the
+  outcome.** The start path posted a success line after `_run_and_reply()`
+  unconditionally, so a first turn that failed showed ❌ on the user's message
+  and ✅ underneath it. The session instructions now ride on the opening
+  message, the unconditional success post is gone, and the terminal reaction on
+  the user's own message is the only outcome signal. That opening message is
+  best-effort: it was previously unguarded, so a Slack failure posting it
+  aborted the turn before it ran and left no reaction at all.
 - **A misconfigured skills setup is now visible at startup.** Skills fail quietly
   by design — an invalid `SKILL.md` is excluded, an unrecognised
   `AGENTGATE_SKILLS_SELECTION_MODE` falls back to `model`, a missing directory
