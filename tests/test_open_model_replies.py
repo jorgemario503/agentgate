@@ -142,7 +142,11 @@ def test_slack_delivery_for_open_model_completion(
 # Each case below is a shape that the first version of this check got wrong.
 # ---------------------------------------------------------------------------
 
-from runners.open_model_response import completion_error  # noqa: E402
+from runners.open_model_response import (  # noqa: E402
+    _longest_contiguous_run,
+    _units,
+    completion_error,
+)
 
 _LOOPING_SHAPES = {
     "one sentence, no line breaks": "The tests pass. " * 200,
@@ -212,6 +216,37 @@ _STRUCTURED_REPORTS = {
     ),
 }
 
+#: A complete review verdict, long enough that repeating it under 30 headings
+#: makes the verdict the overwhelming majority of the reply's words.
+_FULL_VERDICT = (
+    "The service is healthy: no critical issues were found, the latency budget "
+    "holds, and the error rate is within the agreed envelope."
+)
+
+#: Regression: a varied opening followed by a long repetitive tail. Measured
+#: across the whole reply the tail is only 84% of the text, so a global
+#: "share of repeated words" rule under a 90% bar published this flood. The loop
+#: is still a contiguous stretch of 60 identical units at the end.
+_VARIED_OPENING_THEN_LOOP = (
+    "I looked at the failing build and traced it to the retry helper.\n"
+    "The helper retried on every exception, including the ones it should have "
+    "re-raised, so a transient network blip turned into an infinite retry loop.\n"
+    "I changed it to retry only the transient errors and give up after three "
+    "attempts.\n"
+    "The change is small and the existing tests still pass.\n\n"
+    + "\n".join(["Let me check the next file."] * 60)
+)
+
+#: Regression: 30 distinct service headings, each followed by the same complete
+#: verdict. The verdict is most of the reply's words, but the headings break the
+#: prose, so the report must be delivered whole.
+_HEADED_SERVICE_REPORT = "\n".join(
+    f"## {name}\n{_FULL_VERDICT}" for name in _COMPONENTS
+)
+
+#: The same report, where a single heading is followed by sustained repetition.
+_ONE_HEADING_THEN_LOOP = "## Auth\n" + "\n".join([_FULL_VERDICT] * 30)
+
 
 @pytest.mark.parametrize("shape", _LOOPING_SHAPES)
 def test_sustained_loop_is_reported(shape):
@@ -232,6 +267,41 @@ def test_structured_report_is_published(shape):
     counts repeated words across the whole reply rejected this as a loop.
     """
     assert completion_error("stop", _STRUCTURED_REPORTS[shape], has_tool_calls=False) is None
+
+
+def test_varied_opening_does_not_hide_a_loop_at_the_end():
+    """Regression: 84% repeated text must still be a failed turn.
+
+    The opening is genuine analysis, so a whole-reply share stays just under a
+    90% bar and the flood used to reach Slack. Repetition is measured inside the
+    contiguous stretch, which is where the model got stuck.
+    """
+    error = completion_error("stop", _VARIED_OPENING_THEN_LOOP, has_tool_calls=False)
+    assert error and "repeating itself" in error
+
+
+def test_long_verdict_under_30_headings_is_delivered():
+    """Regression: headings break the stretch, so the report is not a loop.
+
+    The verdict is a complete sentence and the bulk of the reply's words; the
+    30 distinct headings are what the user asked for and must not be withheld.
+    """
+    assert completion_error("stop", _HEADED_SERVICE_REPORT, has_tool_calls=False) is None
+
+
+def test_single_heading_followed_by_sustained_repetition_is_reported():
+    """Removing the heading blind spot must not exempt a real flood."""
+    error = completion_error("stop", _ONE_HEADING_THEN_LOOP, has_tool_calls=False)
+    assert error and "repeating itself" in error
+
+
+def test_markdown_headings_break_a_run_of_verdicts():
+    """A heading is a unit: ``## Auth`` must separate one verdict from the next.
+
+    Regression: headings start with ``#``, failed an ``isalpha`` unit test, and
+    were dropped, gluing 30 verdicts into a phantom contiguous run of 30.
+    """
+    assert _longest_contiguous_run(_units(_HEADED_SERVICE_REPORT)) == 1
 
 
 @pytest.mark.parametrize("shape", _LOOP_HIDING_IN_A_REPORT)
@@ -541,3 +611,66 @@ def test_first_turn_unconfirmed_delivery_marks_warning(tmp_path, monkeypatch):
     # The opening message could not be delivered either; nothing was posted.
     assert posts == []
     assert reactions == {"warning"}
+
+
+# ---------------------------------------------------------------------------
+# New regressions end to end through each runner and the Slack adapter
+# ---------------------------------------------------------------------------
+
+_DELIVERABILITY_CASES = {
+    "varied opening then a loop": (_VARIED_OPENING_THEN_LOOP, "loop"),
+    "30 headings, same verdict": (_HEADED_SERVICE_REPORT, "report"),
+    "one heading then a loop": (_ONE_HEADING_THEN_LOOP, "loop"),
+}
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+@pytest.mark.parametrize("case", _DELIVERABILITY_CASES)
+def test_runner_and_slack_deliverability(tmp_path, monkeypatch, backend, case):
+    """A loop becomes one failure notice; a report arrives intact and complete."""
+    reply, expected = _DELIVERABILITY_CASES[case]
+    slack_posts, reactions, model_calls = [], set(), []
+
+    async def complete(**kwargs):
+        model_calls.append(kwargs)
+        message = {"role": "assistant", "content": reply, "tool_calls": None}
+        return {"choices": [{"message": message, "finish_reason": "stop"}]}
+
+    async def post(**kwargs):
+        slack_posts.append(kwargs["text"])
+
+    async def add_reaction(**kwargs):
+        reactions.add(kwargs["name"])
+
+    async def remove_reaction(**kwargs):
+        reactions.discard(kwargs["name"])
+
+    monkeypatch.setattr(slack, "app", SimpleNamespace(client=SimpleNamespace(
+        chat_postMessage=post, reactions_add=add_reaction, reactions_remove=remove_reaction,
+    )))
+
+    session_store = SessionStore(str(tmp_path / "sessions"))
+    platform = PlatformConfig(session_store=session_store, agent_id="agentgate")
+    runner = _runner_for(backend, monkeypatch, complete)
+    prompt = "Review the services."
+    asyncio.run(slack._run_and_reply(
+        runner, platform, "thread", "channel", prompt, str(tmp_path), None, "message",
+    ))
+
+    assert len(model_calls) == 1
+    if expected == "loop":
+        assert len(slack_posts) == 1
+        assert slack_posts[0].startswith("❌ Error:")
+        assert "repeating itself" in slack_posts[0]
+        assert reactions == {"x"}
+        # Neither the usable opening nor the flood reaches Slack.
+        assert "retry helper" not in slack_posts[0]
+        assert "Let me check the next file." not in slack_posts[0]
+    else:
+        # The whole report is delivered: every heading is present and in order.
+        assert "".join(slack_posts) == reply
+        assert all(f"## {name}" in "".join(slack_posts) for name in _COMPONENTS)
+        assert reactions == {"white_check_mark"}
+
+    history = JsonFileHistoryStore.for_runner(session_store.base, runner.name).load("thread")
+    assert any(message.get("content") == prompt for message in history)

@@ -53,9 +53,15 @@ project's release practice.
   and the user's message plus any completed tool work stay in the session
   history. Ordinary long replies are unaffected, including repeated log output
   inside a fenced block and reports that repeat a short marker. A verdict
-  repeated under distinct headings is a report, not a loop: repetition is only
-  withheld when it sits in a contiguous stretch *and* that stretch is nearly all
-  of the reply, so the same verdict under 30 component headings is published.
+  repeated under distinct headings is a report, not a loop: repetition is
+  measured *inside a contiguous stretch of prose*, so the headings break the
+  stretch and the same complete verdict under 30 component headings is
+  published. The stretch also has to run for at least a quarter of the reply,
+  so quoting a line a few times in an otherwise normal answer is not a flood,
+  while a varied opening followed by a long repetitive tail still is.
+  Markdown headings count as units in their own right: before this, `## Auth`
+  failed the "starts with a letter" test and was dropped, which glued 30
+  separate verdicts into a phantom contiguous run.
 - **The Slack adapter now says whether delivery was confirmed.** It reverted to
   ⏳ immediately after the model finished, so a reply still being posted showed
   no progress and a failed turn showed no outcome at all. ⏳ now stays until

@@ -13,6 +13,12 @@ from collections import Counter
 #: six in a row is not.
 _MIN_CONTIGUOUS_REPEATS = 6
 
+#: A loop also has to run for this share of the *reply's units*. A reply that
+#: repeats one phrase six times and then writes three paragraphs of real
+#: analysis is not stuck, it is quoting; a reply whose back half is one phrase
+#: over and over is.
+_MIN_LOOP_UNIT_SHARE = 0.25
+
 #: The repeated unit must be short enough to be a loop rather than a long,
 #: legitimately repeated block (a paragraph of a template, say).
 _MAX_UNIT_CHARS = 200
@@ -21,32 +27,70 @@ _MAX_UNIT_CHARS = 200
 #: has not produced enough text for repetition to mean it is stuck.
 _MIN_LOOP_WORDS = 60
 
-#: The repeated units must account for this share of the reply's words. A loop
-#: runs away with the output; a report that repeats one verdict under distinct
-#: headings spends most of its length on the headings.
-_MIN_LOOP_SHARE = 0.9
-
-#: Share of a reply's units that must repeat before the reply counts as a model
-#: cycling through a small set of phrases rather than writing prose.
+#: Share of a reply's units that must be part of a repeating cycle before the
+#: reply counts as a model cycling through a small set of phrases rather than
+#: writing prose.
 _MIN_CYCLE_SHARE = 0.5
 
+#: Longest cycle period considered. Model loops cycle through a few
+#: sentences; anything longer is a verbatim paragraph repeat, which the
+#: in-a-row rule already catches.
+_MAX_CYCLE_PERIOD = 12
+
+#: A cycle has to span at least this share of the reply's units to be
+#: sustained, mirroring ``_MIN_LOOP_UNIT_SHARE`` for the in-a-row case.
+_MIN_CYCLE_UNIT_SHARE = 0.25
+
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n")
+
+#: Leading Markdown and list punctuation. A heading such as ``## Auth`` is a
+#: unit in its own right and must survive to break a run of verdicts; dropping
+#: it because it starts with ``#`` used to glue the verdicts into a phantom
+#: contiguous stretch.
+_LEADING_PUNCTUATION = re.compile(r"^[\s#>*\-\u2022\u00b7\d.)\]]+")
 
 #: A unit at or below this many words is a *marker* ("ok.", "PASS.", "done.")
 #: rather than a sentence a model would loop on.
 _MARKER_MAX_WORDS = 2
 
 #: When markers above account for this share of a *short* reply, the repetition
-#: is a compact report (a checklist or status table), not a runaway. On the
-#: corpus in tests/test_open_model_replies.py legitimate marker reports sit at
-#: 0.00-0.86 and loops cycling through short phrases sit at 1.00.
+#: is a compact report (a checklist or status table), not a runaway.
 _MAX_MARKER_SHARE = 0.7
 
 #: A marker report is only a report while it is short. A long reply made
 #: entirely of one-word sentences is a runaway, not a summary, so the marker
-#: exemption stops applying here — above it the normal contiguous/cyclic rules
-#: decide on their own.
+#: exemption stops applying here — above it the normal rules decide.
 _MAX_MARKER_REPORT_WORDS = 120
+
+
+def completion_error(
+    finish_reason: str | None, content: object, *, has_tool_calls: bool,
+) -> str | None:
+    """Return an error before publishing text or dispatching incomplete tool calls."""
+    if finish_reason == "length":
+        return "The model reached its output limit before completing the reply."
+    if not has_tool_calls:
+        if not isinstance(content, str) or not content.strip():
+            return "The model stopped without producing a final reply."
+        if _has_repetitive_reply_tail(content):
+            return "The model returned a reply that kept repeating itself."
+    return None
+
+
+def _units(content: str) -> list[str]:
+    """Split a reply into comparable prose units.
+
+    Sentences and lines both end a unit. Leading Markdown/list punctuation is
+    stripped before the ``isalpha`` test so that a heading counts as its own
+    unit: ``## Auth`` is what separates one verdict from the next, and it must
+    not be discarded.
+    """
+    units: list[str] = []
+    for raw in _SENTENCE_SPLIT.split(content):
+        text = _LEADING_PUNCTUATION.sub("", raw.strip())
+        if text and text[0].isalpha() and len(text) <= _MAX_UNIT_CHARS:
+            units.append(text.casefold())
+    return units
 
 
 def _is_compact_marker_report(content: str) -> bool:
@@ -77,53 +121,50 @@ def _longest_contiguous_run(units: list[str]) -> int:
     return max(longest, run if units else 0)
 
 
-def _repeated_unit_share(units: list[str]) -> float:
-    """Share of the units that a model would only emit if it were looping.
+def _longest_cycle(units: list[str]) -> int:
+    """How many units belong to the longest repeating cycle anywhere in the reply.
 
-    A unit counts as repeated once it appears ``_MIN_CONTIGUOUS_REPEATS`` times.
-    A report's headings appear once or twice and do not count; a cycling model
-    repeats every phrase it uses.
+    A model that has started looping often cycles through a handful of
+    sentences rather than repeating one ("Let me read." "That's the block."
+    "That's the edit." … "Let me read."). No unit then repeats in a row, but a
+    short pattern does, so the pattern length ``k`` that explains the longest
+    stretch is found by testing each plausible ``k`` and counting units that
+    belong to at least two matching repetitions.
+
+    ``k`` runs up to ``_MAX_CYCLE_PERIOD``: a cycle longer than that is a
+    paragraph repeated verbatim, which the in-a-row rule already catches.
     """
     if not units:
-        return 0.0
-    counts = Counter(units)
-    return sum(c for c in counts.values() if c >= _MIN_CONTIGUOUS_REPEATS) / len(units)
-
-
-def completion_error(
-    finish_reason: str | None, content: object, *, has_tool_calls: bool,
-) -> str | None:
-    """Return an error before publishing text or dispatching incomplete tool calls."""
-    if finish_reason == "length":
-        return "The model reached its output limit before completing the reply."
-    if not has_tool_calls:
-        if not isinstance(content, str) or not content.strip():
-            return "The model stopped without producing a final reply."
-        if _has_repetitive_reply_tail(content):
-            return "The model returned a reply that kept repeating itself."
-    return None
+        return 0
+    longest = 0
+    for k in range(1, min(_MAX_CYCLE_PERIOD, len(units) // 2) + 1):
+        run = 0
+        for index in range(len(units) - k):
+            if units[index] == units[index + k]:
+                run += 1
+                # A run of `run` matches spans run + k units.
+                longest = max(longest, run + k)
+            else:
+                run = 0
+    return longest
 
 
 def _has_repetitive_reply_tail(content: str) -> bool:
     """Detect a sustained loop of short prose in a final reply.
 
-    Two conditions must both hold, and the first is what keeps structured
-    reports out of the verdict:
+    Repetition is measured *within a contiguous stretch of prose*, not across
+    the whole reply. That is what separates a loop from a report:
 
-    1. **A contiguous stretch of the prose is the same unit repeated.** A loop
-       is a model stuck emitting the same text over and over, so its repeats
-       sit next to each other. A report that prints the same verdict under 30
-       distinct headings repeats that verdict 30 times but never twice in a
-       row, so it is not a loop however much of the reply the verdict makes up.
-    2. **That stretch covers nearly all of the reply's words.** Prose either
-       side of the repeated stretch means the model recovered and produced
-       something; only a reply that is repetition all the way through is
-       withheld. The bar is deliberately high (``_MIN_LOOP_SHARE``).
+    * A report prints the same verdict under 30 distinct headings. The headings
+      break the stretch, so the longest in-a-row run is one verdict.
+    * A loop keeps emitting the same text with nothing in between, so its run
+      is long regardless of how much varied prose precedes it. A model that
+      writes two useful paragraphs and then starts repeating itself has still
+      not produced a usable reply.
 
-    Cycles are still caught without one unit repeating in a row: a model
-    alternating two sentences ("Attempting.", "Running now.", "Attempting."…)
-    has a longest in-a-row run of one, but those units still account for the
-    whole reply, so the cycle signal fires and condition 2 confirms it.
+    The stretch must also run for a meaningful share of the reply
+    (``_MIN_LOOP_UNIT_SHARE``), so quoting a line six times inside an otherwise
+    normal answer is not treated as a flood.
 
     Fenced code is excluded entirely: a repeated log block inside a fence is
     data the user asked for, not a prose loop.
@@ -135,45 +176,41 @@ def _has_repetitive_reply_tail(content: str) -> bool:
     # has not produced enough text for repetition to mean it is stuck. Length is
     # measured in words, never in lines — a model looping on one unbroken
     # sentence emits a single "line" of thousands of words.
-    total_words = len(content.split())
-    if total_words < _MIN_LOOP_WORDS:
+    if len(content.split()) < _MIN_LOOP_WORDS:
         return False
 
     if _is_compact_marker_report(content):
         # A short checklist or status table that repeats a marker ("ok." x12)
-        # restates a compact fact; it is a report, not a model looping. The
-        # exemption is length-bounded on purpose: past that length the same
-        # markers are a runaway, not a summary.
+        # restates a compact fact; it is a report, not a model looping.
         return False
 
-    units = [
-        unit.strip().casefold()
-        for unit in _SENTENCE_SPLIT.split(content)
-        if unit.strip()
-    ]
-    # Only short, sentence-like units can indicate a prose loop.
-    candidates = [unit for unit in units if len(unit) <= _MAX_UNIT_CHARS and unit[0].isalpha()]
-    if not candidates:
+    units = _units(content)
+    if len(units) < _MIN_CONTIGUOUS_REPEATS:
         return False
 
-    # Condition 1: does the repetition sit next to itself? Either one unit
-    # repeats in a contiguous stretch ("Retrying now." x1000), or the prose
-    # cycles through a small set of units so that nearly every unit repeats
-    # even though neighbours differ ("Attempting." "Running." "Attempting."…).
-    # A report prints each verdict once between distinct headings, so neither
-    # shape holds for it.
-    has_contiguous_run = _longest_contiguous_run(candidates) >= _MIN_CONTIGUOUS_REPEATS
-    has_cycle = _repeated_unit_share(candidates) >= _MIN_CYCLE_SHARE
-    if not (has_contiguous_run or has_cycle):
-        return False
+    # One unit repeated in a contiguous stretch, long enough to be a flood.
+    run = _longest_contiguous_run(units)
+    if run >= _MIN_CONTIGUOUS_REPEATS and run / len(units) >= _MIN_LOOP_UNIT_SHARE:
+        return True
 
-    # Condition 2: does the repetition take up nearly all of the reply? Prose
-    # outside it means the model recovered and produced something, so the reply
-    # is published. The bar is deliberately high (``_MIN_LOOP_SHARE``).
-    counts = Counter(candidates)
-    repeated_words = sum(
-        count * len(unit.split())
-        for unit, count in counts.items()
-        if count >= _MIN_CONTIGUOUS_REPEATS
+    # A small set of units cycling, with no unit repeating in a row.
+    cycle = _longest_cycle(units)
+    return (
+        cycle >= _MIN_CONTIGUOUS_REPEATS
+        and cycle / len(units) >= _MIN_CYCLE_UNIT_SHARE
+        and _has_repeated_phrases(units)
     )
-    return repeated_words / total_words >= _MIN_LOOP_SHARE
+
+
+def _has_repeated_phrases(units: list[str]) -> bool:
+    """True when a loop-like share of the units are phrases used repeatedly.
+
+    Guards the cycle rule against a report whose headings happen to recur: a
+    recurring heading is a handful of units, so a repeating pattern cannot
+    account for half of them.
+    """
+    if not units:
+        return False
+    counts = Counter(units)
+    repeating = sum(c for c in counts.values() if c >= _MIN_CONTIGUOUS_REPEATS)
+    return repeating / len(units) >= _MIN_CYCLE_SHARE
