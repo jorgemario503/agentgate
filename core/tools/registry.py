@@ -144,6 +144,30 @@ def _make_grep(cwd: str) -> Callable[[dict], str]:
     return handler
 
 
+def _make_failure_index(source) -> Callable[[dict], str]:
+    """Handler for ``failure_index``.
+
+    ``source`` is a zero-argument callable returning a populated
+    :class:`core.context.projection.FailureIndex`. It is resolved lazily on each
+    call so the index reflects the archive as it stands *now*, including
+    failures recorded since the tool registry was built.
+    """
+    def handler(args: dict) -> str:
+        try:
+            index = source()
+        except Exception as e:
+            return f"ERROR: failure index unavailable: {e}"
+        if index is None:
+            return "No consolidated failures are recorded for this session."
+        query = str(args.get("query", "") or "").strip()
+        try:
+            limit = int(args.get("limit", 10) or 10)
+        except (TypeError, ValueError):
+            limit = 10
+        return index.render(query, limit)
+    return handler
+
+
 def _make_lookup_directory(store) -> Callable[[dict], str]:
     def handler(args: dict) -> str:
         path = store.lookup_directory(args.get("name", ""))
@@ -166,6 +190,7 @@ def build_tools(
     bash_timeout: int,
     pipeline=None,
     skills_catalog=None,
+    failure_index_source=None,
     workflows_enabled: bool = False,
     workflow_registry_dir: str | None = None,
     source_role: str = "implementer",
@@ -238,6 +263,18 @@ def build_tools(
              "offset": {"type": "integer"},
              "limit": {"type": "integer"}},
             ["artifact_id"], tool_result_read_handler(pipeline),
+        )
+    if failure_index_source is not None:
+        tools["failure_index"] = t(
+            "failure_index",
+            "List failures recorded earlier in this session, including ones no "
+            "longer shown in context. Returns tool, objective, archive reference "
+            "and whether the failure was later resolved. Use it before retrying "
+            "an approach, to check whether it already failed.",
+            {"query": {"type": "string"},
+             "limit": {"type": "integer"}},
+            [],
+            _make_failure_index(failure_index_source),
         )
     if skills_catalog is not None and skills_catalog.entries:
         from core.skills import read_skill_body, list_line, SkillReadError

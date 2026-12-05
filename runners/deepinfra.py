@@ -23,6 +23,8 @@ from core.config import (
 )
 from core.agentdb import AgentDBSurface, prune_session_directories
 from core.context.cache_key import cache_key_kwargs, retry_without_cache_key
+from core.context.budget import ContextBudgetExceeded
+from core.context.projection import ProjectionPolicy, project, smallest_fitting_level
 from core.history import JsonFileHistoryStore
 from core.prompts import (
     apply_system_prompt,
@@ -101,6 +103,42 @@ def _extract_dirs(text: str, workspace_path: str = "") -> list[str]:
     from core.context.dir_evidence import extract_existing_dirs
     return extract_existing_dirs(text, workspace_path=workspace_path)
 
+#: Substrings that identify a provider CONTEXT-LIMIT rejection specifically.
+#: Deliberately narrow: an unrelated HTTP 400 (bad model, malformed payload,
+#: permissions) must never be treated as a context problem and retried.
+_CONTEXT_LIMIT_MARKERS = (
+    "maximum context length",
+    "context length",
+    "context_length_exceeded",
+    "reduce the length of the messages",
+    "too many tokens",
+    "exceeds the maximum",
+)
+
+
+def _is_context_limit_error(exc: BaseException) -> bool:
+    """True only for a provider rejection about context size.
+
+    Matches the message body and, where present, the provider's structured
+    error ``code``. Anything else is not a context error.
+    """
+    for attr in ("code", "type"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, str) and value == "context_length_exceeded":
+            return True
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            if error.get("code") == "context_length_exceeded":
+                return True
+            text = str(error.get("message", ""))
+            if any(m in text.lower() for m in _CONTEXT_LIMIT_MARKERS):
+                return True
+    message = str(exc).lower()
+    return any(marker in message for marker in _CONTEXT_LIMIT_MARKERS)
+
+
 def resolve_model(value: str | None) -> ModelSpec:
     raw = (value or settings_for("deepinfra").model or "").strip()
     if not raw:
@@ -119,6 +157,17 @@ SUMMARY_MAX_TOKENS = _SETTINGS.summary_max_tokens
 SUMMARY_TEMPERATURE = _SETTINGS.summary_temperature
 SUMMARY_CHUNK_CHARS = _SETTINGS.summary_chunk_chars
 COMPACT_TRIGGER_RATIO = 0.7
+
+#: Maximum auxiliary summarisation requests in flight at once. Bounds
+#: concurrent expenditure and avoids provider rate-limit bursts.
+AUX_MAX_CONCURRENCY = 3
+#: How many times a provider-reported context-limit rejection may be retried
+#: with a stronger reduction. Strictly bounded: each attempt is re-measured.
+CLM_RECOVERY_ATTEMPTS = 2
+#: Maximum chunks one oversized tool result may be split into. Beyond this the
+#: remainder is archived and explicitly reported as not summarised, rather than
+#: silently queued.
+AUX_MAX_CHUNKS = 8
 COMPACT_TARGET_RATIO = 0.5
 
 def _estimate_tokens(obj: Any) -> int:
@@ -314,9 +363,21 @@ class DeepInfraAgentClient:
         self._ephemeral_context: Optional[str] = None
         self.on_compact = on_compact
         self._tool_pipeline = tool_pipeline
+        # Archival store for raw tool results, independent of the optional
+        # compression pipeline. Set by the runner at construction; None here so
+        # a directly-constructed client degrades to "no archival claim" rather
+        # than a false one.
+        self._artifact_store = None
         # Open-model skills (OFF by default); see runners/local.py.
         self._skills_context = skills_context
         self._skill_session = skill_session
+        # CLM: the resolved per-model budget and the projection policy. Both
+        # default to None/inert so an unaffected call site behaves exactly as
+        # before; _get_or_create_client always supplies them in production.
+        self._budget = None
+        self._projection_policy = ProjectionPolicy()
+        self._workspace_id = ""
+        self._last_budget_report = None
         self._skill_turn = 0
         self._explicit_skill_message = None
 
@@ -407,7 +468,217 @@ class DeepInfraAgentClient:
                     break
         return messages
 
+    def _enforce_context_budget(self, outgoing: list[dict], *, snapshot=None) -> list[dict]:
+        """Project + gate the outgoing request; never send an over-budget one.
+
+        The projection is derived from ``self.messages`` (the archive) and is
+        not written back: the transcript stays append-only and complete. If no
+        reduction level fits, ``ContextBudgetExceeded`` propagates — a refusal
+        is the correct outcome, because sending would reproduce the original
+        incident.
+        """
+
+
+        budget = self._context_budget()
+        if budget is None:
+            # No budget configured (older call site or tests): behaviour is
+            # unchanged. Production always has one — see _get_or_create_client.
+            return outgoing
+
+        schema_list = [t.schema for t in self.tools.values()] if self.tools else []
+
+        # Use the caller's snapshot when provided: re-taking it here would
+        # consume stateful skill restoration a second time.
+        #
+        # Reduction selection must measure what will actually be sent. An
+        # earlier version fitted the archive-derived projection alone and only
+        # added ephemeral context and skill restoration afterwards, so a
+        # projection that fit on its own but not once rendered was rejected
+        # outright instead of escalating to a stronger level that would have
+        # fitted. Capturing here also avoids re-running the stateful skill
+        # reactivation lookup once per candidate level.
+        injections = snapshot if snapshot is not None else self._request_injections()
+
+        def render(messages: list[dict]) -> list[dict]:
+            """The complete outgoing request for a candidate projection."""
+            return self._render_request(messages, injections)
+
+        projection, attempted = smallest_fitting_level(
+            self.messages,
+            fits=lambda msgs: budget.fits(
+                render(msgs), tool_schemas=schema_list
+            ),
+            policy=self._projection_policy,
+            session_id=self.session_id,
+            workspace_id=self._workspace_id,
+            estimate=lambda msgs: budget.measure(
+                render(msgs), tool_schemas=schema_list
+            ).estimated_input,
+        )
+
+        if projection is None:
+            report = budget.measure(
+                render(self.messages),
+                tool_schemas=schema_list,
+                reduction_level=int(attempted[-1].level) if attempted else 0,
+                reduction_passes=len(attempted),
+            )
+            self._last_budget_report = report
+            self._emit_budget_event(report, event="rejected")
+            raise ContextBudgetExceeded(report)
+
+        # Render the selected projection into the complete outgoing request,
+        # using the same captured injections selection was measured with.
+        projected = render(projection.messages)
+
+        # The gate measures what will ACTUALLY be sent. A projection that fits
+        # the archive can still exceed the budget once ephemeral context, skill
+        # reactivation messages or tool schemas are added — so this final
+        # measurement is the binding one, and it is enforced.
+        report = budget.measure(
+            projected,
+            tool_schemas=schema_list,
+            reduction_level=int(projection.level),
+            reduction_passes=len(attempted),
+        )
+        self._last_budget_report = report
+
+        if not report.permitted:
+            # A rejected final report must never become a sent request, and must
+            # never emit a "permitted" event. Earlier versions recorded the
+            # report and returned regardless, which logged a false allow and
+            # shipped an over-budget request: the invariant this gate exists for.
+            self._emit_budget_event(report, event="rejected")
+            raise ContextBudgetExceeded(report)
+
+        self._emit_budget_event(report, event="permitted")
+        return projected
+
+    def _take_injection_snapshot(self) -> dict:
+        """Take the ONE injection snapshot for this logical inference.
+
+        Must be called exactly once per request. Skill reactivation is stateful:
+        the second call returns an empty block because the first recorded the
+        skill as already restored. Every downstream stage therefore consumes
+        this snapshot rather than re-asking.
+        """
+        return {
+            "ephemeral": self._ephemeral_context,
+            "skills": [dict(m) for m in self._skill_reactivation_messages()],
+        }
+
+    def _request_injections(self) -> dict:
+        """Compatibility shim: take a snapshot if none was threaded through.
+
+        Existing call sites that cannot pass a snapshot (tests, older paths)
+        still get a coherent value. It is NOT free — it consumes restoration
+        state — so production paths always pass an explicit snapshot.
+        """
+        snapshot = getattr(self, "_active_injection_snapshot", None)
+        return snapshot if snapshot is not None else self._take_injection_snapshot()
+
+    def _render_request(self, messages: list[dict], injections: dict) -> list[dict]:
+        """Insert captured injections into a candidate projection.
+
+        Placement mirrors ``_build_outgoing_messages``: skill messages first,
+        then the ephemeral block, both immediately before the newest user turn.
+        Skill content keeps its lower-trust USER role and is never promoted to
+        system.
+        """
+        rendered = list(messages)
+        skills = injections.get("skills") or []
+        ephemeral = injections.get("ephemeral")
+        if not (skills or ephemeral):
+            return rendered
+
+        for i in range(len(rendered) - 1, -1, -1):
+            if rendered[i].get("role") == "user":
+                for message in reversed(skills):
+                    rendered.insert(i, dict(message))
+                if ephemeral:
+                    rendered.insert(i, {"role": "system", "content": ephemeral})
+                break
+        else:
+            # No user turn (degenerate): still deliver the mandatory injections.
+            for message in reversed(skills):
+                rendered.insert(0, dict(message))
+            if ephemeral:
+                rendered.insert(0, {"role": "system", "content": ephemeral})
+        return rendered
+
+    def _with_ephemeral_context(self, messages: list[dict]) -> list[dict]:
+        """Re-attach this turn's per-request messages to a projected view.
+
+        Two things live outside the archive and must be restored:
+
+        * the ephemeral context block (repo map, recalled memory, guidance);
+        * **skill reactivation messages**, which ``_build_outgoing_messages``
+          inserts when a trimmed active skill needs its instructions restored.
+
+        An earlier version restored only the ephemeral block, so when CLM was
+        active a reactivated skill's instructions were silently dropped from the
+        request even though a non-CLM request would have carried them. Skill
+        instructions are mandatory content and keep their lower-trust USER role
+        — they are never re-labelled as system.
+        """
+        projected = list(messages)
+        skill_msgs = self._skill_reactivation_messages()
+        if not (self._ephemeral_context or skill_msgs):
+            return projected
+
+        for i in range(len(projected) - 1, -1, -1):
+            if projected[i].get("role") == "user":
+                for message in reversed(skill_msgs):
+                    projected.insert(i, message)
+                if self._ephemeral_context:
+                    projected.insert(
+                        i, {"role": "system", "content": self._ephemeral_context}
+                    )
+                break
+        return projected
+
+    def _effective_output_limit(self):
+        """The output capacity actually requested AND reserved, or None.
+
+        ``DEFAULT_RESERVED_OUTPUT`` is used when nothing is configured, so the
+        request carries an explicit cap that matches what the budget subtracted.
+        """
+        if self.max_tokens is not None:
+            return self.max_tokens
+        from core.context.budget import DEFAULT_RESERVED_OUTPUT
+        return DEFAULT_RESERVED_OUTPUT
+
+    def _context_budget(self):
+        """The budget for this client, or None when unresolved.
+
+        Built once per client: resolving the limit on every call would re-read
+        the catalog table and make the enforced value harder to audit.
+        """
+        return getattr(self, "_budget", None)
+
+    def _emit_budget_event(self, report, *, event: str, auxiliary: bool = False) -> None:
+        """Structured telemetry. Counts and provenance only, never content."""
+        try:
+            record = report.as_dict()
+            record["event"] = f"context_budget_{event}"
+            record["session_id"] = self.session_id
+            if auxiliary:
+                record["path"] = "auxiliary"
+            print(f"[clm] {json.dumps(record, separators=(',', ':'))}")
+        except Exception:
+            pass
+
     async def _maybe_compact_history(self) -> None:
+        # CLM: this destructive path is superseded. It *replaced*
+        # ``self.messages`` with a summary plus the surviving turns, which threw
+        # away the archive it was summarising — and left the persisted history
+        # with no record of what had been compacted. Reduction is now a
+        # projection, which bounds the request without touching the archive.
+        #
+        # Kept for a client built without a resolved budget (legacy call sites
+        # and some tests), where it remains the only bound available.
+        if self._context_budget() is not None:
+            return
         if self.context_window is None or not SUMMARY_MODEL_ID:
             return
         system_msg = None
@@ -491,14 +762,52 @@ class DeepInfraAgentClient:
 
     async def _call_deepinfra(self) -> dict:
         await self._maybe_compact_history()
-        self._trim_history()
-        outgoing = self._build_outgoing_messages()
+        # ``_trim_history`` used to run here. It *deleted* turns from
+        # ``self.messages``, so the archive was rewritten on every request. That
+        # is what forced an already-compacted summary to be re-recognised on
+        # resume (#51/#52). Reduction is now a projection (see
+        # ``_enforce_context_budget``), which derives a smaller view and leaves
+        # the archive intact.
+        #
+        # Retained only for a client built without a resolved budget, where it
+        # is the sole remaining bound.
+        if self._context_budget() is None:
+            self._trim_history()
+
+        # ONE immutable injection snapshot per logical inference.
+        #
+        # Skill reactivation is stateful: asking for the restore block a second
+        # time returns nothing, because the first call records the skill as
+        # reactivated. This path previously asked twice — once in
+        # ``_build_outgoing_messages`` and again during budget enforcement —
+        # so whichever ran second silently saw an empty block. Whichever
+        # request lost the race went to the provider without the instructions.
+        #
+        # The snapshot is taken first and threaded through rendering, budget
+        # enforcement and context-limit recovery, so every stage sees the same
+        # bytes and the stateful lookup runs exactly once.
+        # One prepared view of the archive per logical inference: grouping,
+        # protection and failure classification are level-independent, so
+        # deriving them per reduction trial (and again on recovery) was waste.
+        from core.context.projection import reset_prepared
+        reset_prepared()
+        snapshot = self._take_injection_snapshot()
+        outgoing = self._render_request(self.messages, snapshot)
+        # CLM: the request must satisfy the model's resolved budget before it is
+        # sent. This runs on every call, including the calls inside one tool
+        # turn, because a single turn can generate hundreds of them.
+        outgoing = self._enforce_context_budget(outgoing, snapshot=snapshot)
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": outgoing,
         }
-        if self.max_tokens is not None:
-            kwargs["max_tokens"] = self.max_tokens
+        # Send the SAME effective output limit the budget reserved. Leaving
+        # ``max_tokens`` unset lets the provider choose its own default, which
+        # is not necessarily <= the reservation: the budget would then under-
+        # state the true worst case. An explicit limit makes the two agree.
+        effective_output = self._effective_output_limit()
+        if effective_output is not None:
+            kwargs["max_tokens"] = effective_output
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
         if self.tools:
@@ -511,24 +820,110 @@ class DeepInfraAgentClient:
                     **kwargs, **cache_kwargs
                 )
             except Exception as exc:
+                if _is_context_limit_error(exc):
+                    raise  # handled below, with recovery
                 # A server that rejects the cache key must not cost the turn.
                 if not cache_kwargs or not retry_without_cache_key(exc):
                     raise
                 completion = await self._client.chat.completions.create(**kwargs)
         except Exception as exc:
-            state = self._reasoning_state()
-            if state.level != "off":
-                # Classify once; a rejection disables reasoning for this thread.
-                state.state, state.detail = classify_outcome(
-                    request_failed=True, error_message=str(exc), reasoning_text="",
+            if _is_context_limit_error(exc):
+                # The provider says the request is too large even though our
+                # own estimate permitted it. Our estimator is approximate, and
+                # the provider's tokenizer is authoritative, so trust the
+                # provider and recover by escalating reduction — never by
+                # raising the configured limit, which would be inventing
+                # capacity we do not have.
+                completion = await self._recover_from_context_limit(
+                    exc, kwargs, cache_kwargs, snapshot=snapshot
                 )
-                if state.state == "rejected":
-                    state.level = "off"
-            raise
+            else:
+                state = self._reasoning_state()
+                if state.level != "off":
+                    # Classify once; a rejection disables reasoning for this thread.
+                    state.state, state.detail = classify_outcome(
+                        request_failed=True, error_message=str(exc), reasoning_text="",
+                    )
+                    if state.state == "rejected":
+                        state.level = "off"
+                raise
         data = completion.model_dump(exclude_none=True)
         self._record_reasoning(data)
         self._emit_usage(data)
         return data
+
+    async def _recover_from_context_limit(self, exc, kwargs: dict, cache_kwargs: dict,
+                                          snapshot=None):
+        """Recover from a provider context-limit rejection, or fail explicitly.
+
+        Recovery escalates to a *stronger* approved reduction level and
+        re-sends. It never raises the configured limit: the provider rejected a
+        request our estimator passed, so the honest response is to send less,
+        not to claim more capacity.
+
+        Bounded by ``CLM_RECOVERY_ATTEMPTS``. Each attempt is re-rendered from
+        the archive and re-measured by the same gate before transport, so a
+        recovery attempt cannot itself ship an unmeasured request.
+        """
+        from core.context.projection import ReductionLevel
+
+        budget = self._context_budget()
+        if budget is None:
+            raise exc
+
+        injections = snapshot if snapshot is not None else self._request_injections()
+        last_level = int(getattr(self._last_budget_report, "reduction_level", 0)) \
+            if self._last_budget_report else 0
+
+        for attempt in range(1, CLM_RECOVERY_ATTEMPTS + 1):
+            stronger = [lvl for lvl in self._projection_policy.allowed_levels
+                        if int(lvl) > last_level]
+            if not stronger:
+                break
+            for level in stronger:
+                candidate = project(
+                    self.messages, level=level,
+                    policy=self._projection_policy,
+                    session_id=self.session_id,
+                    workspace_id=self._workspace_id,
+                )
+                rendered = self._render_request(candidate.messages, injections)
+                schema_list = [t.schema for t in self.tools.values()] if self.tools else []
+                report = budget.measure(rendered, tool_schemas=schema_list,
+                                        reduction_level=int(level),
+                                        reduction_passes=attempt)
+                if not report.permitted:
+                    continue
+                # Re-measured and permitted: this is safe to send.
+                self._last_budget_report = report
+                self._emit_budget_event(report, event="permitted", auxiliary=True)
+                retry_kwargs = dict(kwargs)
+                retry_kwargs["messages"] = rendered
+                try:
+                    return await self._client.chat.completions.create(
+                        **retry_kwargs, **cache_kwargs
+                    )
+                except Exception as retry_exc:
+                    if not _is_context_limit_error(retry_exc):
+                        raise
+                    last_level = int(level)
+                    break
+            else:
+                last_level = int(stronger[-1])
+
+        # No stronger permitted representation exists.
+        report = self._last_budget_report
+        diagnostic = (
+            "The provider rejected this request as too large even though the "
+            "local estimate permitted it, and no stronger approved reduction "
+            "could fit while preserving mandatory content. "
+            f"Recovery attempts: {CLM_RECOVERY_ATTEMPTS}. "
+            "Options: raise the model's context limit explicitly, lower the "
+            "output reservation, or shorten the mandatory content."
+        )
+        if report is not None:
+            self._emit_budget_event(report, event="rejected", auxiliary=True)
+        raise RuntimeError(f"Context-limit recovery failed. {diagnostic}") from exc
 
     def _record_reasoning(self, data: dict) -> None:
         state = self._reasoning_state()
@@ -573,52 +968,243 @@ class DeepInfraAgentClient:
     async def _run_handler(self, tool: Tool, args: dict) -> str:
         return await asyncio.to_thread(tool.handler, args)
 
-    async def _summarize_tool_result(self, result: str, tool_name: str) -> str:
-        cap = self._max_tool_result_chars
+    def _auxiliary_budget(self):
+        """Budget for the summary model, resolved through the same hierarchy.
+
+        The auxiliary path is an inference request and is subject to the same
+        invariant as the primary one. Before CLM it reserved output using
+        ``TOKEN_CHAR_RATIO = 3.5`` and never consulted the summary model's own
+        window, so a chunk request could exceed a small model's capacity
+        silently.
+
+        Returns None only when no summary model is configured (the path is then
+        unreachable). An unresolvable summary model raises: an unknown limit on
+        an auxiliary request is the same class of defect as on the primary one.
+
+        **Operator overrides are not inherited.** ``DEEPINFRA_CONTEXT_WINDOW`` /
+        ``CONTEXT_WINDOW`` are set for the *primary* model. Applying them to a
+        smaller summary model would inflate its window — a 1,000,000 override
+        aimed at a 1M primary would silently tell the budget that a 32,768
+        summariser can take 1M units, reintroducing exactly the overflow this
+        method exists to prevent. The summary model therefore resolves from
+        verified catalog metadata and maintained capability definitions only,
+        never from the primary's configuration.
+        """
         if not SUMMARY_MODEL_ID:
-            return result[:cap] + f"\n...[truncated from {len(result):,} chars]"
+            return None
+        cached = getattr(self, "_aux_budget", None)
+        if cached is not None:
+            return cached
+        from core.context.budget import ContextBudget
+        from core.context.limits import resolve_context_limit
+
+        limit = resolve_context_limit(SUMMARY_MODEL_ID, provider="deepinfra")
+        self._aux_budget = ContextBudget(
+            limit=limit,
+            reserved_output=SUMMARY_MAX_TOKENS or 2_048,
+        )
+        return self._aux_budget
+
+    def _fit_chunk_to_budget(self, prefix: str, text: str, budget) -> str:
+        """Trim ``text`` until this one summarisation request fits ``budget``.
+
+        Measures the *rendered* request — system prompt, user prefix and body —
+        through the same estimator the primary gate uses, so the two cannot
+        drift. The returned text is what may be sent; an empty return means even
+        a minimal request cannot fit, which the caller treats as a refusal.
+        """
+        messages = self._summary_messages(prefix, text)
+        if budget.fits(messages):
+            return text
+        # Binary search the largest prefix of the body that fits.
+        low, high = 0, len(text)
+        best = ""
+        while low <= high:
+            mid = (low + high) // 2
+            candidate = text[:mid]
+            if budget.fits(self._summary_messages(prefix, candidate)):
+                best = candidate
+                low = mid + 1
+            else:
+                high = mid - 1
+        return best
+
+    def _summary_messages(self, prefix: str, text: str) -> list[dict]:
+        return [
+            {"role": "system", "content": build_summary_prompt()},
+            {"role": "user", "content": prefix + text},
+        ]
+
+    def _preserve_tool_result(self, text: str, tool_name: str) -> str:
+        """Store the raw tool output and return its artifact id ("" on failure).
+
+        Unconditional: archival preservation must not depend on whether the
+        optional compression feature is enabled. Idempotent — the store is
+        content-addressed per scope, so storing the same bytes twice is free.
+
+        Returns an empty string when no store is available, and callers must
+        then NOT claim archival preservation.
+        """
+        store = self._artifact_store
+        if store is None or not isinstance(text, str) or not text:
+            return ""
+        try:
+            ref = store.put(self.session_id, self._workspace_id, text.encode("utf-8"))
+            return getattr(ref, "artifact_id", "") or str(ref)
+        except Exception as e:
+            print(f"[clm] tool result not archived ({tool_name}): {e}")
+            return ""
+
+    @staticmethod
+    def _unarchived_notice(text: str, tool_name: str, cap: int) -> str:
+        """Preserve an unarchived oversized result verbatim, with a banner.
+
+        The text is returned UNCHANGED apart from a leading marker, because
+        discarding any of it would destroy the only copy. The marker tells the
+        model (and any later reader) that this result is oversized because
+        archival was unavailable, so a budget refusal caused by it is explained.
+        """
+        banner = (
+            f"[{tool_name} output, {len(text):,} chars, retained in full: archival "
+            f"storage was unavailable, so no reduced copy could be offered "
+            f"without discarding the original]\n"
+        )
+        return banner + text
+
+    async def _summarize_tool_result(
+        self, result: str, tool_name: str, *, archive_ref_id: str = ""
+    ) -> str:
+        """Reduce an oversized tool result, stating exactly what was lost.
+
+        Every branch names what happened (summarised in full, partially
+        summarised, or truncated), how much of the source it covers, and where
+        the untouched original lives. An earlier version filtered failed chunks
+        out of the concatenation and merged only a leading slice, so the model
+        received a summary that read as complete while whole segments were
+        missing, and the archival claim was made even when nothing had been
+        stored.
+        """
+        cap = self._max_tool_result_chars
+        total = len(result)
+        where = (
+            f"original stored as artifact {archive_ref_id}; retrieve it with "
+            f"tool_result_read('{archive_ref_id}')"
+            if archive_ref_id
+            else "the original was NOT archived (no artifact store available)"
+        )
+
+        def composed(text: str) -> str:
+            return f"{text}\n...[source was {total:,} chars; {where}]"
+
+        budget = self._auxiliary_budget()
+        if budget is None:
+            # No summary model: a deterministic truncation, honestly labelled.
+            return composed(result[:cap])
+
         chunk_size = SUMMARY_CHUNK_CHARS
-        chunks = [result[i:i + chunk_size] for i in range(0, len(result), chunk_size)]
+        chunks = [result[i:i + chunk_size] for i in range(0, total, chunk_size)]
         n = len(chunks)
-        per_chunk_tokens = max(50, min(SUMMARY_MAX_TOKENS or int(cap / (n * TOKEN_CHAR_RATIO)), int(cap / (n * TOKEN_CHAR_RATIO))))
-        async def _do_summarize(text: str, label: str, max_tok: int) -> str:
+
+        def build_prefix(label: str) -> str:
+            return (
+                f"Summarize this '{tool_name}' tool output ({label}), "
+                f"preserving all technical details:\n\n"
+            )
+
+        per_chunk_tokens = min(
+            SUMMARY_MAX_TOKENS or 2_048,
+            max(256, budget.limit.tokens // (2 * max(1, n))),
+        )
+
+        async def _do_summarize(text: str, label: str):
+            """Return (summary, coverage_note). Never silently drops content."""
+            prefix = build_prefix(label)
+            fitted = self._fit_chunk_to_budget(prefix, text, budget)
+            if not fitted:
+                return "", f"{label}: nothing summarised (could not fit)"
+            coverage = ""
+            if len(fitted) < len(text):
+                # The tail of this chunk was never sent. Say so; it is not lost
+                # (the original is archived) but it is not summarised either.
+                coverage = (
+                    f"{label}: summarised first {len(fitted):,} of "
+                    f"{len(text):,} chars; remainder archived, not summarised"
+                )
+            report = budget.measure(self._summary_messages(prefix, fitted))
+            if not report.permitted:
+                self._emit_budget_event(report, event="rejected", auxiliary=True)
+                return "", f"{label}: refused (over budget)"
+            self._emit_budget_event(report, event="permitted", auxiliary=True)
             try:
                 completion = await self._client.chat.completions.create(
                     model=SUMMARY_MODEL_ID,
-                    **({"max_tokens": max_tok} if SUMMARY_MAX_TOKENS is not None else {}),
-                    **({"temperature": SUMMARY_TEMPERATURE} if SUMMARY_TEMPERATURE is not None else {}),
-                    messages=[
-                        {"role": "system", "content": build_summary_prompt()},
-                        {"role": "user", "content": (
-                            f"Summarize this '{tool_name}' tool output ({label}), "
-                            f"preserving all technical details:\n\n{text}"
-                        )},
-                    ],
+                    max_tokens=per_chunk_tokens,
+                    **({"temperature": SUMMARY_TEMPERATURE}
+                       if SUMMARY_TEMPERATURE is not None else {}),
+                    messages=self._summary_messages(prefix, fitted),
                 )
-                return completion.model_dump(exclude_none=True)["choices"][0]["message"]["content"].strip()
+                return (completion.model_dump(exclude_none=True)
+                        ["choices"][0]["message"]["content"].strip()), coverage
             except Exception as e:
                 print(f"[deepinfra] tool result summarization failed ({label}): {e}")
-                return ""
+                return "", f"{label}: summarisation FAILED (archived only)"
+
         labels = [f"part {i + 1}/{n}" if n > 1 else "full content" for i in range(n)]
-        summaries = list(await asyncio.gather(*[
-            _do_summarize(c, l, per_chunk_tokens) for c, l in zip(chunks, labels)
+
+        # Bounded concurrency. An unbounded gather would fire one request per
+        # chunk simultaneously: unbounded in-flight expenditure, a burst that
+        # trips provider rate limits, and a failure mode where cancelling one
+        # chunk leaves the others' cost already spent. The semaphore caps how
+        # many auxiliary requests exist at once; the per-result chunk count is
+        # capped separately so a single huge result cannot queue hundreds.
+        semaphore = asyncio.Semaphore(AUX_MAX_CONCURRENCY)
+
+        async def _guarded(text: str, label: str):
+            async with semaphore:
+                return await _do_summarize(text, label)
+
+        outcomes = list(await asyncio.gather(*[
+            _guarded(c, l) for c, l in zip(chunks[:AUX_MAX_CHUNKS], labels)
         ]))
-        valid = [s for s in summaries if s]
-        if not valid:
-            return (result[:cap]
-                    + f"\n...[{len(result):,} chars — summarization failed, truncated at {cap:,}]")
-        combined = "\n\n".join(valid)
+        for skipped in labels[AUX_MAX_CHUNKS:]:
+            outcomes.append(("", f"{skipped}: not summarised (chunk limit); archived only"))
+
+        summaries = [text for text, _ in outcomes if text]
+        notes = [note for _, note in outcomes if note]
+
+        if not summaries:
+            # Nothing summarised: deterministic truncation, labelled as such.
+            return composed(result[:cap])
+
+        combined = "\n\n".join(summaries)
+        partial = len(summaries) < n or bool(notes)
+        header = (
+            f"[summary of {len(summaries)}/{n} source segment(s)"
+            + ("" if not partial else ", PARTIAL — see coverage notes") + "]"
+        )
+        report_lines = ""
+        if notes:
+            report_lines = "\n[coverage]" + "".join(f"\n- {note}" for note in notes)
+
         if len(combined) > cap:
-            final = await _do_summarize(combined[:chunk_size], "final merge", SUMMARY_MAX_TOKENS)
-            if final:
-                return final
-            return combined[:cap] + f"\n...[truncated after summarization, {len(combined):,} chars]"
-        return combined
+            # Do NOT merge a leading slice and present it as the whole. Truncate
+            # deterministically and disclose both facts.
+            return composed(
+                header + "\n" + combined[:cap] + report_lines
+                + f"\n[summary itself exceeded {cap:,} chars; truncated]"
+            )
+        return composed(header + "\n" + combined + report_lines)
 
     async def receive_response(self):
         for _ in range(self.max_tool_iterations):
             try:
                 data = await self._call_deepinfra()
+            except ContextBudgetExceeded:
+                # A budget refusal is a deliberate, non-retryable decision, not
+                # a transport failure. Surfacing it as an ordinary agent error
+                # would let the caller retry a request that can never fit and
+                # would hide which limit was hit.
+                raise
             except Exception as e:
                 yield ResultMessage(
                     session_id=self.session_id, is_error=True,
@@ -673,17 +1259,55 @@ class DeepInfraAgentClient:
                         result_text = await self._run_handler(tool, args)
                 else:
                     result_text = await self._run_handler(tool, args)
+
+                # Preserve the ORIGINAL result before any lossy transformation.
+                #
+                # Everything downstream (compression, summarisation) may reduce
+                # this text and then claim "the full output is preserved in the
+                # execution archive". Before CLM that claim was only true when
+                # the optional compression feature happened to be enabled, which
+                # made a durability guarantee depend on an unrelated flag. Here
+                # the raw handler output is stored unconditionally and the
+                # reference travels with every reduced form.
+                archive_ref_id = self._preserve_tool_result(result_text, name)
+                # Keep the untouched handler output. Compression below rewrites
+                # ``result_text`` in place, so this is the only surviving copy
+                # when archiving failed.
+                original_text = result_text
+
                 # Skill instructions must be returned exactly: bypass lossy
                 # compression and cap-based summarisation for skill_read.
                 _is_skill_read = self._skill_session is not None and is_skill_read_tool(name)
-                if self._tool_pipeline is not None and not _is_skill_read:
+
+                # Do not apply a LOSSY transformation while the only original
+                # has not been durably preserved. The compression pipeline runs
+                # before this check used to sit, so an unarchived result could be
+                # rewritten and the "retained original" was already a reduced
+                # copy — a false preservation claim with no recovery path.
+                if not archive_ref_id and not _is_skill_read:
+                    cap = self._max_tool_result_chars
+                    if len(original_text) > cap:
+                        print(f"[clm] tool '{name}' result NOT archived "
+                              f"({len(original_text):,} chars); retaining the "
+                              f"original in history rather than reducing it")
+                        result_text = self._unarchived_notice(original_text, name, cap)
+                        _skip_compression = True
+                    else:
+                        _skip_compression = False
+                else:
+                    _skip_compression = False
+
+                if not _skip_compression and self._tool_pipeline is not None \
+                        and not _is_skill_read:
                     result_text = self._tool_pipeline.process(
                         result_text, tool_name=name)
                 cap = self._max_tool_result_chars
-                if not _is_skill_read and len(result_text) > cap:
+                if not _skip_compression and not _is_skill_read and len(result_text) > cap:
                     print(f"[deepinfra] tool '{name}' returned {len(result_text):,} chars "
                           f"(cap {cap:,}) — chunk-summarizing")
-                    result_text = await self._summarize_tool_result(result_text, name)
+                    result_text = await self._summarize_tool_result(
+                        result_text, name, archive_ref_id=archive_ref_id
+                    )
                 self.messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
@@ -872,6 +1496,22 @@ class DeepInfraRunner:
     def has_client(self, thread_id: str) -> bool:
         return thread_id in self._clients
 
+    def _build_context_budget(self, model_id: str):
+        """Resolve the model's context limit and build its budget.
+
+        Raises ``ContextLimitUnresolved`` when no trustworthy limit exists. The
+        message names the model and the exact variable to set; refusing here is
+        deliberate, because the alternative is an unbounded window that only
+        fails once the provider rejects a request.
+        """
+        from core.context.budget import ContextBudget
+
+        return ContextBudget.for_model(
+            model_id,
+            provider="deepinfra",
+            reserved_output=MAX_TOKENS,
+        )
+
     def init_agentdb(self, db, platform: PlatformConfig) -> None:
         import core.config as _cfg
         if not _cfg.AGENTDB_ENABLED:
@@ -1012,6 +1652,28 @@ class DeepInfraRunner:
             _tool_pipeline = ToolResultPipeline(
                 store.base, session_id=thread_id, workspace_id=workspace_path,
             )
+        _index_holder: dict[str, Any] = {}
+
+        def _failure_index_source():
+            """Built lazily from the live archive on each call.
+
+            Resolved at call time, not registry-construction time, so failures
+            recorded since the registry was built are discoverable. The client
+            is looked up through the holder because it is assigned immediately
+            below and captured by reference.
+            """
+            from core.context.projection import FailureIndex, build_failure_records
+
+            holder_client = _index_holder.get("client")
+            if holder_client is None:
+                return FailureIndex()
+            records = build_failure_records(
+                holder_client.messages,
+                session_id=thread_id,
+                workspace_id=workspace_path,
+            )
+            return FailureIndex(records)
+
         client = DeepInfraAgentClient(
             model=self._model.model_id,
             context_window=self._model.context_window,
@@ -1020,6 +1682,7 @@ class DeepInfraRunner:
                 output_cap=_OUTPUT_CAP, bash_timeout=_BASH_TIMEOUT_SECONDS,
                 pipeline=_tool_pipeline,
                 skills_catalog=skills_ctx.catalog if skills_ctx.enabled else None,
+                failure_index_source=_failure_index_source,
                 workflows_enabled=_cfg.AGENTGATE_WORKFLOWS_ENABLED,
                 workflow_registry_dir=_cfg.AGENTGATE_WORKFLOW_REGISTRY_DIR,
                 source_role="implementer",
@@ -1038,6 +1701,22 @@ class DeepInfraRunner:
             skill_session=skill_session,
             usage_sink=self._usage_sink,
         )
+        # CLM: resolve the model's context limit and attach the hard gate. A
+        # failure to resolve propagates immediately — that is the fix for the
+        # class of defect where a blank window silently disabled every guard.
+        client._budget = self._build_context_budget(self._model.model_id)
+        client._workspace_id = workspace_path
+        # The raw-result archive must exist whether or not optional compression
+        # is enabled. Built here unconditionally so "preserved in the archive"
+        # is a guarantee, not a side effect of a feature flag.
+        from core.context.artifacts import ArtifactStore
+        _artifact_root = _cfg.TOOL_ARTIFACT_DIR.strip()
+        client._artifact_store = ArtifactStore(
+            Path(_artifact_root) if _artifact_root else Path(store.base) / "_artifacts"
+        )
+        # Resolve the failure-index handler against the live client, so it reads
+        # the archive as it stands at call time rather than a stale snapshot.
+        _index_holder["client"] = client
         await client.connect()
         self._clients[thread_id] = client
         self._session_workspace_paths[thread_id] = workspace_path
