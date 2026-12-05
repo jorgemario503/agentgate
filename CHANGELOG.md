@@ -41,6 +41,25 @@ project's release practice.
   contradicts it raises rather than letting the table become a lie.
 
 ### Fixed
+- **An open-model turn that could not produce a usable reply is now reported as
+  a failed turn.** DeepInfra, Fireworks and the OpenAI-compatible local runner
+  published whatever text arrived and dispatched tool calls without checking
+  how the completion ended. A reply cut off at the output limit was posted as
+  if it were finished, a partial tool call such as `{"path":` was dispatched as
+  a real call, and an empty reply was posted as ✅. All three runners now share
+  `runners/open_model_response.py`, which validates a completion *before* any
+  text is published or any tool call is dispatched: an output-limit stop, an
+  empty final reply, or a sustained prose loop produces one failed-turn notice,
+  and the user's message plus any completed tool work stay in the session
+  history. Ordinary long replies are unaffected, including repeated log output
+  inside a fenced block and reports that repeat a short marker.
+- **The Slack adapter now says whether delivery was confirmed.** It reverted to
+  ⏳ immediately after the model finished, so a reply still being posted showed
+  no progress and a failed turn showed no outcome at all. ⏳ now stays until
+  Slack accepts every chunk; ✅ follows confirmed delivery, ❌ a delivered
+  failure notice, 🛑 a cancellation, and ⚠️ means delivery could not be
+  confirmed. On ⚠️ the reply is not reposted, because Slack may already have
+  accepted earlier chunks and the user would see the answer twice.
 - **A misconfigured skills setup is now visible at startup.** Skills fail quietly
   by design — an invalid `SKILL.md` is excluded, an unrecognised
   `AGENTGATE_SKILLS_SELECTION_MODE` falls back to `model`, a missing directory

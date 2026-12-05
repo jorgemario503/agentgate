@@ -137,33 +137,38 @@ async def _run_and_reply(runner, platform, thread_id, channel, prompt, workspace
     async def thread_post(text):
         await _post(channel, thread_id, text)
 
-    async def cleanup():
+    try:
+        try:
+            response, session_id = await runner.run_prompt(
+                thread_id=thread_id,
+                workspace_path=workspace_path,
+                prompt=prompt,
+                resume_session_id=resume_session_id,
+                post_fn=thread_post,
+                message_id=message_ts,
+                platform=platform,
+            )
+        except TaskInterrupted:
+            response, status = "🛑 Cancelled.", "octagonal_sign"
+        except RuntimeError as e:
+            response, status = f"❌ Error: {str(e)[:1500]}", "x"
+        else:
+            platform.session_store.update_session_id(thread_id, session_id)
+            status = "white_check_mark"
+
+        try:
+            await _deliver(channel, thread_id, response or "")
+        except Exception as exc:
+            # Slack may have accepted earlier chunks (or the last one before a
+            # transport failure). Reposting the reply could duplicate them.
+            print(f"[slack] Reply delivery unconfirmed for message {message_ts}: {type(exc).__name__}")
+            status = "warning"
+        await _add_reaction(channel, message_ts, status)
+    finally:
         watchdog.cancel()
+        await asyncio.gather(watchdog, return_exceptions=True)
         await _remove_reaction(channel, message_ts, THINKING_EMOJI)
         await _remove_reaction(channel, message_ts, config.SLOW_RESPONSE_EMOJI)
-
-    try:
-        response, session_id = await runner.run_prompt(
-            thread_id=thread_id,
-            workspace_path=workspace_path,
-            prompt=prompt,
-            resume_session_id=resume_session_id,
-            post_fn=thread_post,
-            message_id=message_ts,
-            platform=platform,
-        )
-    except TaskInterrupted:
-        await cleanup()
-        await _post(channel, thread_id, "🛑 Cancelled.")
-        return
-    except RuntimeError as e:
-        await cleanup()
-        await _post(channel, thread_id, f"❌ Error: {str(e)[:1500]}")
-        return
-
-    await cleanup()
-    platform.session_store.update_session_id(thread_id, session_id)
-    await _deliver(channel, thread_id, response or "")
 
 
 # ---------------------------------------------------------------------------

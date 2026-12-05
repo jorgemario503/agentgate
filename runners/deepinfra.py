@@ -51,6 +51,7 @@ from runners.base import (
     PlatformConfig, TaskInterrupted, check_blocked,
     _describe_ask_user_question, _resolve_ask_user_answer, _describe_tool_call,
 )
+from runners.open_model_response import completion_error
 
 def _cfg_repo_map_enabled() -> bool:
     import core.config as _c
@@ -1214,9 +1215,19 @@ class DeepInfraAgentClient:
             choice = data["choices"][0]
             msg = choice["message"]
             tool_calls = msg.get("tool_calls") or []
+            content = msg.get("content")
+            error = completion_error(
+                choice.get("finish_reason"), content, has_tool_calls=bool(tool_calls),
+            )
+            if error:
+                # Preserve the user's turn and any tools that already completed.
+                self.session_store.save(self.session_id, self.messages)
+                yield ResultMessage(session_id=self.session_id, is_error=True, result=error)
+                return
+
             content_blocks: list = []
-            if msg.get("content"):
-                content_blocks.append(TextBlock(text=msg["content"]))
+            if content:
+                content_blocks.append(TextBlock(text=content))
             for tc in tool_calls:
                 fn = tc["function"]
                 content_blocks.append(ToolUseBlock(

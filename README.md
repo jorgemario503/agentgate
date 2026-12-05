@@ -117,6 +117,16 @@ Worth knowing:
 
 Slack commands take the form `@bot <command>` — see [Commands](#commands).
 
+AgentGate marks the original Slack message with ⏳ while it processes the turn and
+posts the reply. ✅ means Slack accepted the whole reply. ❌ marks a failed turn
+with an error notice, 🛑 marks cancellation, and ⚠️ means AgentGate could not
+confirm delivery. On ⚠️, part of the reply may already be visible in the thread.
+
+DeepInfra, Fireworks, and OpenAI-compatible local backends report a failed turn
+when the model hits its output limit, returns no final text, or gets stuck
+in a sustained prose loop. A failed turn posts one notice and keeps the work
+that already completed in the session history.
+
 ### Telegram
 
 Create a bot with [@BotFather](https://t.me/BotFather) and set
