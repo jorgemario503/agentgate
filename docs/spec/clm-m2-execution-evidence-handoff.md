@@ -107,3 +107,162 @@ inference call. The gaps are all in what the host *forwards*, not in what it
 
 **Blocking prerequisite:** outcome persistence. Until a record survives restart,
 an observer would be recording a per-session guess.
+
+---
+
+## 7. Decision — one consumer needs this now: `failure_index`
+
+**Status:** proposed, not implemented. This section is the finding; no runtime
+change accompanies it.
+
+Section 6 named "outcome persistence" as the blocking prerequisite for a
+passive AgentDB observer. This section records a *different* consumer, found by
+tracing the current code, that does **not** need persistence — and therefore is
+not blocked by it.
+
+### The consumer
+
+`failure_index` is an existing model-facing tool (`core/tools/registry.py:374`,
+description at `:376`) that lists failures recorded earlier in the session so the
+model can check whether an approach already failed before retrying. It is backed
+by `build_failure_records` → `FailureIndex`
+(`core/context/projection.py:1024`, `:908`).
+
+The same classification feeds three other decisions:
+
+| Consumer | Site | Decision it changes |
+|---|---|---|
+| `failure_index` tool | `projection.py:1060` | whether a failure is reported to the model at all |
+| Unresolved-failure protection | `projection.py:322` | whether a tool result is protected from reduction |
+| Checkpoint failure digest | `projection.py:699` | which failures survive into the digest |
+| `PreparedArchive.failure_flags` | `projection.py:1235` | per-message failure flag used across reduction levels |
+
+**Who consumes it:** the model, within the same turn, through `failure_index`;
+and the reduction machinery, when deciding what it may not discard.
+
+**What they do differently:** a result classified `failed` is reported to the
+model as an unresolved failure *and* is protected from context reduction. A
+result classified `ok` is neither.
+
+### The gap, verified in the current code
+
+Classification is by **text marker**, not by outcome:
+`_is_failure_result` (`projection.py:266`) lowercases the tool message and looks
+for members of `FAILURE_MARKERS` (`projection.py:61`): `traceback`, `error:`,
+`fatal:`, `command not found`, `[exit `, `denied:`.
+
+Both directions are wrong, and both were reproduced on `origin/main`:
+
+**False positive — a passing command recorded as an unresolved failure.**
+A `Bash` call that exited 0 but whose output quotes an error from a fixture:
+
+```
+messages: Bash("pytest tests/") -> "1 passed\n[fixture] error: expected 2 got 3"
+failure_index returns: 1 recorded failure ... status=unresolved
+ground truth:          exit code 0 -> succeeded
+```
+
+The model is told a command failed that succeeded, and the result is protected
+from reduction.
+
+**False negative — a real failure invisible to the model.**
+An `Edit` that returned `failure_kind="no_match"` with text carrying no marker:
+
+```
+messages: Edit(...) -> "Could not apply the change."
+failure_index returns: "No consolidated failures are recorded for this session."
+ground truth:          status=failed, failure_kind=no_match
+```
+
+A `Bash` call reporting `1 failed, 3 passed` is likewise not classified as a
+failure: the marker list has no way to express a non-zero exit that produced no
+error-shaped prose.
+
+**Fixtures do not cover this.** `tests/test_context_failure_discovery.py` builds
+every failure turn with `content=f"Traceback: migration {i} failed on table
+invoices_{i}"` — the marker is always present, so the text path never
+disagrees with the outcome. No test asserts a *successful* result whose content
+contains a marker, or a *failed* result whose text lacks one. That is why the
+gap is invisible today.
+
+### Where the evidence already exists
+
+`ExecutionRecord(tool_call_id, tool, status, failure_kind, executed)` is keyed by
+the same `tool_call_id` the archive uses, and is recorded at dispatch
+(`runners/deepinfra.py:1080`) — the `status` there is the real exit code or the
+handler's structured failure kind, not prose.
+
+The consumer and the evidence sit on the **same object in the same turn**:
+`_failure_index_source` reads `holder_client.messages`
+(`runners/deepinfra.py:1837`, `:1850`), and `holder_client._executions` is the
+`ExecutionLog` on that same client. No new persistence, no new boundary.
+
+### Does the consumer need it after a restart? No — and it must not get it from the archive
+
+`ExecutionLog` is in-memory and is **not** rebuilt by `connect()`
+(`runners/deepinfra.py`: `connect` only loads `self.messages`). After a restart,
+`failure_index` therefore degrades to today's text classification.
+
+That is acceptable because the tool's described use is "check whether it
+*already* failed" within a session, and the reduction decisions it informs are
+made per request from the live archive.
+
+The archive **cannot** carry it, either: each `tool` message is asserted to hold
+exactly `{role, tool_call_id, content}`
+(`tests/test_tool_dispatch_integrity.py`, `test_provider_messages_carry_no_execution_metadata`)
+because the archive list *is* the provider message list. Adding an execution
+field there would change the provider-facing shape — an invariant F4
+deliberately preserved. Carrying the record durably would need a sidecar store
+and a history-format change, which is the separate work section 2 already
+describes.
+
+### Proposed smallest change
+
+One optional parameter threaded through the existing in-process boundary:
+
+1. `_is_failure_result(message, executions=None)` — when an
+   `ExecutionRecord` exists for `message["tool_call_id"]`, return
+   `record.status == "failed"`; otherwise fall back to today's marker scan.
+2. `protected_indices`, `build_failure_records` and `prepare_archive` accept an
+   optional `executions` mapping and pass it down.
+3. `_failure_index_source` (`runners/deepinfra.py:1837`) passes
+   `holder_client._executions` as that mapping. The other two runners need the
+   same one-line change if `failure_index` is enabled there.
+
+No new module, no new persisted state, no AgentDB involvement, no schema change.
+The fallback preserves current behaviour wherever no record exists — including
+after a restart, and for archives constructed in tests.
+
+**Prototyped against the real matcher:** the passing-command case flips
+`True → False`, the no-marker-failure case flips `False → True`, and with no
+record supplied both reproduce today's answers.
+
+### Proposed acceptance test
+
+One deterministic fixture, no model calls, in
+`tests/test_context_failure_discovery.py`:
+
+> **`test_a_successful_command_quoting_an_error_is_not_a_failure`**
+>
+> Build an archive whose `Bash` call returned `"1 passed\n[fixture] error:
+> expected 2 got 3"` with an `ExecutionRecord(status="ok")` for that
+> `tool_call_id`. Assert `build_failure_records(..., executions={...})` returns
+> **no** record for it, and that `failure_index` reports none. Assert the same
+> archive without the record still yields one (fallback preserved). A mirrored
+> case asserts a `status="failed"` record with marker-free text **is** returned.
+
+### Scope note
+
+Unchanged by this finding: `files_written=[]` is still missing evidence and
+paths extracted from assistant prose are still *mentions*, not reads (section 3).
+Those feed `record_turn_context`, whose consumer is the deferred AgentDB
+integration — not `failure_index`. The two gaps are separate and should not be
+fixed together.
+
+### What this does not do
+
+It does not wire AgentDB observation, does not persist `ExecutionLog`, and does
+not change the provider message shape. Managed guidance, learned search,
+automated distillation and same-session recovery keep their existing reopening
+conditions (`handoff/master-spec-tool-first-memory.md`,
+`handoff/continuity-slice-spec.md`).
