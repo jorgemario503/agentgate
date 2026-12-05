@@ -599,6 +599,12 @@ AGENTGATE_MANAGED_GUIDANCE_AGENT_ID=agentgate
 
 ### Selected guidance is inactive
 
+> **Governing specification:**
+> [`handoff/master-spec-tool-first-memory.md`](handoff/master-spec-tool-first-memory.md)
+> — what shipped, what is deferred, and every reopening condition.
+> [`handoff/continuity-slice-spec.md`](handoff/continuity-slice-spec.md) carries the
+> session-continuity detail. This section is the operator summary; those files win.
+
 Delivery requires the **current logical work item's** verified repository and task,
 supplied from trusted host state before each request. The open-model runtime cannot
 supply it: the workspace path is a scratch directory, `ADDITIONAL_DIRS` is a registry
@@ -636,10 +642,9 @@ configured. This is active today and does not depend on the activation seam abov
 
 Two caveats worth stating plainly:
 
-* **DeepInfra only.** `runners/deepinfra.py` passes
-  `exclude_key_prefixes=["memory/guidance/"]` when it builds its middleware. The
-  Local and Fireworks runners do not, so on those runners a guidance record is still
-  eligible for generic recall.
+* **DeepInfra only.** DeepInfra configures the `memory/guidance/` prefix
+  exclusion when it builds its middleware. Guidance records can still appear
+  in generic recall on Local, Fireworks, and Claude.
 * If the installed agentdatabase cannot exclude records by key, the DeepInfra runner
   skips AgentDB recall entirely rather than risk a second delivery path, and lets the
   turn complete.

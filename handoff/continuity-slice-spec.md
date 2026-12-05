@@ -4,7 +4,11 @@
 (#52), and the episodic-recall audit (#53) are complete. Handoff *recovery* for a
 re-created session remains deferred. See *Findings* for the audit outcome.
 **Base:** AgentGate `main` after #52. Agentdatabase 0.10.0.
-**Predecessor:** compaction persistence (#51) — without it there is no summary to hand over.
+**Predecessor:** legacy compaction persistence (#51).
+**Runtime update:** CLM M1 (#56) now projects DeepInfra’s normal budgeted
+provider request from an append-only transcript. That path skips the legacy
+compaction callback. #52 still deduplicates legacy handoffs already in saved
+transcripts.
 
 **Delivered.**
 
@@ -157,7 +161,7 @@ blockers / next step survive.
   meaningful duplication — see *Findings* for what would need to change to filter it
   safely.
 
-## Findings — episodic recall audit (closed, no runtime change)
+## Findings — pre-CLM episodic recall audit (closed, no runtime change)
 
 **Question.** Does DeepInfra inject AgentDB episodic records whose content the agent
 already has in its retained transcript?
@@ -180,7 +184,7 @@ blockers, next step — were present in both the transcript and the recall block
 
 **Why recall was preserved rather than filtered.**
 
-1. **History is trimmed after recall is assembled.** `_memory_parts` is built in
+1. **In the audited path, history was trimmed after recall was assembled.** `_memory_parts` is built in
    `run_prompt`; `_trim_history()` and `_maybe_compact_history()` run later, inside
    `_call_deepinfra`. A turn can therefore be recalled for content the trimmed
    transcript no longer contains — a case where dropping the episode would *lose*
@@ -195,8 +199,9 @@ With coverage unestablishable, the instructed default applies: preserve the epis
 
 **Reopening condition.** Reopen only if a target deployment enables response capture
 **and** representative traces show meaningful duplication. At that point, evaluate a
-stable message identifier against the transcript actually sent to the provider — after
-trimming and compaction — rather than against the pre-trim message list.
+stable message identifier against the messages in the actual provider request
+after DeepInfra projection, or after trimming and compaction on the legacy path.
+The append-only archive can retain a turn that the current request omits.
 
 ## Milestone close-out and the activation gap
 

@@ -209,6 +209,7 @@ LLM summary instead of a hard truncation. Also off with the current config.
 | `docs/skills.md` | skills, in depth |
 | `docs/runner-surface-contract.md` | what the orchestrator may depend on |
 | `README.md` | operator-facing configuration |
-| `docs/spec/05-memory-asset-relevance/` | the open work on memory relevance |
+| `handoff/master-spec-tool-first-memory.md` | memory milestones: what shipped, what is deferred, and each reopening condition |
+| `handoff/continuity-slice-spec.md` | session continuity: retained-handoff delivery, exclusion, and the episodic-recall audit |
 
 A change to any row in §2 must update this file and the document named above.
