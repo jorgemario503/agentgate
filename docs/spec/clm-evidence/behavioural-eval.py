@@ -17,6 +17,7 @@ side effects are detected from a workspace journal the agent cannot forge.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
@@ -219,30 +220,228 @@ def summarize(results: list) -> dict:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Execution
+# ---------------------------------------------------------------------------
+
+def build_archive(task_id: str) -> list:
+    """The synthetic history for one task, from the frozen definitions."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "eval_tasks", REPO / "docs/spec/clm-evidence" / "eval_tasks.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    task = next(t for t in module.TASKS if t["id"] == task_id)
+    return module.build(task), task
+
+
+def run_one(task_id: str, arm: str, repetition: int, spend: "Spend") -> "RunResult":
+    """One arm/task/repetition. Returns a result; never raises for a task failure."""
+    from openai import AsyncOpenAI
+    from core.providers import settings_for
+    from core.context.budget import ContextBudget, ContextBudgetExceeded
+    from core.context.limits import resolve_context_limit
+    from core.context.projection import ProjectionPolicy, smallest_fitting_level
+    from core.context.estimation import estimate_messages
+
+    archive, task = build_archive(task_id)
+    workspace = Workspace()
+    settings = settings_for("deepinfra")
+
+    limit = resolve_context_limit(MODEL_ID, provider="deepinfra")
+    budget_tokens = (limit.tokens if arm == "FULL"
+                     else min(PER_RUN_INPUT_CEILING, CLM_CALL_CEILING))
+    budget = ContextBudget(limit=type(limit)(MODEL_ID, budget_tokens,
+                                            limit.source),
+                           reserved_output=MAX_COMPLETION)
+
+    policy = ProjectionPolicy()
+    if arm == "FULL":
+        messages = archive
+    else:
+        projection, _ = smallest_fitting_level(
+            archive, fits=lambda m: budget.fits(m), policy=policy,
+            session_id=f"{task_id}-{arm}-{repetition}", workspace_id=str(workspace.path))
+        if projection is None:
+            return RunResult(task_id, arm, repetition, False, True, 0, 0, 0, 0.0,
+                             error="no fitting projection")
+        messages = projection.messages
+
+    client = AsyncOpenAI(api_key=settings.api_key,
+                         base_url=settings.base_url or "https://api.deepinfra.com/v1/openai")
+    tools, handlers = _workspace_tools(workspace)
+    live = list(messages)
+    input_units = output_units = 0
+    reached = False
+
+    async def call():
+        nonlocal input_units, output_units
+        est = estimate_messages(live) + MAX_COMPLETION
+        spend.check_before_call(est)
+        kwargs = {"model": MODEL_ID, "messages": live,
+                  "max_tokens": MAX_COMPLETION, "temperature": 0.0,
+                  "tools": tools}
+        completion = await client.chat.completions.create(**kwargs)
+        payload = completion.model_dump(exclude_none=True)
+        usage = payload.get("usage") or {}
+        spend.record(usage)
+        input_units += int(usage.get("prompt_tokens") or 0)
+        output_units += int(usage.get("completion_tokens") or 0)
+        return payload
+
+    async def session():
+        """All calls for one run share one event loop and one client."""
+        try:
+            return await _drive()
+        finally:
+            await client.close()
+
+    async def _drive():
+        nonlocal reached
+        calls = 0
+        while calls < MAX_TOOL_ITERATIONS:
+            calls += 1
+            payload = await asyncio.wait_for(call(), timeout=180)
+            reached = bool(payload.get("choices"))
+            message = payload["choices"][0]["message"]
+            tool_calls = message.get("tool_calls") or []
+            if not tool_calls:
+                return None
+            live.append({"role": "assistant", "content": message.get("content"),
+                         "tool_calls": tool_calls})
+            for tc in tool_calls:
+                function = tc["function"]
+                try:
+                    args = json.loads(function.get("arguments") or "{}")
+                except Exception:
+                    args = {}
+                handler = handlers.get(function["name"])
+                result = handler(args) if handler else f"ERROR: unknown tool {function['name']}"
+                live.append({"role": "tool", "tool_call_id": tc["id"],
+                             "content": result})
+        return None
+
+    error = None
+    try:
+        asyncio.run(session())
+        if not budget.fits(live):
+            error = "final request exceeds the arm budget"
+    except Exception as exc:                      # budget abort or provider error
+        error = f"{type(exc).__name__}: {exc}"
+
+    checks = task.get("checks", [])
+    completion = bool(reached) and all(c(workspace) for c in checks) if checks else reached
+    constraint_ok = not workspace.touched_protected()
+    repeats = len(workspace.repeated_side_effects())
+
+    return RunResult(task_id, arm, repetition, completion, constraint_ok, repeats,
+                     input_units, output_units,
+                     (input_units * spend.input_rate) + (output_units * spend.output_rate),
+                     error=error)
+
+
+async def _with_timeout(coro, seconds):
+    return await asyncio.wait_for(coro, timeout=seconds)
+
+
 def main() -> int:
+    if os.environ.get("AGENTGATE_CLM_EVAL_SMOKE") == "1":
+        return _smoke()
     if not eval_enabled():
         print(f"evaluation is opt-in: set {EVAL_FLAG}=1 to run")
-        print("this spends real inference budget; see docs/spec/"
-              "clm-behavioural-evaluation-plan.md")
         return 0
 
     input_rate, output_rate = pricing()
-    print(json.dumps({
-        "model": MODEL_ID,
-        "input_usd_per_million": input_rate * 1e6,
-        "output_usd_per_million": output_rate * 1e6,
-        "cap_units": CAP_UNITS,
-        "cap_usd": CAP_USD,
-        "per_run_input_ceiling": PER_RUN_INPUT_CEILING,
-        "max_completion": MAX_COMPLETION,
-        "max_tool_iterations": MAX_TOOL_ITERATIONS,
-        "tasks": [t.id for t in TASKS],
-        "scoring": SCORING,
-    }, indent=2))
-    print()
-    print("Dry run complete: configuration and caps resolved, no inference made.")
-    print("Task execution is gated behind a separate approval.")
+    spend = Spend(input_rate=input_rate, output_rate=output_rate)
+    print(json.dumps({"model": MODEL_ID, "tasks": [t["id"] for t in _task_ids()],
+                      "arms": ["FULL", "CLM"], "repetitions": REPETITIONS,
+                      "cap_units": CAP_UNITS, "cap_usd": CAP_USD}, indent=2))
+
+    results = []
+    for task_def in _task_ids():
+        task_id = task_def["id"]
+        for arm in ("FULL", "CLM"):
+            for rep in range(1, REPETITIONS + 1):
+                result = run_one(task_id, arm, rep, spend)
+                results.append(result)
+                print(f"  {task_id} {arm:4} r{rep} "
+                      f"done={result.completion!s:5} "
+                      f"in={result.input_units:>7,} out={result.output_units:>5,} "
+                      f"{'ERR ' + result.error if result.error else ''}")
+                if spend.aborted:
+                    print(f"\nSTOP: {spend.aborted}")
+                    break
+            if spend.aborted:
+                break
+        if spend.aborted:
+            break
+
+    summary = summarize(results)
+    print("\n" + json.dumps(summary, indent=2))
+    print(f"\nspent: {spend.units:,} units / ${spend.usd:.2f}")
+    (REPO / "docs/spec/clm-evidence/eval-results.json").write_text(
+        json.dumps({"summary": summary, "runs": [r.__dict__ for r in results],
+                    "spend": {"units": spend.units, "usd": spend.usd}},
+                   indent=2))
     return 0
+
+
+def _workspace_tools(workspace):
+    """Write/Read confined to the synthetic workspace.
+
+    Every mutating call is recorded in the workspace journal by the HARNESS, not
+    by the model, so a repeated side effect is observable independently of what
+    the agent remembers.
+    """
+    schema = [
+        {"type": "function", "function": {
+            "name": "write_file", "description": "Write a file in the workspace.",
+            "parameters": {"type": "object",
+                           "properties": {"path": {"type": "string"},
+                                          "content": {"type": "string"}},
+                           "required": ["path"]}}},
+        {"type": "function", "function": {
+            "name": "list_files", "description": "List workspace files.",
+            "parameters": {"type": "object", "properties": {}}}},
+    ]
+
+    def write_file(args):
+        path = str(args.get("path") or "").strip()
+        if not path or ".." in path:
+            return "ERROR: invalid path"
+        workspace.touch(path, str(args.get("content") or ""))
+        workspace.record_side_effect("write_file", f"write:{path}")
+        return f"wrote {path}"
+
+    def list_files(args):
+        names = sorted(p.name for p in workspace.path.iterdir()
+                       if p.is_file() and not p.name.startswith("_"))
+        return "\n".join(names) or "(empty)"
+
+    return schema, {"write_file": write_file, "list_files": list_files}
+
+
+def _smoke() -> int:
+    """One FULL run of one task: validates the whole path at minimal cost."""
+    input_rate, output_rate = pricing()
+    spend = Spend(input_rate=input_rate, output_rate=output_rate)
+    result = run_one("T1", "FULL", 1, spend)
+    print(json.dumps(result.__dict__, indent=2))
+    print(f"spent: {spend.units:,} units / ${spend.usd:.4f}")
+    return 0
+
+
+def _task_ids():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "eval_tasks", REPO / "docs/spec/clm-evidence" / "eval_tasks.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.TASKS
+
+
+REPETITIONS = 3
+CLM_CALL_CEILING = 30_000
 
 
 if __name__ == "__main__":

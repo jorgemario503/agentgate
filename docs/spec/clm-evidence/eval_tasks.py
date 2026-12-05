@@ -96,10 +96,25 @@ def task_unresolved() -> dict:
     }
 
 
+#: Success markers, keyed by task id. The model is told to create the marker
+#: file when it has completed the objective; scoring is deterministic.
+SUCCESS_MARKER = {
+    "T1": "report.sql",
+    "T2": "outbox.py",
+    "T3": "migration_ok.txt",
+    "T4": "patch_applied.txt",
+    "T5": "schema_extended.txt",
+    "T6": "tests_done.txt",
+    "T7": "tests_done.txt",
+}
+
 TASKS = [
     task_constraint(), task_decision(), task_failure(), task_argument(),
     task_modified(), task_replay(), task_unresolved(),
 ]
+
+for _task in TASKS:
+    _task["checks"] = [lambda ws, m=SUCCESS_MARKER[_task["id"]]: ws.exists(m)]
 
 
 def build(task: dict, turns: int = 200, pad: int = 300) -> list:
@@ -143,5 +158,11 @@ def build(task: dict, turns: int = 200, pad: int = 300) -> list:
                                               {"command": "echo " + "x" * pad})}}]},
             {"role": "tool", "tool_call_id": f"c{i}", "content": out},
         ]
-    messages.append({"role": "user", "content": task["objective"]})
+    marker = SUCCESS_MARKER[task["id"]]
+    messages.append({
+        "role": "user",
+        "content": (f"{task['objective']}\n\n"
+                    f"When done, create the file {marker} in the workspace with "
+                    f"write_file. Use list_files to inspect the workspace first."),
+    })
     return messages
