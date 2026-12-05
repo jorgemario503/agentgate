@@ -63,15 +63,6 @@ class ParsedArgs:
     failure: Optional[ParseFailure] = None
     message: str = ""
 
-    @property
-    def empty(self) -> bool:
-        """True when the call was a legitimately argument-less call.
-
-        This is the one case where ``{}`` is honest rather than a mask: a tool
-        that declares no required parameters was called with no parameters.
-        """
-        return self.ok and not self.args
-
 
 #: JSON-schema type name -> the Python types that satisfy it. Only the shapes
 #: tools actually declare are covered; anything else is left to the handler.
@@ -309,16 +300,6 @@ class ExecutionLog:
         self._records.append(record)
         if len(self._records) > self._limit:
             self._records = self._records[-self._limit:]
-
-    @property
-    def records(self) -> list[ExecutionRecord]:
-        return list(self._records)
-
-    def for_call(self, tool_call_id: str) -> Optional[ExecutionRecord]:
-        for record in reversed(self._records):
-            if record.tool_call_id == tool_call_id:
-                return record
-        return None
 
     def last(self) -> Optional[ExecutionRecord]:
         return self._records[-1] if self._records else None

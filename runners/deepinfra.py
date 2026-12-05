@@ -40,13 +40,12 @@ from core.reasoning import (
     extract_reasoning_content,
     resolve as resolve_reasoning,
 )
-from core.tools.registry import Tool, build_tools
+from core.tools.registry import Tool, ToolResult, build_tools
 from core.tools.arguments import (
     ExecutionLog,
     ExecutionRecord,
     RepeatTracker,
     FailureSignature,
-    classify_outcome,
     error_text,
     parse_arguments,
     prepare_arguments,
@@ -981,8 +980,17 @@ class DeepInfraAgentClient:
         budget = max(self.context_window - (self.max_tokens or 0) - HISTORY_RESERVE_TOKENS, (self.max_tokens or 0))
         return max(8_000, min(100_000, int(budget * TOKEN_CHAR_RATIO * 0.25)))
 
-    async def _run_handler(self, tool: Tool, args: dict) -> str:
-        return await asyncio.to_thread(tool.handler, args)
+    async def _run_handler(self, tool: Tool, args: dict) -> "ToolResult":
+        """Run a tool once and return its text plus structured outcome.
+
+        ``execute`` (when the tool provides it) performs the work and returns
+        both; there is no second call to learn the outcome. Falls back to the
+        plain handler for tools with no structured notion of success.
+        """
+        execute = getattr(tool, "execute", None)
+        if execute is not None:
+            return await asyncio.to_thread(execute, args)
+        return ToolResult(text=await asyncio.to_thread(tool.handler, args))
 
     def _auxiliary_budget(self):
         """Budget for the summary model, resolved through the same hierarchy.
@@ -1299,9 +1307,13 @@ class DeepInfraAgentClient:
                 name = fn["name"]
                 args = parsed_args[tc["id"]]
                 tool = self.tools.get(name)
-                # F4: structured outcome, taken from what actually happened.
+                # F4: the execution's own result carries its status. `_res` is
+                # the ToolResult returned by the single invocation that did the
+                # work — not state on the shared Tool object, which went stale
+                # after a refusal and was clobbered by overlapping calls.
                 status = "failed"
                 failure_kind = ""
+                _res = None
                 if tool is None:
                     result_text = f"ERROR: unknown tool '{name}'"
                     failure_kind = "unknown_tool"
@@ -1316,16 +1328,19 @@ class DeepInfraAgentClient:
                         result_text = f"DENIED: {decision.message}"
                         failure_kind = "denied"
                     else:
-                        result_text = await self._run_handler(tool, args)
+                        _res = await self._run_handler(tool, args)
+                        result_text = _res.text
                 else:
-                    result_text = await self._run_handler(tool, args)
+                    _res = await self._run_handler(tool, args)
+                    result_text = _res.text
 
-                if not failure_kind and tool is not None:
-                    # F4: prefer the structured outcome the handler recorded
-                    # during its single run (a real exit code) over any reading
-                    # of the result text. Nothing is re-executed here.
-                    structured = getattr(tool, "last_outcome", None)
-                    status, failure_kind = classify_outcome(structured, result_text)
+                if not failure_kind and _res is not None:
+                    status = _res.status
+                    failure_kind = _res.failure_kind
+                elif not failure_kind:
+                    # No execution happened (unknown tool / refused / denied):
+                    # the classification above already ended the call.
+                    status = "failed"
 
                 # Preserve the ORIGINAL result before any lossy transformation.
                 #

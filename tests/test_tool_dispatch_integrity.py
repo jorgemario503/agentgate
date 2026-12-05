@@ -364,3 +364,43 @@ class TestRepeatedFailureStopsTheLoop:
 
         results = [m for m in messages if type(m).__name__ == "ResultMessage"]
         assert results[-1].is_error is False, results[-1].result
+
+
+@pytest.mark.parametrize("module,nick", RUNNERS)
+class TestNonBashOutcomeThroughDispatch:
+    """F4 must not be Bash-only: an Edit match failure is a structured status."""
+
+    def test_edit_match_failure_is_recorded_as_failed(
+        self, module, nick, monkeypatch, tmp_path
+    ):
+        from core.tools.registry import build_tools
+
+        class _Store:
+            base = str(tmp_path)
+            def get_session_meta(self, thread_id=None): return None
+            def append_audit_log(self, *a, **kw): return None
+
+        target = tmp_path / "a.py"
+        target.write_text("hello world")
+
+        client, _ = _make(
+            module, monkeypatch, tmp_path,
+            [tool_reply("c1", "Edit",
+                        json.dumps({"file_path": str(target),
+                                    "old_string": "absent",
+                                    "new_string": "x"})),
+             text_reply("done")],
+        )
+        client.tools = build_tools(str(tmp_path), _Store(),
+                                   output_cap=8_000, bash_timeout=5)
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        rec = client._executions.last()
+        assert rec is not None, f"{nick}: no execution record"
+        assert rec.status == "failed"
+        assert rec.failure_kind == "no_match"
+        # And the model still sees the original prose unchanged.
+        tool_msgs = [m for m in client.messages if m.get("role") == "tool"]
+        assert "old_string not found" in str(tool_msgs[0]["content"])

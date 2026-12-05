@@ -238,17 +238,49 @@ class TestRepeatedFailureIsBounded:
         """The incident made 15; the bound must bite well before that."""
         assert MAX_IDENTICAL_FAILURES <= 5
 
+    def test_a_materially_different_alternative_proceeds(self):
+        """F3 must not stop a model that changes approach."""
+        tracker = RepeatTracker()
+        stuck = FailureSignature("Edit", "no_match", "old_string not found")
+        for _ in range(MAX_IDENTICAL_FAILURES - 1):
+            tracker.record_failure(stuck)
+        # Same tool, different failure kind: a genuinely new attempt.
+        assert tracker.record_failure(
+            FailureSignature("Edit", "ambiguous_match", "2 matches")) is False
+
+    def test_switching_tool_proceeds(self):
+        tracker = RepeatTracker()
+        stuck = FailureSignature("Edit", "no_match", "x")
+        for _ in range(MAX_IDENTICAL_FAILURES - 1):
+            tracker.record_failure(stuck)
+        assert tracker.record_failure(
+            FailureSignature("Bash", "execution", "grep failed")) is False
+
+    def test_failing_for_a_new_reason_keeps_going(self):
+        """Debugging across different files is progress, not a spiral."""
+        tracker = RepeatTracker()
+        for path in ("a.py", "b.py", "c.py", "d.py", "e.py"):
+            assert tracker.record_failure(
+                FailureSignature("Edit", "no_match", path)) is False
+
+    def test_the_same_failure_is_stopped(self):
+        tracker = RepeatTracker()
+        stuck = FailureSignature("Edit", "no_match", "same")
+        results = [tracker.record_failure(stuck) for _ in range(MAX_IDENTICAL_FAILURES)]
+        assert results[-1] is True
+
     def test_repeated_failure_is_distinct_from_a_handler_error(self):
         assert issubclass(RepeatedFailure, RuntimeError)
         assert not issubclass(RepeatedFailure, ValueError)
 
 
-class TestBashOutcomeIsStructuralAndRunsOnce:
-    """F4: the exit code is a fact the handler records, not prose to re-read.
+class TestOutcomeComesFromTheSameInvocation:
+    """F4: an execution's status is returned by the call that did the work.
 
-    An earlier design exposed ``outcome(args)`` as a second callable. That would
-    have re-executed every command to discover its exit code — doubling side
-    effects. The handler now records its own outcome during its single run.
+    Two earlier designs were rejected:
+      * ``outcome(args)`` as a second callable — would re-execute the command;
+      * ``Tool.last_outcome`` — per-*tool* state, so it went stale after a
+        refused call and was overwritten by overlapping invocations.
     """
 
     def _tools(self, tmp_path):
@@ -257,33 +289,73 @@ class TestBashOutcomeIsStructuralAndRunsOnce:
     def test_a_command_runs_exactly_once(self, tmp_path):
         tools = self._tools(tmp_path)
         marker = tmp_path / "runs.txt"
-        tools["Bash"].handler({"command": f"echo x >> {marker}"})
+        tools["Bash"].execute({"command": f"echo x >> {marker}"})
         assert len(marker.read_text().splitlines()) == 1
 
     def test_a_nonzero_exit_is_a_structured_failure(self, tmp_path):
-        tools = self._tools(tmp_path)
-        tools["Bash"].handler({"command": "exit 7"})
-        outcome = tools["Bash"].last_outcome
-        assert outcome["status"] == "failed"
-        assert outcome["exit_code"] == 7
+        result = self._tools(tmp_path)["Bash"].execute({"command": "exit 7"})
+        assert result.status == "failed"
+        assert result.outcome["exit_code"] == 7
 
     def test_a_successful_exit_is_structured_success(self, tmp_path):
-        tools = self._tools(tmp_path)
-        tools["Bash"].handler({"command": "true"})
-        assert tools["Bash"].last_outcome == {"status": "ok", "exit_code": 0}
+        result = self._tools(tmp_path)["Bash"].execute({"command": "true"})
+        assert result.status == "ok"
+        assert result.outcome == {"status": "ok", "exit_code": 0}
 
     def test_failure_is_detected_without_reading_the_text(self, tmp_path):
         """The text may contain 'ERROR:' and still have succeeded."""
-        tools = self._tools(tmp_path)
-        tools["Bash"].handler({"command": "echo 'ERROR: not really'"})
-        outcome = tools["Bash"].last_outcome
-        assert outcome["status"] == "ok"
-        assert classify_outcome(outcome, "ERROR: not really") == ("ok", "")
+        result = self._tools(tmp_path)["Bash"].execute(
+            {"command": "echo 'ERROR: not really'"})
+        assert result.status == "ok"
 
     def test_a_timeout_is_reported_as_a_timeout(self, tmp_path):
         tools = build_tools(str(tmp_path), _Store(), output_cap=8_000, bash_timeout=1)
-        tools["Bash"].handler({"command": "sleep 5"})
-        assert tools["Bash"].last_outcome["reason"] == "timeout"
+        result = tools["Bash"].execute({"command": "sleep 5"})
+        assert result.status == "failed"
+        assert result.failure_kind == "timeout"
+
+    def test_no_state_is_shared_between_calls(self, tmp_path):
+        """The old Tool.last_outcome went stale; the result cannot."""
+        tools = self._tools(tmp_path)
+        first = tools["Bash"].execute({"command": "exit 5"})
+        second = tools["Bash"].execute({"command": "true"})
+        assert first.status == "failed"
+        assert second.status == "ok", "a later call must not inherit an earlier status"
+        assert not hasattr(tools["Bash"], "last_outcome")
+
+    def test_an_edit_match_failure_is_structured(self, tmp_path):
+        """A non-Bash failure carries a status, not just prose."""
+        tools = self._tools(tmp_path)
+        target = tmp_path / "a.py"
+        target.write_text("hello world")
+        result = tools["Edit"].execute({
+            "file_path": str(target), "old_string": "absent", "new_string": "x"})
+        assert result.status == "failed"
+        assert result.failure_kind == "no_match"
+        assert result.outcome["matches"] == 0
+        assert result.text.startswith("ERROR: old_string not found")
+
+    def test_a_successful_edit_is_structured(self, tmp_path):
+        tools = self._tools(tmp_path)
+        target = tmp_path / "a.py"
+        target.write_text("hello world")
+        result = tools["Edit"].execute({
+            "file_path": str(target), "old_string": "world", "new_string": "there"})
+        assert result.status == "ok"
+        assert result.outcome["matches"] == 1
+
+    def test_every_work_performing_tool_returns_a_result(self, tmp_path):
+        tools = self._tools(tmp_path)
+        for name in ("Bash", "Read", "Write", "Edit", "Glob", "Grep"):
+            assert tools[name].execute is not None, name
+
+    def test_handler_text_matches_execute_text(self, tmp_path):
+        """One source of truth: handler() is execute().text."""
+        tools = self._tools(tmp_path)
+        target = tmp_path / "a.py"
+        target.write_text("abc")
+        args = {"file_path": str(target), "old_string": "zzz", "new_string": "y"}
+        assert tools["Edit"].handler(dict(args)) == tools["Edit"].execute(dict(args)).text
 
     def test_the_model_facing_text_is_unchanged(self, tmp_path):
         """F4 must not alter what the model sees."""
