@@ -300,6 +300,9 @@ def test_cold_resume_injects_resume_block(runner_module, runner_kind, tmp_path, 
     elif runner_kind == "deepinfra":
         import core.config as cfg
         monkeypatch.setattr(cfg, "AGENTDB_ENABLED", False)
+        # Placeholder id, not in the provider catalog: supply the window
+        # explicitly so the runner can resolve a limit.
+        monkeypatch.setenv("DEEPINFRA_CONTEXT_WINDOW", "131072")
         runner = mod.DeepInfraRunner(model="test-model")
     else:
         runner = mod.LocalRunner(

@@ -98,6 +98,10 @@ def test_runner_history_store_uses_name_history(module, name, tmp_path, monkeypa
     elif module is deepinfra:
         import core.config as cfg
         monkeypatch.setattr(cfg, "AGENTDB_ENABLED", False)
+        # A context limit is required for any DeepInfra model. The placeholder
+        # id is not in the provider catalog, so supply the window explicitly —
+        # the same setting an operator would use.
+        monkeypatch.setenv("DEEPINFRA_CONTEXT_WINDOW", "131072")
         runner = module.DeepInfraRunner(model="test-model")
     else:
         # from_env reads .env, which the suite disables; supply the minimum.

@@ -266,6 +266,28 @@ class ProviderSettings:
         return self.get("CONTEXT_WINDOW")
 
     @property
+    def context_window_source(self) -> str:
+        """Which layer produced ``context_window`` (see ``SOURCE_*``).
+
+        The context-limit resolver needs this to distinguish an explicit
+        per-provider setting from the global fallback: they occupy layers 1
+        and 2 of its hierarchy and are reported differently in telemetry.
+        """
+        entry = self.resolved.get("CONTEXT_WINDOW")
+        return entry.source if entry else SOURCE_DEFAULT
+
+    @property
+    def global_context_window(self) -> int | None:
+        """``CONTEXT_WINDOW`` only when it did *not* come from the provider var.
+
+        ``None`` when the provider-specific variable supplied the value, so a
+        caller walking the hierarchy cannot count the same setting twice.
+        """
+        if self.context_window_source == SOURCE_PROVIDER:
+            return None
+        return self.get("CONTEXT_WINDOW")
+
+    @property
     def temperature(self) -> float | None:
         return self.get("TEMPERATURE")
 

@@ -467,6 +467,9 @@ def _runner_with_agentdb(
     monkeypatch.setattr(config, "AGENTGATE_MANAGED_GUIDANCE_AGENT_ID", "agentgate")
     # Generic memory recall must be on, so the exclusion is actually exercised.
     monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
+    # A placeholder id is not in the provider catalog, so a context limit has
+    # to come from configuration — the same path an operator would take.
+    monkeypatch.setenv("DEEPINFRA_CONTEXT_WINDOW", "131072")
 
     runner = di.DeepInfraRunner(model="test-model")
     if bind:

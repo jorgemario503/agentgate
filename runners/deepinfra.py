@@ -23,6 +23,8 @@ from core.config import (
 )
 from core.agentdb import AgentDBSurface, prune_session_directories
 from core.context.cache_key import cache_key_kwargs, retry_without_cache_key
+from core.context.budget import ContextBudgetExceeded
+from core.context.projection import ProjectionPolicy, smallest_fitting_level
 from core.history import JsonFileHistoryStore
 from core.prompts import (
     apply_system_prompt,
@@ -317,6 +319,13 @@ class DeepInfraAgentClient:
         # Open-model skills (OFF by default); see runners/local.py.
         self._skills_context = skills_context
         self._skill_session = skill_session
+        # CLM: the resolved per-model budget and the projection policy. Both
+        # default to None/inert so an unaffected call site behaves exactly as
+        # before; _get_or_create_client always supplies them in production.
+        self._budget = None
+        self._projection_policy = ProjectionPolicy()
+        self._workspace_id = ""
+        self._last_budget_report = None
         self._skill_turn = 0
         self._explicit_skill_message = None
 
@@ -407,7 +416,100 @@ class DeepInfraAgentClient:
                     break
         return messages
 
+    def _enforce_context_budget(self, outgoing: list[dict]) -> list[dict]:
+        """Project + gate the outgoing request; never send an over-budget one.
+
+        The projection is derived from ``self.messages`` (the archive) and is
+        not written back: the transcript stays append-only and complete. If no
+        reduction level fits, ``ContextBudgetExceeded`` propagates — a refusal
+        is the correct outcome, because sending would reproduce the original
+        incident.
+        """
+
+
+        budget = self._context_budget()
+        if budget is None:
+            # No budget configured (older call site or tests): behaviour is
+            # unchanged. Production always has one — see _get_or_create_client.
+            return outgoing
+
+        schema_list = [t.schema for t in self.tools.values()] if self.tools else []
+        estimate = lambda msgs: budget.measure(msgs, tool_schemas=schema_list).estimated_input
+
+        projection, attempted = smallest_fitting_level(
+            self.messages,
+            fits=lambda msgs: budget.fits(msgs, tool_schemas=schema_list),
+            policy=self._projection_policy,
+            session_id=self.session_id,
+            workspace_id=self._workspace_id,
+            estimate=estimate,
+        )
+
+        if projection is None:
+            report = budget.measure(
+                self.messages,
+                tool_schemas=schema_list,
+                reduction_level=int(attempted[-1].level) if attempted else 0,
+                reduction_passes=len(attempted),
+            )
+            self._last_budget_report = report
+            self._emit_budget_event(report, event="rejected")
+            raise ContextBudgetExceeded(report)
+
+        # Re-splice the ephemeral context onto the projected view: projection
+        # works on the archive, which does not carry this turn's injection.
+        projected = list(projection.messages)
+        if self._ephemeral_context or outgoing:
+            last_user = None
+            for i in range(len(projected) - 1, -1, -1):
+                if projected[i].get("role") == "user":
+                    last_user = i
+                    break
+            if last_user is not None and self._ephemeral_context:
+                projected.insert(
+                    last_user,
+                    {"role": "system", "content": self._ephemeral_context},
+                )
+
+        report = budget.measure(
+            projected,
+            tool_schemas=schema_list,
+            reduction_level=int(projection.level),
+            reduction_passes=len(attempted),
+        )
+        self._last_budget_report = report
+        self._emit_budget_event(report, event="permitted")
+        return projected
+
+    def _context_budget(self):
+        """The budget for this client, or None when unresolved.
+
+        Built once per client: resolving the limit on every call would re-read
+        the catalog table and make the enforced value harder to audit.
+        """
+        return getattr(self, "_budget", None)
+
+    def _emit_budget_event(self, report, *, event: str) -> None:
+        """Structured telemetry. Counts and provenance only, never content."""
+        try:
+            record = report.as_dict()
+            record["event"] = f"context_budget_{event}"
+            record["session_id"] = self.session_id
+            print(f"[clm] {json.dumps(record, separators=(',', ':'))}")
+        except Exception:
+            pass
+
     async def _maybe_compact_history(self) -> None:
+        # CLM: this destructive path is superseded. It *replaced*
+        # ``self.messages`` with a summary plus the surviving turns, which threw
+        # away the archive it was summarising — and left the persisted history
+        # with no record of what had been compacted. Reduction is now a
+        # projection, which bounds the request without touching the archive.
+        #
+        # Kept for a client built without a resolved budget (legacy call sites
+        # and some tests), where it remains the only bound available.
+        if self._context_budget() is not None:
+            return
         if self.context_window is None or not SUMMARY_MODEL_ID:
             return
         system_msg = None
@@ -491,8 +593,22 @@ class DeepInfraAgentClient:
 
     async def _call_deepinfra(self) -> dict:
         await self._maybe_compact_history()
-        self._trim_history()
+        # ``_trim_history`` used to run here. It *deleted* turns from
+        # ``self.messages``, so the archive was rewritten on every request. That
+        # is what forced an already-compacted summary to be re-recognised on
+        # resume (#51/#52). Reduction is now a projection (see
+        # ``_enforce_context_budget``), which derives a smaller view and leaves
+        # the archive intact.
+        #
+        # Retained only for a client built without a resolved budget, where it
+        # is the sole remaining bound.
+        if self._context_budget() is None:
+            self._trim_history()
         outgoing = self._build_outgoing_messages()
+        # CLM: the request must satisfy the model's resolved budget before it is
+        # sent. This runs on every call, including the calls inside one tool
+        # turn, because a single turn can generate hundreds of them.
+        outgoing = self._enforce_context_budget(outgoing)
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": outgoing,
@@ -619,6 +735,12 @@ class DeepInfraAgentClient:
         for _ in range(self.max_tool_iterations):
             try:
                 data = await self._call_deepinfra()
+            except ContextBudgetExceeded:
+                # A budget refusal is a deliberate, non-retryable decision, not
+                # a transport failure. Surfacing it as an ordinary agent error
+                # would let the caller retry a request that can never fit and
+                # would hide which limit was hit.
+                raise
             except Exception as e:
                 yield ResultMessage(
                     session_id=self.session_id, is_error=True,
@@ -872,6 +994,22 @@ class DeepInfraRunner:
     def has_client(self, thread_id: str) -> bool:
         return thread_id in self._clients
 
+    def _build_context_budget(self, model_id: str):
+        """Resolve the model's context limit and build its budget.
+
+        Raises ``ContextLimitUnresolved`` when no trustworthy limit exists. The
+        message names the model and the exact variable to set; refusing here is
+        deliberate, because the alternative is an unbounded window that only
+        fails once the provider rejects a request.
+        """
+        from core.context.budget import ContextBudget
+
+        return ContextBudget.for_model(
+            model_id,
+            provider="deepinfra",
+            reserved_output=MAX_TOKENS,
+        )
+
     def init_agentdb(self, db, platform: PlatformConfig) -> None:
         import core.config as _cfg
         if not _cfg.AGENTDB_ENABLED:
@@ -1038,6 +1176,11 @@ class DeepInfraRunner:
             skill_session=skill_session,
             usage_sink=self._usage_sink,
         )
+        # CLM: resolve the model's context limit and attach the hard gate. A
+        # failure to resolve propagates immediately — that is the fix for the
+        # class of defect where a blank window silently disabled every guard.
+        client._budget = self._build_context_budget(self._model.model_id)
+        client._workspace_id = workspace_path
         await client.connect()
         self._clients[thread_id] = client
         self._session_workspace_paths[thread_id] = workspace_path
