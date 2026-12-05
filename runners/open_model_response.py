@@ -27,19 +27,21 @@ _MAX_UNIT_CHARS = 200
 #: has not produced enough text for repetition to mean it is stuck.
 _MIN_LOOP_WORDS = 60
 
-#: Share of a reply's units that must be part of a repeating cycle before the
-#: reply counts as a model cycling through a small set of phrases rather than
-#: writing prose.
-_MIN_CYCLE_SHARE = 0.5
+#: Size of the sliding prose window, in units, over which repetition is judged.
+#: Wide enough that a handful of distinct headings cannot be the whole window,
+#: narrow enough that a local flood cannot be diluted by surrounding prose.
+_LOOP_WINDOW = 40
 
-#: Longest cycle period considered. Model loops cycle through a few
-#: sentences; anything longer is a verbatim paragraph repeat, which the
-#: in-a-row rule already catches.
-_MAX_CYCLE_PERIOD = 12
+#: Share of a window's units that must be repeated phrases before that window
+#: is a flood. Measured against real replies: a stuck model cycling a few
+#: phrases in any order fills 0.95-1.00 of every window, while a report that
+#: repeats one verdict under distinct headings never exceeds 0.50 — every other
+#: unit is a unique heading.
+_MIN_WINDOW_REPETITION = 0.75
 
-#: A cycle has to span at least this share of the reply's units to be
-#: sustained, mirroring ``_MIN_LOOP_UNIT_SHARE`` for the in-a-row case.
-_MIN_CYCLE_UNIT_SHARE = 0.25
+#: A phrase counts as repeated inside a window once it appears this often.
+#: Two occurrences are a coincidence; three is a pattern.
+_MIN_WINDOW_OCCURRENCES = 3
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n")
 
@@ -121,50 +123,56 @@ def _longest_contiguous_run(units: list[str]) -> int:
     return max(longest, run if units else 0)
 
 
-def _longest_cycle(units: list[str]) -> int:
-    """How many units belong to the longest repeating cycle anywhere in the reply.
+def _worst_window_repetition(units: list[str]) -> float:
+    """Highest share of repeated phrases in any contiguous window of units.
 
-    A model that has started looping often cycles through a handful of
-    sentences rather than repeating one ("Let me read." "That's the block."
-    "That's the edit." … "Let me read."). No unit then repeats in a row, but a
-    short pattern does, so the pattern length ``k`` that explains the longest
-    stretch is found by testing each plausible ``k`` and counting units that
-    belong to at least two matching repetitions.
+    This is the signal that catches a stuck model whose phrases keep changing
+    order. Exact-cycle detection needs a fixed period, so a reply that shuffles
+    "Let me inspect the module." / "That looks right to me." / "Let me verify
+    this part." into a different sequence each time has no repeating cycle and
+    slipped through: one real response posted four Slack chunks this way.
 
-    ``k`` runs up to ``_MAX_CYCLE_PERIOD``: a cycle longer than that is a
-    paragraph repeated verbatim, which the in-a-row rule already catches.
+    A window does not care about order. If a contiguous stretch is drawn from a
+    small pool of phrases, most of that stretch repeats within the window,
+    whatever the arrangement.
+
+    Headings break the window naturally: a report whose verdict alternates with
+    30 distinct headings is never more than half repeated, because the headings
+    are unique.
     """
+    if len(units) < _LOOP_WINDOW:
+        return 0.0
+
+    worst = 0.0
+    for start in range(len(units) - _LOOP_WINDOW + 1):
+        window = units[start:start + _LOOP_WINDOW]
+        worst = max(worst, _repeated_share(window))
+        if worst == 1.0:
+            break
+    return worst
+
+
+def _repeated_share(units: list[str]) -> float:
+    """Share of these units that are phrases used at least ``_MIN_WINDOW_OCCURRENCES`` times."""
     if not units:
-        return 0
-    longest = 0
-    for k in range(1, min(_MAX_CYCLE_PERIOD, len(units) // 2) + 1):
-        run = 0
-        for index in range(len(units) - k):
-            if units[index] == units[index + k]:
-                run += 1
-                # A run of `run` matches spans run + k units.
-                longest = max(longest, run + k)
-            else:
-                run = 0
-    return longest
+        return 0.0
+    counts = Counter(units)
+    repeated = sum(c for c in counts.values() if c >= _MIN_WINDOW_OCCURRENCES)
+    return repeated / len(units)
 
 
 def _has_repetitive_reply_tail(content: str) -> bool:
     """Detect a sustained loop of short prose in a final reply.
 
-    Repetition is measured *within a contiguous stretch of prose*, not across
-    the whole reply. That is what separates a loop from a report:
+    Repetition is judged inside a contiguous window of prose, not across the
+    whole reply. That is what separates a loop from a report:
 
-    * A report prints the same verdict under 30 distinct headings. The headings
-      break the stretch, so the longest in-a-row run is one verdict.
-    * A loop keeps emitting the same text with nothing in between, so its run
-      is long regardless of how much varied prose precedes it. A model that
-      writes two useful paragraphs and then starts repeating itself has still
-      not produced a usable reply.
-
-    The stretch must also run for a meaningful share of the reply
-    (``_MIN_LOOP_UNIT_SHARE``), so quoting a line six times inside an otherwise
-    normal answer is not treated as a flood.
+    * A report prints the same verdict under 30 distinct headings. Every other
+      unit is a unique heading, so no window is more than half repeated, and the
+      headings act as the break.
+    * A loop keeps drawing from a small pool of phrases, so every window is
+      almost entirely repetition — regardless of how much varied prose precedes
+      it, and regardless of the order the phrases come out in.
 
     Fenced code is excluded entirely: a repeated log block inside a fence is
     data the user asked for, not a prose loop.
@@ -188,29 +196,18 @@ def _has_repetitive_reply_tail(content: str) -> bool:
     if len(units) < _MIN_CONTIGUOUS_REPEATS:
         return False
 
-    # One unit repeated in a contiguous stretch, long enough to be a flood.
-    run = _longest_contiguous_run(units)
-    if run >= _MIN_CONTIGUOUS_REPEATS and run / len(units) >= _MIN_LOOP_UNIT_SHARE:
+    # A contiguous window that is almost entirely repeated phrases. This covers
+    # one phrase over and over, a few phrases cycling in a fixed order, and the
+    # same few phrases reshuffled — the shape that produced the incident.
+    if _worst_window_repetition(units) >= _MIN_WINDOW_REPETITION:
         return True
 
-    # A small set of units cycling, with no unit repeating in a row.
-    cycle = _longest_cycle(units)
-    return (
-        cycle >= _MIN_CONTIGUOUS_REPEATS
-        and cycle / len(units) >= _MIN_CYCLE_UNIT_SHARE
-        and _has_repeated_phrases(units)
-    )
+    # A reply too short to fill a window is judged as one window, so a short
+    # flood is not exempt just for being under the window size.
+    if len(units) < _LOOP_WINDOW and _repeated_share(units) >= _MIN_WINDOW_REPETITION:
+        return True
 
-
-def _has_repeated_phrases(units: list[str]) -> bool:
-    """True when a loop-like share of the units are phrases used repeatedly.
-
-    Guards the cycle rule against a report whose headings happen to recur: a
-    recurring heading is a handful of units, so a repeating pattern cannot
-    account for half of them.
-    """
-    if not units:
-        return False
-    counts = Counter(units)
-    repeating = sum(c for c in counts.values() if c >= _MIN_CONTIGUOUS_REPEATS)
-    return repeating / len(units) >= _MIN_CYCLE_SHARE
+    # Otherwise fall back to an in-a-row run, which also decides a repeated
+    # block that is long enough to be a flood inside a longer reply.
+    run = _longest_contiguous_run(units)
+    return run >= _MIN_CONTIGUOUS_REPEATS and run / len(units) >= _MIN_LOOP_UNIT_SHARE

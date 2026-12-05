@@ -124,8 +124,8 @@ confirm delivery. On ⚠️, part of the reply may already be visible in the thr
 
 DeepInfra, Fireworks, and OpenAI-compatible local backends report a failed turn
 when the model hits its output limit, returns no final text, or gets stuck
-in a sustained prose loop — a stretch of the reply that is the same text over
-and over, with nothing else around it. A report that repeats one verdict under
+in a sustained prose loop — a stretch of the reply drawn from the same few
+phrases over and over, in any order. A report that repeats one verdict under
 distinct headings is not a loop; the headings break the stretch. A failed turn
 posts one notice and keeps the work that already completed in the session
 history.

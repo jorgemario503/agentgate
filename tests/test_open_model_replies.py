@@ -1,6 +1,7 @@
 """Reply validation through each open-model runner and Slack delivery."""
 
 import asyncio
+import random
 from types import SimpleNamespace
 
 import pytest
@@ -148,6 +149,27 @@ from runners.open_model_response import (  # noqa: E402
     completion_error,
 )
 
+def _irregular_phrase_loop(lines=520, seed=11):
+    """Synthetic stand-in for the incident reply.
+
+    The model cycled a small pool of phrases but emitted them in a different
+    order every time, so there was no fixed period for exact-cycle detection to
+    find. The real transcript is not in the repository; this reproduces the
+    shape with generated text.
+    """
+    phrases = [
+        "Let me inspect the module.",
+        "I'll open the config next.",
+        "That looks right to me.",
+        "Now I'll check the tests.",
+        "That should be fine.",
+        "Let me verify this part.",
+    ]
+    rng = random.Random(seed)
+    body = "\n".join(phrases[rng.randrange(len(phrases))] for _ in range(lines))
+    return "I reviewed the change and it looks reasonable so far.\n" + body
+
+
 _LOOPING_SHAPES = {
     "one sentence, no line breaks": "The tests pass. " * 200,
     "one sentence, one per line": "\n".join(["The tests pass."] * 40),
@@ -163,6 +185,12 @@ _LOOPING_SHAPES = {
         f"{i}. Update the runner to validate the completion before publishing."
         for i in range(40)
     ),
+    # Regression: a few phrases reshuffled into a different order each time.
+    # There is no repeating cycle, so exact-cycle detection found nothing and
+    # one response was posted to Slack in four chunks. Kept short of the
+    # window size in one variant so the short-reply path is exercised too.
+    "irregular phrase loop, 520 lines": _irregular_phrase_loop(520),
+    "irregular phrase loop, 60 lines": _irregular_phrase_loop(60, seed=3),
 }
 
 _ORDINARY_SHAPES = {
@@ -278,6 +306,33 @@ def test_varied_opening_does_not_hide_a_loop_at_the_end():
     """
     error = completion_error("stop", _VARIED_OPENING_THEN_LOOP, has_tool_calls=False)
     assert error and "repeating itself" in error
+
+
+@pytest.mark.parametrize("lines,seed", [(520, 11), (420, 3), (260, 42), (120, 99)])
+def test_irregular_phrase_loop_is_reported(lines, seed):
+    """Regression: reshuffled phrases have no cycle, but are still a flood.
+
+    Exact-cycle detection needs a fixed period. The incident reply drew from a
+    small pool of phrases in a different order each time, so nothing repeated
+    in a row and no cycle existed: the reply was published and one response
+    became four Slack posts. Repetition inside a contiguous window is
+    order-independent, so it catches this.
+    """
+    reply = _irregular_phrase_loop(lines, seed=seed)
+    error = completion_error("stop", reply, has_tool_calls=False)
+    assert error and "repeating itself" in error
+
+
+def test_incident_shaped_reply_is_long_enough_to_have_been_split():
+    """The regression above must exercise the shape that actually got split.
+
+    Four Slack posts is what the user saw; a fixture too short to chunk would
+    not reproduce the report.
+    """
+    reply = _irregular_phrase_loop(520)
+    assert len(reply) > 3 * slack.CHUNK
+    # A handful of distinct phrases, reshuffled: no exact cycle exists.
+    assert len(set(reply.splitlines())) <= 8
 
 
 def test_long_verdict_under_30_headings_is_delivered():
@@ -674,3 +729,75 @@ def test_runner_and_slack_deliverability(tmp_path, monkeypatch, backend, case):
 
     history = JsonFileHistoryStore.for_runner(session_store.base, runner.name).load("thread")
     assert any(message.get("content") == prompt for message in history)
+
+
+# ---------------------------------------------------------------------------
+# Incident replay and structured reports, end to end
+#
+# The incident produced four Slack posts from one provider response. These run
+# the same shape through each runner and count what actually reached Slack.
+# ---------------------------------------------------------------------------
+
+_SERVICE_VERDICT = (
+    "The service is healthy: no critical issues were found, the latency budget "
+    "holds, and the error rate is within the agreed envelope."
+)
+
+_END_TO_END_CASES = {
+    "incident irregular loop": (_irregular_phrase_loop(520), "loop"),
+    "30 headings, repeated verdict": (
+        "\n".join(f"## {name}\n{_SERVICE_VERDICT}" for name in _COMPONENTS), "report"
+    ),
+    "30 headings, verdict plus detail": (
+        "\n".join(f"## {name}\n{_SERVICE_VERDICT} Verified the endpoints." for name in _COMPONENTS),
+        "report",
+    ),
+    "one heading, sustained loop": ("## Auth\n" + "\n".join([_SERVICE_VERDICT] * 30), "loop"),
+}
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+@pytest.mark.parametrize("case", _END_TO_END_CASES)
+def test_end_to_end_delivery(tmp_path, monkeypatch, backend, case):
+    reply, expected = _END_TO_END_CASES[case]
+    slack_posts, reactions, model_calls = [], set(), []
+
+    async def complete(**kwargs):
+        model_calls.append(kwargs)
+        message = {"role": "assistant", "content": reply, "tool_calls": None}
+        return {"choices": [{"message": message, "finish_reason": "stop"}]}
+
+    async def post(**kwargs):
+        slack_posts.append(kwargs["text"])
+
+    async def add_reaction(**kwargs):
+        reactions.add(kwargs["name"])
+
+    async def remove_reaction(**kwargs):
+        reactions.discard(kwargs["name"])
+
+    monkeypatch.setattr(slack, "app", SimpleNamespace(client=SimpleNamespace(
+        chat_postMessage=post, reactions_add=add_reaction, reactions_remove=remove_reaction,
+    )))
+
+    session_store = SessionStore(str(tmp_path / "sessions"))
+    platform = PlatformConfig(session_store=session_store, agent_id="agentgate")
+    runner = _runner_for(backend, monkeypatch, complete)
+    asyncio.run(slack._run_and_reply(
+        runner, platform, "thread", "channel", "Review it.", str(tmp_path), None, "message",
+    ))
+
+    assert len(model_calls) == 1
+    if expected == "loop":
+        # One failed-turn notice, not the four chunks the incident posted.
+        assert len(slack_posts) == 1
+        assert slack_posts[0].startswith("❌ Error:")
+        assert "repeating itself" in slack_posts[0]
+        assert reactions == {"x"}
+        # None of the looping body reached Slack.
+        assert "Let me inspect the module." not in slack_posts[0]
+        assert _SERVICE_VERDICT not in slack_posts[0]
+    else:
+        assert "".join(slack_posts) == reply
+        assert all(f"## {name}" in "".join(slack_posts) for name in _COMPONENTS)
+        assert reactions == {"white_check_mark"}
