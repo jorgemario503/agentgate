@@ -8,8 +8,8 @@ No AgentDB changes are made here.
 ## 1. Structured outcomes are available in memory, keyed by tool-call ID
 
 `ExecutionRecord(tool_call_id, tool, status, failure_kind, executed)` is
-recorded by `_record_execution` at the exact point the `tool` message is
-appended (`runners/deepinfra.py:1402`), keyed by `tc["id"]`.
+recorded by `_record_execution` immediately after the `tool` message is
+appended (`runners/deepinfra.py:1446`), keyed by `tc["id"]`.
 
 `status` comes from the invocation that did the work (`ToolResult`), not from
 reading the result text. For Bash it is the real process exit code; for Edit
@@ -27,14 +27,19 @@ sidecar means changing the persisted file format — outside this slice. **Reuse
 is therefore not yet possible**: there is a write *site* but no write
 *mechanism*.
 
-## 3. `files_written=[]` means "no evidence collected", not "no writes occurred"
+## 3. `files_written=[]` means "no write evidence was collected"
 
 This is the important correction. All three runners pass a literal empty list
-(`deepinfra.py:2107`, `fireworks.py:1371`, `local.py:1379`). Nothing ever
+(`deepinfra.py:2164`, `fireworks.py:1428`, `local.py:1436`). Nothing ever
 populates it — not the tool layer, not the middleware.
 
+It must therefore be read as **"the host never asked"**, never as a claim that
+no writes happened. A turn that writes a file without naming it reports
+nothing here, and `[]` is indistinguishable from a turn that genuinely wrote
+nothing.
+
 Worse, the sibling field is also not tool evidence: `files_read` comes from a
-**regex over the assistant's prose** (`_extract_files`, `deepinfra.py:109`):
+**regex over the assistant's prose** (`_extract_files`, `deepinfra.py:110`):
 
 | assistant text | reported "files" |
 |---|---|
@@ -43,12 +48,13 @@ Worse, the sibling field is also not tool evidence: `files_read` comes from a
 | `"The file src/x.py was updated"` | `src/x.py` |
 
 So a turn that writes a file without naming it reports nothing, and a turn that
-merely mentions a path reports it. `files_written=[]` must be read as
-**"the host never asked"**, never as a claim that no writes happened.
+merely mentions a path reports it.
 
-A real signal is now available but unused: `Write`/`Edit` return
-`outcome={"path": ..., "bytes_written"|"matches": ...}`. Wiring that into
-`record_turn_context` would turn an empty literal into evidence.
+A real signal exists and is still unwired: `Write`/`Edit` return
+`outcome={"path": ..., "bytes_written"|"matches": ...}`, and F4 records it in
+`ExecutionLog`. Passing that list into `record_turn_context` would replace the
+literal with evidence. **That wiring is not done in this milestone** — the
+literal above is unchanged.
 
 ## 4. Permission decisions: the decision is recorded, the reason is not
 
@@ -64,17 +70,25 @@ about and *what the answer was*, but not *why* it was asked.
 from the arguments (`f"Run command:\n```{cmd[:800]}```"`). No hook in the code
 carries the model's stated reason for wanting an action.
 
-## 5. Full assistant response: available, then truncated
+## 5. Full assistant response: shortened into `key_fact`, but NOT lost
 
-At `deepinfra.py:2105` the *complete* `response_text` is in scope. Two things
-are then derived from it destructively:
+At `deepinfra.py:2165` the *complete* `response_text` is in scope. Two things
+are derived from it, one of them destructively:
 
 * `key_fact` = `response_text[:120].split(".")[0]` — the first sentence only;
 * `files` — the prose regex above.
 
-So the naturally expressed reflection a passive observer would most want is
-discarded at the moment it is available. The full text is passed to
-`_record_outcome(response_text, ...)` but not to the middleware.
+The important correction: **the full text is not discarded.** `key_fact` is a
+*summary* written into `record_turn_context`, but the same `response_text` is
+passed unsplit to `finalize_turn_async(model_response=response_text, ...)`
+(`deepinfra.py:2068`, called from `deepinfra.py:2168`). A passive observer that
+reads `model_response` therefore sees the whole reflection; only the
+`record_turn_context` view is truncated.
+
+What is genuinely lost is the *association*: `key_fact` and `files` are
+flattened into per-turn metadata with no link back to the specific tool calls
+they describe, so a consumer cannot attribute a stated intent to the operation
+it motivated.
 
 ## 6. What this means for the integration
 
@@ -85,7 +99,7 @@ discarded at the moment it is available. The full text is passed to
 | permission *reason* | `_describe_tool_call` | **no** | one extra audit field |
 | operation outcome | `ToolResult` | **no** (memory only) | needs a persistence point |
 | files written | `Write`/`Edit` outcome | **no** (literal `[]`) | pass the list through |
-| full reflection | `response_text` | **no** (120 chars) | pass the text through |
+| full reflection | `response_text` | **yes**, via `finalize_turn_async` | none; `key_fact` is the truncated copy |
 
 None of these requires a new model-facing tool, a prompt change, or an
 inference call. The gaps are all in what the host *forwards*, not in what it
