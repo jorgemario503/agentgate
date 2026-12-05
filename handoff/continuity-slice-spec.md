@@ -1,19 +1,29 @@
 # Session continuity slice — one handoff, only when needed
 
-**Status:** handoff deduplication delivered (#52); episodic-recall audit closed with no
-runtime change (see *Findings* at the end).
+**Status:** cross-session exclusion (#51), exactly-once delivery of a retained handoff
+(#52), and the episodic-recall audit (#53) are complete. Handoff *recovery* for a
+re-created session remains deferred. See *Findings* for the audit outcome.
 **Base:** AgentGate `main` after #52. Agentdatabase 0.10.0.
 **Predecessor:** compaction persistence (#51) — without it there is no summary to hand over.
 
-**Delivered.** Compaction persistence (#51) and resume-time handoff deduplication
-(#52): a retained handoff reaches the provider exactly once, recognised by position
-and a complete header ending its line.
+**Delivered.**
 
-**Deferred.** Everything else in this slice — the bounded handoff for a resume missing
-essential state (criterion 2), cross-session recovery (criterion 3), and replay
-reduction (criterion 4) — plus storage recovery, `recall_session`, and
-managed-guidance activation. The episodic-recall audit is closed with no runtime
-change; its reopening condition is recorded in *Findings*.
+| Piece | What shipped |
+|---|---|
+| Compaction persistence (#51) | Compaction callbacks no longer call the removed `checkpoint()`; the summary is written, and the compacted transcript keeps it. |
+| **Cross-session exclusion (#51)** | `memory/compaction/summary/` is excluded from **generic recall on all four runners** (DeepInfra, Local, Fireworks, Claude) via `exclude_key_prefixes`. A summary written by one session cannot surface in another's prompt by the recall path. |
+| Retained-handoff delivery (#52) | A handoff already in the transcript reaches the provider **exactly once** — one candidate, at the position a runner writes it, with a complete header ending its line. |
+| Episodic-recall audit (#53) | Complete. Closed with no runtime change; see *Findings*. |
+
+**Deferred — two outcomes, deliberately distinct.**
+
+1. **Cross-session exclusion is shipped, not deferred** (row above). What remains is the
+   complementary case: **recovering a missing handoff for the *same* logical session**.
+   That needs the host to verify that session's identity — similar wording is
+   insufficient, and a thread id is an address, not a session. Criterion 2's bounded
+   handoff sits with it.
+2. Replay reduction (criterion 4), storage recovery, `recall_session`, and
+   managed-guidance activation.
 
 Nothing below is in progress. Treat this document as the design of record to pick up
 from, not as an active plan.
@@ -106,7 +116,8 @@ Deterministic fixtures, no model calls:
 |---|---|---|---|
 | 1 | Resume whose transcript already carries an equivalent handoff | **zero** duplicate handoffs | ✅ delivered in #52 |
 | 2 | Resume missing essential state | **one** bounded handoff covering objective, decisions, blockers, next step | ⬜ deferred |
-| 3 | Resume where the only matching summary belongs to a **different logical session** (similar wording, and a reused thread ID) | **zero** recovery — no cross-session handoff | ⬜ deferred — needs a trusted logical-session identity |
+| 3a | A summary written by one session must not surface in another's prompt via generic recall | **zero** cross-session recall | ✅ delivered in #51 — `memory/compaction/summary/` excluded on all four runners |
+| 3b | Recovering a *missing* handoff for the **same** logical session, where only similar wording or a reused thread ID is available | **zero** recovery unless the host verifies the session | ⬜ deferred — needs a trusted logical-session identity |
 | 4 | In-progress turn with sufficient history | no handoff added; resume text no larger than baseline | ⬜ deferred |
 
 Measured per case: repeated context tokens, and whether objective / decisions /
@@ -116,12 +127,17 @@ blockers / next step survive.
 
 1. ✅ **Compaction persistence** (#51) — delivered. Verified through actual compaction
    that the compacted transcript keeps its summary and AgentDB persists it.
+1b. ✅ **Cross-session exclusion** (#51) — delivered. `memory/compaction/summary/` is
+   excluded from generic recall on all four runners, so a summary written by one session
+   cannot reach another's prompt by the recall path. This is the *exclusion* half; the
+   *recovery* half remains open below.
 2. ✅ **Dedupe of a retained handoff** (#52) — delivered for the in-transcript case and
    the in-progress/resume criteria. Recognition is position + a complete header ending
    its line; only that message is omitted, and the digest is untouched when the
    handoff falls outside the replay window.
-3. ⬜ **Bounded handoff when state is missing** — criterion 2. Still open: a resume
-   with nothing retained supplies no handoff today.
+3. ⬜ **Bounded handoff when state is missing** — criterion 2, and the recovery half of
+   criterion 3b. Still open: a resume with nothing retained supplies no handoff today,
+   and recovering one for the same logical session needs a host-verified identity.
 4. ⬜ **Replay reduction** — criterion 4, measured against today's numbers above.
 5. ✅ **Episodic-recall audit** — closed without a runtime change; see *Findings*.
 
