@@ -1,0 +1,305 @@
+# CLM M2 — Execution integrity: implementation report
+
+**Milestone:** CLM Phase 1, M2 (execution integrity)
+**Review candidate:** `08d2522bb8e5a66220f5002a68ade18066e11c1c`
+**Base:** `origin/main` @ `3387104` (merge base `3387104`)
+**Governing inputs:**
+- `docs/spec/clm-m2-tool-lifecycle-assessment.md` (defines F1–F4; brought in at `57bf981`)
+- `docs/spec/context-lifecycle-spec.md` §7, §10, §11 (tool-call validation, regression testing)
+- `docs/spec/clm-m1-implementation-report.md` §12 (M2 backlog)
+- `docs/spec/clm-decision-resolution.md` §5.2, Q-6, Q-9 (M2 scope boundaries)
+
+**Scope discipline:** this milestone implements **F1–F4 only**. Passive AgentDB
+observation hooks, durable outcome storage, model-written consolidation
+checkpoints, and archive rotation are explicitly **out of scope** and are not
+present in this diff.
+
+---
+
+## 1. Summary
+
+Four confirmed harness defects are closed. Each is independently testable and
+none introduces a new abstraction or a model-facing change.
+
+| Finding | Defect | Status |
+|---|---|---|
+| **F1** | `Write` with no `content` wrote a zero-byte file and reported success | **Fixed** — and implemented more generally than specified |
+| **F2** | Every parse failure collapsed to `{}`, so the handler ran anyway | **Fixed** |
+| **F3** | A model could repeat one broken call indefinitely (the incident: 15) | **Fixed** — plus two regressions found in review |
+| **F4** | Execution status was only inferable by parsing prose | **Fixed** |
+
+Two further defects were found and fixed **during this milestone**, neither in
+the original assessment. Both are in `d0f95ea`'s F3 as first landed, and both
+would have shipped a guard that was worse than no guard:
+
+- **R1 — distinct operations collapsed.** Equivalence was keyed on
+  `result_text[:160]`. Handler messages are generic, so three `Edit` calls
+  against three different files produced one signature and the guard stopped a
+  model that was debugging correctly.
+- **R2 — stopping mid-batch orphaned later calls.** The assistant message
+  announced every call in the batch; returning part-way left a `tool_call` with
+  no matching tool result, so the *next* provider request was malformed and the
+  session could not continue.
+
+---
+
+## 2. Changed files
+
+| File | Change |
+|---|---|
+| `core/tools/arguments.py` | **New** shared module (F2): `ParseFailure`, `ParsedArgs`, `parse_arguments`, `validate_arguments`, `prepare_arguments`, `error_text`; `FailureSignature`, `RepeatTracker`, `ExecutionRecord`, `ExecutionLog`, `operation_identity` |
+| `core/tools/registry.py` | `ToolResult`; `Tool.execute`; every work-performing tool returns status + `failure_kind` + structured `outcome` (F4) |
+| `runners/deepinfra.py` | Refuse before dispatch (F1+F2); record execution (F4); repeat bound (F3); drain stopped batches (R2) |
+| `runners/fireworks.py` | Same — previously a verbatim third copy of the parse function |
+| `runners/local.py` | Same |
+| `tests/test_tool_arguments.py` | 60 tests: parsing, validation, dispatch refusal, equivalence, bounded repetition |
+| `tests/test_tool_dispatch_integrity.py` | 60 tests: the same properties driven through each runner's **real** tool loop |
+| `docs/spec/clm-m2-tool-lifecycle-assessment.md` | Governing document, verbatim from `99caf3c` |
+| `docs/spec/clm-m2-execution-evidence-handoff.md` | Source-level findings for the deferred AgentDB work; two claims corrected (see §7) |
+
+No schema change. `required` and `type` were already declared in every tool's
+schema and were previously decorative; validation now consumes that existing
+data.
+
+---
+
+## 3. Requirement coverage
+
+### F1 — an invalid operation must not produce a side effect
+
+**As specified:** add `if "content" not in args` to `_make_write`, same for
+`_make_edit` (assessment §8, "~8 lines").
+
+**As implemented:** the check lives in `validate_arguments`
+(`core/tools/arguments.py`), driven by each tool's declared `required` array,
+and is applied by the dispatcher *before* the handler is reachable. This is a
+deliberate departure from the suggestion, for two reasons:
+
+- it covers **every** tool rather than two hand-picked handlers, so a future
+  tool with a required argument inherits the guard instead of silently lacking
+  it;
+- it keeps the invariant "refused operations cannot have side effects" in one
+  place, rather than a precondition that each handler must remember to repeat.
+
+**Verified:** `Write.execute({"file_path": "x"})` called *directly* still
+creates a zero-byte file — the handler is unchanged and still permissive. The
+protection is at dispatch: `prepare_arguments` returns
+`MISSING_REQUIRED` and the handler is never invoked. This is asserted through
+the real loop for all three providers
+(`test_missing_required_argument_never_reaches_the_handler`, with a `SpyTool`
+asserting `calls == []`).
+
+> **Note for the reviewer.** The guard does not depend on handler discipline.
+> If any future code path called `handler()` directly it would still write the
+> empty file. That is a deliberate boundary: handlers are the untrusted,
+> permissive layer; the dispatcher is the enforcing one.
+
+### F2 — a parse failure must be distinguishable
+
+`ParsedArgs(ok, args, failure, message)` with a five-member `ParseFailure`
+enum: `ABSENT`, `MALFORMED`, `NOT_AN_OBJECT`, `MISSING_REQUIRED`, `WRONG_TYPE`.
+The three verbatim copies of `_safe_json_args` in the runners are replaced by
+one shared implementation.
+
+Verified: `''`, `'{}'`, `'not json'`, `'[1,2]'` and `'{"file_path": 123}'` now
+produce five distinct, model-readable messages instead of `{}`.
+
+### F3 — bound consecutive equivalent failures
+
+`RepeatTracker` + `FailureSignature`, `MAX_IDENTICAL_FAILURES = 3` (the
+incident made 15). A success resets the streak; a different operation or a
+different failure kind does not count as a repeat.
+
+**Equivalence definition (the subject of R1).** Two failures are equivalent
+only when the **same tool**, the **same structured `failure_kind`**, and the
+**same operation** — where the operation is
+`operation_identity(validated_args)`: sorted, JSON-canonical, order-independent.
+Failure *text* is not an input.
+
+**Refusals are keyed separately (a subtlety found while fixing R1).** Keying on
+validated arguments alone *unbounds* refusal spirals: a refused call carries
+whatever partial payload the model happened to send, so `Write({file_path})`
+and `Write({content})` look like two different operations and the streak resets
+forever — precisely the D-4 pattern this guard exists to stop. `FailureSignature.build`
+therefore keys **refused** calls on the failure mode (`<refused:missing_required>`)
+and **executed** calls on the real operation.
+
+Both directions are covered:
+- distinct targets with byte-identical failure text → never stopped
+  (`TestDistinctOperationsAreNotCollapsed`, 3 tests × 3 providers);
+- identical operation → stops at exactly 3
+  (`test_identical_operation_still_stops`, 3 providers);
+- differently-broken refusals → still bounded
+  (`test_differently_broken_refusals_are_still_bounded`, 3 providers).
+
+**Regression risk I checked:** a model legitimately re-running the same failing
+command across separate *turns* is unaffected — the tracker is per-client and
+reset by any success, so the bound applies within one tool loop only.
+
+### F3 / R2 — a stopped batch must leave valid history
+
+When the guard ends a turn mid-batch, every remaining `tool_call` is answered
+with a `SKIPPED:` result. They are **not executed**: `_skip_remaining_calls`
+appends a `tool` message and records the call as `status="skipped"`,
+`failure_kind="loop_stopped"`, `executed=False`.
+
+Verified for all three providers:
+- every `tool_call` has exactly one matching result
+  (`test_every_tool_call_has_exactly_one_result`);
+- the handler ran only `MAX_IDENTICAL_FAILURES` times
+  (`test_remaining_calls_are_recorded_as_skipped_not_executed`);
+- the model is told the calls were skipped (`test_the_skipped_results_say_so`);
+- the history a subsequent request is built from has no unanswered call
+  (`test_the_next_request_is_well_formed`).
+
+> **Honesty note.** In the guarded path the turn ends, so the runner does not
+> itself issue a further provider request — `test_the_next_request_is_well_formed`
+> asserts on the **history** a next request would be built from, not on a
+> literal second HTTP call. A test that forced a second call would be testing
+> the loop's exit condition, not message pairing.
+
+### F4 — record execution status
+
+`ToolResult(text, status, failure_kind, outcome)` is returned by **the same
+invocation that did the work**. `ExecutionRecord(tool_call_id, tool, status,
+failure_kind, executed)` is written to a bounded in-memory `ExecutionLog`
+(capped 500), keyed by `tc["id"]`.
+
+Two designs were rejected and are documented in the commit message:
+- `outcome(args)` as a second callable — would re-execute every command to learn
+  its exit code, doubling side effects;
+- `Tool.last_outcome` — per-*tool* state, so it went stale after a refused call
+  and was overwritten by overlapping invocations.
+
+Provider messages are unchanged: after a turn, the archived tool message carries
+exactly `['content', 'role', 'tool_call_id']`
+(`test_provider_messages_carry_no_execution_metadata`).
+
+---
+
+## 4. Verification
+
+**Focused (M2):**
+```
+python -m pytest tests/test_tool_arguments.py tests/test_tool_dispatch_integrity.py -q
+120 passed
+```
+
+**Full suite:**
+```
+python -m pytest tests/ -q
+1516 passed, 3 skipped
+```
+
+The 3 skips are pre-existing and unrelated to this milestone.
+
+Baseline for comparison: `d0f95ea` ran 1486 passed / 3 skipped. The +30 tests
+are the two regressions' coverage.
+
+**Independent reproductions run during implementation** (not committed as
+tests, but they are how R1 and R2 were found):
+
+| Scenario | Before | After |
+|---|---|---|
+| 3 `Edit` calls, different files, identical failure text | guard trips at 3 | all run, never trips |
+| 3 differently-broken `Write` refusals | never trips (unbounded) | trips at 3 |
+| 5-call batch, identical operation | `c4`, `c5` orphaned | both `SKIPPED`, paired |
+| 5-call batch, distinct operations | guard trips (wrongly) | all 5 run |
+
+---
+
+## 5. Deviations from the specification
+
+1. **F1 implemented at dispatch, not in the handlers** (§3). Broader than
+   specified; reason given above. Preserves the specified outcome and extends
+   it to every tool.
+2. **`FailureSignature.build` splits refused vs executed equivalence.** Not in
+   the assessment — a correction to the assessment's implicit assumption that
+   "the arguments" always identify the operation. For a *refused* call they
+   identify only what the model happened to omit.
+3. **`operation_identity` is a new public function.** Needed because
+   equivalence is now a property of validated arguments; kept in the shared
+   module so all three runners agree.
+
+---
+
+## 6. Scope exclusions (verified absent)
+
+Confirmed not present in this diff:
+
+- **Passive AgentDB observation hooks** — `record_turn_context` /
+  `finalize_turn_async` call sites are untouched; `files_written` is still the
+  literal `[]`.
+- **Durable outcome storage** — `ExecutionLog` is in-memory only; no history
+  format change.
+- **Consolidation checkpoints** — no summariser change.
+- **Archive rotation / retention** — untouched.
+- **CLM M1 modules** — no change to `core/context/*`.
+- **Workflow/orchestration** — `AGENTGATE_WORKFLOWS_ENABLED` behaviour unchanged.
+
+`docs/spec/clm-m2-execution-evidence-handoff.md` documents what a *future*
+integration would need. It makes no claim that the wiring exists.
+
+---
+
+## 7. Corrections made to prior artifacts
+
+`docs/spec/clm-m2-execution-evidence-handoff.md` contained two claims that did
+not survive checking against the source. Both corrected at `08d2522`:
+
+1. **`files_written=[]`** was described as though partial wiring had landed. It
+   is still a literal in all three runners. Restated as "no write evidence was
+   collected"; the unwired path is now marked as not done in this milestone.
+2. **"Full assistant response: available, then truncated"** — claimed the
+   reflection is discarded and only `key_fact` (120 chars) survives. It is not:
+   the same `response_text` is passed unsplit to
+   `finalize_turn_async(model_response=...)`. What is actually lost is the
+   *association* between the reflection and the specific tool calls. Section
+   retitled and the table row corrected.
+
+All line references in that document were re-checked against the tree
+(`_record_execution` at 1446, `_extract_files` at 110,
+`files_written=[]` at 2164/1428/1436).
+
+A pre-existing test asserted the *unbounded* refusal behaviour
+(`test_different_invalid_calls_keep_going`, which sent four differently-broken
+`Write` calls and required the loop to keep going). It encoded the defect that
+R1's fix initially reintroduced. It is replaced by
+`test_a_different_failure_kind_keeps_going` (a genuinely different failure kind
+resets) plus `test_differently_broken_refusals_are_still_bounded` (varying the
+partial payload does not defeat the bound). The debugging intent of the
+original test is preserved; its incorrect premise is not.
+
+---
+
+## 8. Open questions requiring a human decision
+
+1. **Is `MAX_IDENTICAL_FAILURES = 3` right for refusal spirals specifically?**
+   Executed failures at 3 is well justified by the incident. A model that
+   omits a required argument three times in a row under different tools might
+   be better served by a hint than by a stop. Not changed — the assessment's
+   bound is honoured as specified.
+2. **Should `executed=False` records surface to the model?** Currently the model
+   sees `SKIPPED: ...` text only. The structured distinction exists in
+   `ExecutionLog` but nothing reads it yet. Left for the AgentDB milestone.
+3. **Should the F1 guard also apply to `Read` on a missing file?** Currently a
+   missing file is a handler-level failure (`read_error`), not a refusal. That
+   seems right — it is a real operation that failed — but it is a judgement
+   call worth confirming.
+
+---
+
+## 9. Handoff
+
+**Review candidate: `08d2522bb8e5a66220f5002a68ade18066e11c1c`**
+
+This commit is stable and is the exact tree the numbers above were measured on.
+`d0f95ea` is preserved in history as the pre-regression-fix state;
+`125aa56` is the regression fix; `57bf981` adds the governing document;
+`08d2522` corrects the evidence handoff.
+
+The reviewer is asked to judge against F1–F4 in
+`docs/spec/clm-m2-tool-lifecycle-assessment.md`, not against the AgentDB
+backlog. **A milestone recommendation is not specification closure
+authorization** — CLM M1 is delivered and merged; M2 scope is not complete, and
+closure remains a separate, explicitly authorized act.
