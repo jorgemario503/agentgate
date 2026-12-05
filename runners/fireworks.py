@@ -42,11 +42,21 @@ from core.sessions import SessionState, classify_session
 from core.providers import settings_for
 from core.reasoning import (
     build_request_kwargs,
-    classify_outcome,
+    classify_outcome as classify_reasoning_outcome,
     extract_reasoning_content,
     resolve as resolve_reasoning,
 )
 from core.tools.registry import Tool, build_tools
+from core.tools.arguments import (
+    ExecutionLog,
+    ExecutionRecord,
+    RepeatTracker,
+    FailureSignature,
+    classify_outcome,
+    error_text,
+    parse_arguments,
+    prepare_arguments,
+)
 from core.skills import (
     SkillSession, skills_context_from_config,
     is_skill_read_tool, record_activation_from_result,
@@ -57,6 +67,7 @@ from runners.base import (
     PlatformConfig, TaskInterrupted, check_blocked,
     _describe_ask_user_question, _resolve_ask_user_answer, _describe_tool_call,
 )
+
 
 def _cfg_repo_map_enabled() -> bool:
     import core.config as _c
@@ -338,6 +349,10 @@ class FireworksAgentClient:
         self._ephemeral_context: Optional[str] = None
         self.on_compact = on_compact
         self._tool_pipeline = tool_pipeline
+        # F3: consecutive-equivalent-failure tracker.
+        self._repeat_tracker = RepeatTracker()
+        # F4: structured execution records, separate from messages.
+        self._executions = ExecutionLog()
         # Open-model skills (OFF by default); see runners/local.py.
         self._skills_context = skills_context
         self._skill_session = skill_session
@@ -526,7 +541,7 @@ class FireworksAgentClient:
         except (KeyError, IndexError):
             return
         text = extract_reasoning_content(message)
-        state.state, state.detail = classify_outcome(
+        state.state, state.detail = classify_reasoning_outcome(
             request_failed=False, error_message="", reasoning_text=text,
         )
         if text:
@@ -575,7 +590,7 @@ class FireworksAgentClient:
         except Exception as exc:
             state = self._reasoning_state()
             if state.level != "off":
-                state.state, state.detail = classify_outcome(
+                state.state, state.detail = classify_reasoning_outcome(
                     request_failed=True, error_message=str(exc), reasoning_text="",
                 )
                 if state.state == "rejected":
@@ -638,6 +653,21 @@ class FireworksAgentClient:
             return combined[:cap] + f"\n...[truncated after summarization, {len(combined):,} chars]"
         return combined
 
+
+    def _record_execution(self, tool_call_id: str, tool: str,
+                          status: str, failure_kind: str,
+                          executed: bool = True) -> None:
+        """Record what this execution was, off the provider-facing message.
+
+        Kept separate from the ``tool`` message so the request body keeps the
+        exact shape the API expects — no extra keys, and therefore nothing to
+        strip before sending.
+        """
+        self._executions.record(ExecutionRecord(
+            tool_call_id=tool_call_id, tool=tool, status=status,
+            failure_kind=failure_kind, executed=executed,
+        ))
+
     async def receive_response(self):
         for _ in range(self.max_tool_iterations):
             try:
@@ -687,13 +717,22 @@ class FireworksAgentClient:
                 return
 
             parsed_args: dict[str, dict] = {}
+            preparsed: dict[str, object] = {}
             sanitized_tool_calls = []
             for tc in tool_calls:
-                args = _safe_json_args(tc["function"].get("arguments"))
-                parsed_args[tc["id"]] = args
+                prepared = prepare_arguments(
+                    self.tools.get(tc["function"]["name"]),
+                    tc["function"].get("arguments"),
+                )
+                preparsed[tc["id"]] = prepared
+                parsed_args[tc["id"]] = prepared.args if prepared.ok else {}
+                # Archive the raw payload when parsing failed: a synthesised {}
+                # would erase what the model actually sent.
+                stored = (json.dumps(prepared.args) if prepared.ok
+                          else str(tc["function"].get("arguments") or ""))
                 sanitized_tool_calls.append({
                     **tc,
-                    "function": {**tc["function"], "arguments": json.dumps(args)},
+                    "function": {**tc["function"], "arguments": stored},
                 })
 
             self.messages.append({
@@ -708,16 +747,33 @@ class FireworksAgentClient:
                 args = parsed_args[tc["id"]]
                 tool = self.tools.get(name)
 
+                # F4: structured outcome, taken from what actually happened.
+                status = "failed"
+                failure_kind = ""
                 if tool is None:
                     result_text = f"ERROR: unknown tool '{name}'"
+                    failure_kind = "unknown_tool"
+                elif not preparsed[tc["id"]].ok:
+                    # F1+F2: refused before the handler runs, so an invalid
+                    # operation cannot produce a side effect.
+                    result_text = error_text(name, preparsed[tc["id"]])
+                    failure_kind = preparsed[tc["id"]].failure.value
                 elif self.can_use_tool is not None:
                     decision = await self.can_use_tool(name, args)
                     if isinstance(decision, PermissionResultDeny):
                         result_text = f"DENIED: {decision.message}"
+                        failure_kind = "denied"
                     else:
                         result_text = await self._run_handler(tool, args)
                 else:
                     result_text = await self._run_handler(tool, args)
+
+                if not failure_kind and tool is not None:
+                    # F4: prefer the structured outcome the handler recorded
+                    # during its single run (a real exit code) over any reading
+                    # of the result text. Nothing is re-executed here.
+                    structured = getattr(tool, "last_outcome", None)
+                    status, failure_kind = classify_outcome(structured, result_text)
 
                 # Skill instructions must be returned exactly: bypass lossy
                 # compression and cap-based summarisation for skill_read.
@@ -736,6 +792,29 @@ class FireworksAgentClient:
                     "tool_call_id": tc["id"],
                     "content": result_text,
                 })
+                # F4: execution metadata is recorded in a SEPARATE execution
+                # record, never on the provider-facing message. The message
+                # keeps the exact shape the API expects, so nothing has to be
+                # stripped later.
+                self._record_execution(tc["id"], name, status, failure_kind)
+                # F3: bound repeated equivalent failures. Success resets the
+                # streak; a different failure is debugging, not a spiral.
+                if status == "ok":
+                    self._repeat_tracker.record_success()
+                elif self._repeat_tracker.record_failure(FailureSignature(
+                    tool=name, kind=failure_kind or "execution",
+                    detail=str(result_text)[:160],
+                )):
+                    yield ResultMessage(
+                        session_id=self.session_id, is_error=True,
+                        result=(
+                            f"Stopped: tool '{name}' failed the same way "
+                            f"{self._repeat_tracker.count} times in a row "
+                            f"({failure_kind or 'execution'}). Not repeating it. "
+                            f"Fix the arguments or choose another approach."
+                        ),
+                    )
+                    return
                 if _is_skill_read:
                     record_activation_from_result(
                         self._skill_session, self._skills_context.catalog,

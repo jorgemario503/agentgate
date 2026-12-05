@@ -24,10 +24,22 @@ from typing import Callable
 
 @dataclass
 class Tool:
-    """A tool exposed to a model: OpenAI function schema + a sync handler."""
+    """A tool exposed to a model: OpenAI function schema + a sync handler.
+
+    ``handler`` returns the exact text the model sees — unchanged.
+
+    ``last_outcome`` carries the structured facts of the most recent execution
+    (status, exit code), recorded by the handler itself *while it runs*. There
+    is deliberately no separate ``outcome(args)`` callable: an outcome callback
+    would have to re-execute the command to learn the exit code, doubling every
+    side effect. The handler fills this in on the single run it already does.
+    """
 
     schema: dict
     handler: Callable[[dict], str]
+    #: Structured result of the last execution, set by the handler.
+    #: e.g. ``{"status": "failed", "exit_code": 1}``. None until it has run.
+    last_outcome: dict | None = None
 
 
 def _tool_schema(name: str, description: str, params: dict, required: list[str]) -> dict:
@@ -46,26 +58,56 @@ def _resolve(cwd: str, path: str) -> Path:
     return p if p.is_absolute() else (Path(cwd) / p)
 
 
-def _make_bash(cwd: str, output_cap: int, bash_timeout: int) -> Callable[[dict], str]:
+def _run_bash(cwd: str, output_cap: int, bash_timeout: int, args: dict):
+    """Execute a Bash call once and return (text, outcome).
+
+    The text is byte-identical to what this tool has always returned. The
+    outcome is the structured facts a local consumer needs — chiefly the exit
+    code — so nobody has to parse the text to learn whether it failed.
+
+    Both are produced together because the process must only run once: an
+    "outcome" callback that re-executed the command would double its side
+    effects.
+    """
+    cmd = args.get("command", "")
+    if not cmd:
+        return "ERROR: no command provided", {"status": "failed", "reason": "no_command"}
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=bash_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return (f"ERROR: command timed out after {bash_timeout}s",
+                {"status": "failed", "reason": "timeout"})
+    except Exception as e:
+        return f"ERROR: {e}", {"status": "failed", "reason": "exception"}
+    out = proc.stdout or ""
+    if proc.stderr:
+        out += f"\n[stderr]\n{proc.stderr}"
+    if proc.returncode != 0:
+        out += f"\n[exit {proc.returncode}]"
+    text = out[:output_cap] or "(no output)"
+    return text, {"status": "ok" if proc.returncode == 0 else "failed",
+                  "exit_code": proc.returncode}
+
+
+def _bash_tool(cwd: str, output_cap: int, bash_timeout: int) -> "Tool":
+    """The Bash tool: runs once, publishes its exit status on the same run."""
+    tool = Tool(
+        schema=_tool_schema(
+            "Bash", "Run a shell command in the session workspace.",
+            {"command": {"type": "string"}}, ["command"],
+        ),
+        handler=lambda args: "",
+    )
+
     def handler(args: dict) -> str:
-        cmd = args.get("command", "")
-        if not cmd:
-            return "ERROR: no command provided"
-        try:
-            proc = subprocess.run(
-                cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=bash_timeout,
-            )
-        except subprocess.TimeoutExpired:
-            return f"ERROR: command timed out after {bash_timeout}s"
-        except Exception as e:
-            return f"ERROR: {e}"
-        out = proc.stdout or ""
-        if proc.stderr:
-            out += f"\n[stderr]\n{proc.stderr}"
-        if proc.returncode != 0:
-            out += f"\n[exit {proc.returncode}]"
-        return out[:output_cap] or "(no output)"
-    return handler
+        text, outcome = _run_bash(cwd, output_cap, bash_timeout, args)
+        tool.last_outcome = outcome
+        return text
+
+    tool.handler = handler
+    return tool
 
 
 def _make_read(cwd: str, output_cap: int) -> Callable[[dict], str]:
@@ -212,11 +254,7 @@ def build_tools(
         return Tool(schema=_tool_schema(name, desc, params, required), handler=handler)
 
     tools = {
-        "Bash": t(
-            "Bash", "Run a shell command in the session workspace.",
-            {"command": {"type": "string"}}, ["command"],
-            _make_bash(workspace_path, output_cap, bash_timeout),
-        ),
+        "Bash": _bash_tool(workspace_path, output_cap, bash_timeout),
         "Read": t(
             "Read", "Read a text file from the local filesystem.",
             {"file_path": {"type": "string"}}, ["file_path"],

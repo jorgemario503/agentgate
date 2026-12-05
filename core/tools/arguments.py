@@ -1,0 +1,354 @@
+"""Tool-call argument parsing and schema validation.
+
+One implementation, shared by every open-model runner. Before this module the
+parse function existed three times verbatim (``runners/deepinfra.py``,
+``fireworks.py``, ``local.py``) and collapsed every failure mode into ``{}``:
+
+    ''            -> {}      (no arguments sent)
+    '{}'          -> {}      (genuinely empty)
+    '{"a": ls}'   -> {}      (malformed JSON)
+    '{"a": "x'    -> {}      (truncated payload)
+    '[1,2]'       -> {}      (wrong top-level type)
+
+Four different problems, one indistinguishable value. The dispatcher then ran
+the handler with ``{}``, and handlers treated a missing key as an intentional
+empty value — ``Write`` with no ``content`` wrote a zero-byte file and reported
+``Wrote <path>``. The model was told its operation succeeded.
+
+This module returns the *reason* alongside the arguments so the dispatcher can
+refuse invalid operations before any side effect, and tell the model what was
+actually wrong.
+
+Schema source
+-------------
+``required`` and the parameter ``type`` declarations already exist in every
+tool's schema (``core.tools.registry._tool_schema``). They were previously
+decorative: no code read them at dispatch time. Validation here consumes that
+existing data — no new schema, no new declarations.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from enum import Enum
+from typing import Optional
+
+
+class ParseFailure(str, Enum):
+    """Why a tool call's arguments could not be used."""
+
+    #: No arguments were sent at all (missing or empty string).
+    ABSENT = "absent"
+    #: Arguments were sent but are not valid JSON.
+    MALFORMED = "malformed"
+    #: Valid JSON, but not an object.
+    NOT_AN_OBJECT = "not_an_object"
+    #: Valid object, but a required key is missing.
+    MISSING_REQUIRED = "missing_required"
+    #: Valid object, but a value has the wrong type.
+    WRONG_TYPE = "wrong_type"
+
+
+@dataclass(frozen=True)
+class ParsedArgs:
+    """The outcome of parsing one tool call's arguments.
+
+    ``ok`` is the only state in which a handler may run. Everything else
+    carries a ``message`` written for the model, naming the tool, the offending
+    key and the expected shape.
+    """
+
+    ok: bool
+    args: dict
+    failure: Optional[ParseFailure] = None
+    message: str = ""
+
+    @property
+    def empty(self) -> bool:
+        """True when the call was a legitimately argument-less call.
+
+        This is the one case where ``{}`` is honest rather than a mask: a tool
+        that declares no required parameters was called with no parameters.
+        """
+        return self.ok and not self.args
+
+
+#: JSON-schema type name -> the Python types that satisfy it. Only the shapes
+#: tools actually declare are covered; anything else is left to the handler.
+_TYPE_CHECKS = {
+    "string": (str,),
+    "integer": (int,),
+    "number": (int, float),
+    "boolean": (bool,),
+    "array": (list,),
+    "object": (dict,),
+}
+
+
+def _type_ok(value, expected: str) -> bool:
+    allowed = _TYPE_CHECKS.get(expected)
+    if allowed is None:
+        return True
+    # bool is a subclass of int in Python; reject it for numeric fields so a
+    # `true` is not silently accepted as a count.
+    if expected in ("integer", "number") and isinstance(value, bool):
+        return False
+    return isinstance(value, allowed)
+
+
+def _schema_of(tool) -> dict:
+    """The parameter schema of a Tool, defensively."""
+    try:
+        return tool.schema["function"]["parameters"] or {}
+    except (AttributeError, KeyError, TypeError):
+        return {}
+
+
+def parse_arguments(raw) -> ParsedArgs:
+    """Parse a raw argument payload into a dict, preserving the failure reason.
+
+    Does **not** validate against a schema; use :func:`validate_arguments` for
+    that. Kept separate so a caller can inspect parsing alone.
+    """
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return ParsedArgs(ok=False, args={}, failure=ParseFailure.ABSENT,
+                          message="no arguments were sent with this tool call")
+    if isinstance(raw, dict):
+        return ParsedArgs(ok=True, args=raw)
+    if not isinstance(raw, str):
+        return ParsedArgs(
+            ok=False, args={}, failure=ParseFailure.NOT_AN_OBJECT,
+            message=f"arguments must be a JSON object, got {type(raw).__name__}",
+        )
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        return ParsedArgs(
+            ok=False, args={}, failure=ParseFailure.MALFORMED,
+            message=f"arguments are not valid JSON ({exc})",
+        )
+    if not isinstance(parsed, dict):
+        return ParsedArgs(
+            ok=False, args={}, failure=ParseFailure.NOT_AN_OBJECT,
+            message=f"arguments must be a JSON object, got {type(parsed).__name__}",
+        )
+    return ParsedArgs(ok=True, args=parsed)
+
+
+def validate_arguments(tool, parsed: ParsedArgs) -> ParsedArgs:
+    """Check parsed arguments against the tool's declared schema.
+
+    Enforced here, before dispatch, so an invalid operation cannot produce a
+    side effect. Only ``required`` and declared ``type`` are checked — the two
+    things the schemas already state.
+    """
+    if not parsed.ok:
+        return parsed
+
+    schema = _schema_of(tool)
+    required = schema.get("required") or []
+    properties = schema.get("properties") or {}
+
+    missing = [key for key in required if key not in parsed.args]
+    if missing:
+        listed = ", ".join(repr(k) for k in missing)
+        return ParsedArgs(
+            ok=False, args=parsed.args, failure=ParseFailure.MISSING_REQUIRED,
+            message=(f"missing required argument(s): {listed}. "
+                     f"Required: {', '.join(required)}."),
+        )
+
+    for key, spec in properties.items():
+        if key not in parsed.args:
+            continue
+        expected = (spec or {}).get("type")
+        if not expected:
+            continue
+        if not _type_ok(parsed.args[key], expected):
+            return ParsedArgs(
+                ok=False, args=parsed.args, failure=ParseFailure.WRONG_TYPE,
+                message=(f"argument {key!r} must be of type {expected}, got "
+                         f"{type(parsed.args[key]).__name__}."),
+            )
+
+    return parsed
+
+
+def prepare_arguments(tool, raw) -> ParsedArgs:
+    """Parse and validate in one call: the dispatcher's entry point."""
+    return validate_arguments(tool, parse_arguments(raw))
+
+
+def error_text(tool_name: str, parsed: ParsedArgs) -> str:
+    """The result string handed back to the model for a rejected call.
+
+    Marked with the same ``ERROR:`` convention the handlers already use, and
+    prefixed with the failure kind so a reader (or a test) can tell a rejected
+    call from a failed execution.
+    """
+    return f"ERROR: invalid arguments for '{tool_name}': {parsed.message}"
+
+
+# ---------------------------------------------------------------------------
+# Repeated-failure tracking (F3)
+# ---------------------------------------------------------------------------
+
+#: How many *identical* failures in a row end a tool loop.
+#:
+#: Deliberately small but not one: a model is allowed to fail the same way a
+#: couple of times while it works out the shape it needs. Three is enough to
+#: distinguish a retry from a spiral — the original incident made fifteen.
+MAX_IDENTICAL_FAILURES = 3
+
+
+@dataclass(frozen=True)
+class RepeatedFailure(RuntimeError):
+    """A tool loop was stopped because the same failure kept recurring.
+
+    Distinct from a handler error: the handler ran and reported failure; this
+    signals that continuing the loop would only repeat it.
+    """
+
+
+#: Handlers that report failure as a text prefix. This is the *existing*
+#: handler contract (``_make_bash``, ``_make_edit``, permission denials already
+#: return strings beginning with these), and it is honoured for tools that have
+#: no structured outcome. It is deliberately the only place prose is read.
+_FAILURE_PREFIXES = ("ERROR:", "DENIED:")
+
+
+class RepeatedFailure(RuntimeError):
+    """A tool loop was stopped because the same failure kept recurring.
+
+    Distinct from a handler error: the handler ran and reported failure; this
+    signals that continuing the loop would only repeat it.
+    """
+
+
+#: Prefixes the handlers already use to report a failed *execution*. These are
+#: the existing conventions (registry.py, permission denials), not a new
+#: vocabulary.
+_FAILURE_PREFIXES = ("ERROR:", "DENIED:")
+
+
+
+def classify_outcome(outcome: dict, result_text) -> tuple:
+    """Derive (status, failure_kind) from a tool's structured outcome.
+
+    The structured ``outcome`` is authoritative: a process exit code is a fact,
+    whereas text is a representation of one. Prose is consulted only for tools
+    that declare no outcome at all, and then only for the prefixes the handlers
+    already use.
+
+    Returns ``(status, kind)`` where status is ``"ok"`` or ``"failed"``.
+    """
+    if isinstance(outcome, dict) and outcome:
+        status = outcome.get("status")
+        if status == "ok":
+            return "ok", ""
+        if status == "failed":
+            return "failed", str(outcome.get("reason") or "execution")
+        # An outcome without a status is ambiguous: fall through to the text.
+
+    if not isinstance(result_text, str):
+        return "ok", ""
+    stripped = result_text.lstrip()
+    if stripped.startswith("DENIED:"):
+        return "failed", "denied"
+    if stripped.startswith("ERROR:"):
+        return "failed", "handler_error"
+    return "ok", ""
+
+
+@dataclass(frozen=True)
+class FailureSignature:
+    """A repeatable identity for one failure.
+
+    Two failures are "equivalent" only when they are the same tool, the same
+    failure kind, and the same offending detail. A model that tries a different
+    tool, or fails differently, is debugging — not spiralling — and resets the
+    counter.
+    """
+
+    tool: str
+    kind: str
+    detail: str
+
+
+@dataclass(frozen=True)
+class ExecutionRecord:
+    """What one tool execution actually was.
+
+    Separate from the provider-facing message on purpose: the message keeps the
+    exact shape the API expects, and this carries the structured facts a local
+    consumer needs (status, whether the call even ran, why it failed).
+    """
+
+    tool_call_id: str
+    tool: str
+    status: str
+    failure_kind: str = ""
+    #: False when validation refused the call, so no handler ran. This is the
+    #: distinction the old prose-parsing could not make.
+    executed: bool = True
+
+
+class ExecutionLog:
+    """Bounded, in-memory record of tool executions for one conversation.
+
+    Not persistence: CLM's archive and the platform audit log already persist.
+    This is the structured view a caller reads without re-deriving status from
+    prose, and it is capped so a long session cannot grow it without bound.
+    """
+
+    def __init__(self, limit: int = 500) -> None:
+        self._limit = max(1, int(limit))
+        self._records: list[ExecutionRecord] = []
+
+    def record(self, record: ExecutionRecord) -> None:
+        self._records.append(record)
+        if len(self._records) > self._limit:
+            self._records = self._records[-self._limit:]
+
+    @property
+    def records(self) -> list[ExecutionRecord]:
+        return list(self._records)
+
+    def for_call(self, tool_call_id: str) -> Optional[ExecutionRecord]:
+        for record in reversed(self._records):
+            if record.tool_call_id == tool_call_id:
+                return record
+        return None
+
+    def last(self) -> Optional[ExecutionRecord]:
+        return self._records[-1] if self._records else None
+
+
+class RepeatTracker:
+    """Counts consecutive equivalent failures within one tool loop.
+
+    Only *failures* are tracked. A success resets the streak, so a long but
+    healthy session never trips the bound.
+    """
+
+    def __init__(self, limit: int = MAX_IDENTICAL_FAILURES) -> None:
+        self._limit = max(1, int(limit))
+        self._signature: Optional[FailureSignature] = None
+        self._count = 0
+
+    def record_failure(self, signature: FailureSignature) -> bool:
+        """Record a failure. Returns True when the limit is reached."""
+        if self._signature == signature:
+            self._count += 1
+        else:
+            self._signature = signature
+            self._count = 1
+        return self._count >= self._limit
+
+    def record_success(self) -> None:
+        self._signature = None
+        self._count = 0
+
+    @property
+    def count(self) -> int:
+        return self._count
