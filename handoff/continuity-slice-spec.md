@@ -197,3 +197,55 @@ With coverage unestablishable, the instructed default applies: preserve the epis
 **and** representative traces show meaningful duplication. At that point, evaluate a
 stable message identifier against the transcript actually sent to the provider — after
 trimming and compaction — rather than against the pre-trim message list.
+
+## Milestone close-out and the activation gap
+
+**Closed.** Compaction persistence (#51), cross-session exclusion (#51), exactly-once
+delivery of a retained handoff (#52), and the episodic-recall audit (#53) are complete
+and merged. Nothing in this slice is in progress.
+
+### Workflow inspection — the binding does not exist
+
+To decide whether maintainer-managed guidance could be activated, one existing AgentGate
+workflow that assigns work in a repository was inspected: the milestone handoff
+(`agent-sessions/workflows/WF-*.handoff.json`).
+
+| Question | Answer |
+|---|---|
+| Does the host supply a repository before the provider request? | **No.** A handoff carries `workflow_id`, `milestone_id`, `source_role`, `target_role`, `requested_action`, `base_commit`, `candidate_commit` — and no repository identity. |
+| Does the host supply a task? | A label exists (`requested_action: review_milestone`), but it never reaches the runner. |
+| Does any runner or bot read the workflow scope? | **No.** No code in `runners/` or `bots/` reads `workflow_id`, `target_role`, or `requested_action`. |
+| Is this an inbound assignment? | **No.** `milestone_submit` is a *tool the agent calls*; it records an outbound request and "does not start an agent, approve anything, or advance the workflow". |
+| Where do turns come from? | Every `run_prompt` call originates from a human message on Slack, Telegram or WhatsApp. |
+
+**Conclusion: guidance stays deferred.** This workflow lacks a verified binding and the
+runners have no inbound work-assignment path, so there is nowhere for the binding to
+come from. The instruction half is moot until that changes.
+
+### What activation would require
+
+Not a better instruction, and not a taxonomy. Either:
+
+1. a workflow that **dispatches** work to a runner, carrying the repository and task as
+   host-supplied fields; or
+2. a per-thread binding established from trusted state *within* the chat path — for
+   example, an explicit operator command that binds a thread to a repository, recorded
+   in the session store and re-resolved each request.
+
+Both are host changes outside this slice. The seam
+(`DeepInfraRunner._verified_work_item_binding()`) already accepts either, and returns
+`None` today.
+
+### Resume evidence
+
+No real resume was observed losing essential state: the audit (#53) found response
+capture disabled in the audited deployment, and the retained-handoff path (#52) delivers
+what the transcript holds exactly once. There is therefore no captured case to justify
+revisiting the deferred bounded-handoff work (criterion 2) yet.
+
+### Chosen next slice
+
+**None from this milestone.** The remaining items each need something this repository
+does not yet have — a dispatching workflow, a host-verified session identity, or traces
+showing a resume that lost state. Picking one up without that evidence would be building
+against a guess, which is the failure mode the last three slices were designed to avoid.
