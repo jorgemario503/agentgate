@@ -148,32 +148,48 @@ separate verification of Claude's tool and native resume behaviour.
 
 ## Neutral asset API — prerequisite for adoption
 
-AgentDB now exposes a neutral, mechanism-only asset API as `db.assets` (agentdb
-branch `feat/neutral-asset-api`): `put`, `get`, `find`, `relate`, `related`,
-`expire`, `rank_by`. It adds no schema and delegates to the same store and
-permission router the richer client uses.
+AgentDB is developing a neutral, mechanism-only asset API as `db.assets` on the
+**candidate branch `feat/neutral-asset-api`**: `put`, `get`, `find`, `relate`,
+`related`, `expire`, `rank_by`. It adds no schema and delegates to the same store
+and permission router the richer client uses. This is a *candidate*, not a released
+version: AgentGate's declared dependency (AgentDB 0.10.0 and later) does not contain
+it.
 
-**The governing principle is unchanged: AgentDB enforces access to memory, and
-AgentGate decides what authorized context to send to the model.** The neutral API
-supplies the mechanism; it must not become a path around access control.
+**The governing principle is unchanged: AgentDB authorizes reads, and AgentGate
+chooses what authorized context reaches the model.** The neutral API supplies the
+mechanism; it must not become a path around access control.
 
-**Prerequisite — read authorization on bulk reads (agentdb PR #25).** The reviewed
-revision had a gap: `find()` filtered by author and never applied the read policy, so
-under a deny-by-default policy an agent could write a record it was forbidden to read
-and read it back through `find()`, while `get()` denied the same key. The same root
-cause let `related()` fail on an unreadable endpoint and let relation rows disclose
-endpoint keys. PR #25 applies the existing read rule before returning records or
-applying `limit`, and `select_unique()` is unchanged.
+**Prerequisite — read authorization across the asset read methods (agentdb PR #25).**
+PR #25 targets the candidate branch, not `main` and not a released version. The
+reviewed revision had two gaps:
 
-**Adoption requires PR #25 merged.** Until then `db.assets.find()` is not a safe read
-path for a policy-scoped deployment, and AgentGate must not use it to assemble
-authorized context. After it lands, adopting the neutral API is a separate decision
-that still needs the milestone work below to have a consumer.
+* `find()` filtered by author and never applied the read policy, so under a
+  deny-by-default policy an agent could write a record it was forbidden to read and
+  read it back through `find()`, while `get()` denied the same key;
+* `get()`, `find()` and `related()` disagreed about relation endpoints, and the
+  endpoint check consulted the key policy rather than the record-level rule, so a
+  derived canonical with an unreadable source could still leak through a relation.
+
+PR #25 applies the full record-level read rule to every endpoint, before any result
+limit, and leaves `select_unique()` unchanged.
+
+**AgentGate adoption requires the corrected API in the version AgentGate actually
+uses.** Merging #25 into the candidate branch is necessary but not sufficient: the fix
+must reach the artifact AgentGate installs — a released AgentDB version (or an
+explicitly pinned commit) whose `db.assets` carries the corrected read path. A
+candidate-branch merge alone changes nothing for AgentGate, which resolves AgentDB
+through its dependency declaration.
+
+Until that condition is met, `db.assets.find()` is not a safe read path for a
+policy-scoped deployment and AgentGate must not use it to assemble authorized context.
+Even then, adoption is a separate decision that needs a consumer from the milestone
+work below.
 
 **Known limit carried forward.** `find()`'s `agent_id` is both the caller identity and
 the author filter, so a permitted caller cannot *list* another author's records though
-it can `get()` them by key. A future consumer that needs cross-author listing needs a
-distinct caller-identity argument — an API change, not a documentation fix.
+it can `get()` them by key. This is deferred until a consumer needs cross-author
+listing; it would then need a distinct caller-identity argument — an API change, not
+a documentation fix.
 
 ## AgentGate decision record
 
