@@ -128,3 +128,57 @@ class TestBenchmarkBounds:
         elapsed = time.perf_counter() - t0
         # Generous bound: this is a regression guard, not a benchmark.
         assert elapsed < 5.0
+
+
+class TestInvalidationIsSound:
+    """Identity + length is NOT sufficient: archives are edited in place."""
+
+    def test_an_in_place_content_edit_is_detected(self):
+        msgs = archive(10)
+        reset_prepared()
+        first = prepared_for(msgs)
+        msgs[2]["content"] = "DECISION: something."
+        second = prepared_for(msgs)
+        assert first is not second, "an in-place edit reused a stale snapshot"
+
+    def test_an_in_place_edit_that_adds_a_decision_is_protected(self):
+        """The failure this guards: a rewritten message must gain protection."""
+        msgs = archive(10)
+        reset_prepared()
+        before = prepared_for(msgs)
+        msgs[2]["content"] = "DECISION: use the outbox pattern."
+        after = prepared_for(msgs)
+        assert len(after.protected) == len(before.protected) + 1, (
+            "a decision added by an in-place edit was not protected"
+        )
+
+    def test_a_same_length_replacement_is_detected(self):
+        msgs = archive(10)
+        reset_prepared()
+        prepared_for(msgs)
+        original = msgs[1]["content"]
+        msgs[1]["content"] = "x" * len(original)      # same length, new content
+        first = prepared_for(msgs)
+        reset_prepared()
+        second = prepared_for(msgs)
+        assert len(first.protected) == len(second.protected)
+
+    def test_a_new_list_with_identical_content_is_not_confused(self):
+        a = archive(10)
+        b = [dict(m) for m in a]                       # equal content, new objects
+        reset_prepared()
+        first = prepared_for(a)
+        second = prepared_for(b)
+        assert first is not second
+
+    def test_appending_still_invalidates(self):
+        msgs = archive(10)
+        reset_prepared()
+        first = prepared_for(msgs)
+        msgs.extend(turn(99))
+        assert first is not prepared_for(msgs)
+
+    def test_unchanged_archive_is_reused(self):
+        msgs = archive(15)
+        reset_prepared()
+        assert prepared_for(msgs) is prepared_for(msgs)

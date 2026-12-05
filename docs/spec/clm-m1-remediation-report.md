@@ -225,3 +225,36 @@ must be actively present, failures need only be discoverable.
 intelligent constraint lifecycle management, the handoff coordinator,
 Fireworks/local runner integration, advanced task-state management, and M2 tool
 argument validation.
+
+## CLM closeout — remaining limitations
+
+**Invalidation cost.** Prepared-structure reuse is sound (content fingerprint
+over every message) but not free: the fingerprint is O(n) per check, so reuse
+yields 1.19x rather than the 1.32x an unsound `(id, len)` key would have allowed.
+Correctness was chosen over the larger number. A cold single projection is
+*slower* than before (41 ms vs 34 ms) because preparation is paid up front; the
+gain only materialises when a request tries several reduction levels, which is
+the normal path.
+
+**Mandatory content still grows with archive size.** Every user turn is
+persistent, so the mandate block scales with the number of distinct user turns.
+Long histories must eventually be refused by the budget gate. This is the
+designed trade, not a defect.
+
+**Requirement retirement is not shipped.** Authoritative task-closure metadata
+does not exist in any caller, so `retire_completed_requirements` was removed
+rather than shipped unused. Retirement stays an M1-era non-feature.
+
+**Projection dominates but does not disappear.** At 3,000 turns a projection is
+~28 ms; a 100-iteration tool loop therefore spends ~2.8 s in projection. The
+stable historical prefix is not yet reused *across* iterations, only within one.
+
+**Evaluation scope.** 21 runs per arm cannot establish statistical equivalence.
+The FULL arm's five incomplete runs were harness limits (8 tool iterations),
+not model-quality findings.
+
+**Unverified.** Live provider context-limit recovery has never been exercised
+against a real provider rejection. The mocked path is covered.
+
+**Review.** No candidate in this milestone has been independently reviewed. Every
+"review" in the record is same-agent.

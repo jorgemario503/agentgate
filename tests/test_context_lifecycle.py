@@ -18,7 +18,6 @@ from core.context.projection import (
     project,
     ReductionLevel,
     reset_prepared,
-    retire_completed_requirements,
 )
 
 
@@ -92,21 +91,9 @@ class TestEligibility:
         assert 2 not in completed_execution_records(msgs)
 
 
-class TestRetirementNeedsMetadata:
-    def test_no_metadata_retires_nothing(self):
-        msgs = archive(5)
-        assert retire_completed_requirements(msgs) == set()
-        assert retire_completed_requirements(msgs, None) == set()
-        assert retire_completed_requirements(msgs, set()) == set()
-
-    def test_a_closed_task_retires_its_requirement(self):
-        msgs = [{"role": "user", "content": "rule", "task_id": "t1"},
-                {"role": "user", "content": "unclassified"}]
-        assert retire_completed_requirements(msgs, {"t1"}) == {0}
-
-    def test_an_unclassified_message_is_never_retired(self):
-        msgs = [{"role": "user", "content": "standing instruction"}]
-        assert retire_completed_requirements(msgs, {"t1"}) == set()
+class TestNoRetirementWithoutMetadata:
+    """Requirement retirement is not shipped: no caller supplies closure
+    metadata, so every user turn stays persistent. These tests pin that."""
 
     def test_unclassified_user_text_survives_reduction(self):
         msgs = [{"role": "system", "content": "S"},
@@ -118,6 +105,13 @@ class TestRetirementNeedsMetadata:
         out = json.dumps(project(msgs, level=ReductionLevel.CONSOLIDATE,
                                  session_id="s", workspace_id="w").messages)
         assert "never touch prod" in out
+
+    def test_every_user_turn_is_persistent(self):
+        msgs = archive(20)
+        classes = classify_context(msgs)
+        for index, message in enumerate(msgs):
+            if message.get("role") == "user":
+                assert classes[index] == CLASS_PERSISTENT
 
 
 class TestLifecycleDoesNotChangeProjection:

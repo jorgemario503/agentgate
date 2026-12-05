@@ -532,5 +532,14 @@
   "spend": {
     "units": 1900513,
     "usd": 0.3937894
+  },
+  "accounting": {
+    "input_units": 1866296,
+    "output_units": 34217,
+    "total_units": 1900513,
+    "note": "34,217 is the OUTPUT total, not an unexplained difference. Earlier reporting placed the combined figure beside per-arm input figures.",
+    "cap_units": 6000000,
+    "usd": 0.39,
+    "cap_usd": 5.0
   }
 }

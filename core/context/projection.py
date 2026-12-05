@@ -1107,9 +1107,9 @@ def classify_context(messages: list[dict]) -> dict[int, str]:
     * messages belonging to an earlier turn -> HISTORICAL, except an assistant
       message holding a *call that never resolved*, which stays ACTIVE: its
       completion is unknown, so it is not a completed record.
-    * a task-scoped requirement is retired only when authoritative metadata says
-      the task is closed; absent such metadata it stays PERSISTENT (see
-      :func:`retire_completed_requirements`).
+    * nothing is ever retired on the strength of age alone. Requirement
+      retirement needs authoritative closure metadata, which no caller supplies
+      yet; until one does, every user turn stays PERSISTENT.
     """
     if not messages:
         return {}
@@ -1163,30 +1163,6 @@ def completed_execution_records(messages: list[dict]) -> set[int]:
     return eligible
 
 
-def retire_completed_requirements(
-    messages: list[dict],
-    closed_tasks: Optional[set[str]] = None,
-) -> set[int]:
-    """Indices of task-scoped requirements whose task is authoritatively closed.
-
-    ``closed_tasks`` must come from authoritative metadata, never from a model's
-    judgement. A requirement is task-scoped when its message carries
-    ``{"task_id": ...}``; it is retired only when that id appears in
-    ``closed_tasks``.
-
-    Anything unclassified is **not** retired. Returning an empty set — the
-    default when no metadata is supplied — means M1 behaviour is preserved
-    exactly.
-    """
-    if not closed_tasks:
-        return set()
-    retired: set[int] = set()
-    for index, message in enumerate(messages):
-        task_id = message.get("task_id")
-        if task_id and str(task_id) in closed_tasks:
-            retired.add(index)
-    return retired
-
 
 @dataclass
 class PreparedArchive:
@@ -1213,19 +1189,40 @@ class PreparedArchive:
         return _archive_identity(messages) != self.identity
 
 
-def _archive_identity(messages: list) -> tuple[int, int]:
-    """Identity of an archive: (length, id of the list object).
+def _archive_identity(messages: list) -> tuple:
+    """Identity of an archive: (list id, length, content fingerprint).
 
-    Staleness detection must be SOUND — a false "fresh" verdict would serve
-    stale structures. A tail hash is not sound: two archives can share a tail
-    while differing everywhere else (the test suite does exactly that).
+    Staleness detection must be SOUND. Two weaker schemes were tried and both
+    failed:
 
-    So the cache is keyed on the message-list *object identity* plus its length.
-    A different list is a different archive; the same list can only have grown,
-    which the length catches. That is both sound and cheap, and it is why the
-    caller must pass the live archive rather than a copy.
+    * a tail hash — two archives can share a tail while differing elsewhere;
+    * ``(id, len)`` — sound only if the archive is append-only, and it is not:
+      content can be edited in place at the same length. A message rewritten to
+      carry ``DECISION:`` was served from a stale snapshot and lost its
+      protection, which is precisely the constraint-loss failure CLM exists to
+      prevent.
+
+    So the fingerprint covers the mutable content of every message: role, text
+    and tool-call arguments. It is O(n) over the archive, but it replaces an
+    O(n) re-derivation, so reuse is still a net saving — and correctness is not
+    negotiable.
     """
-    return (id(messages), len(messages))
+    digest = hashlib.sha256()
+    for message in messages:
+        digest.update(str(message.get("role", "")).encode("utf-8", "replace"))
+        digest.update(b"\x1f")
+        content = message.get("content")
+        if isinstance(content, str):
+            digest.update(content.encode("utf-8", "replace"))
+        elif content is not None:
+            digest.update(str(content).encode("utf-8", "replace"))
+        digest.update(b"\x1f")
+        for call in message.get("tool_calls") or []:
+            function = (call or {}).get("function") or {}
+            digest.update(str(function.get("name", "")).encode("utf-8", "replace"))
+            digest.update(str(function.get("arguments", "")).encode("utf-8", "replace"))
+        digest.update(b"\x1e")
+    return (id(messages), len(messages), digest.hexdigest())
 
 
 def prepare_archive(messages: list) -> PreparedArchive:
