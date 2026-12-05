@@ -264,6 +264,45 @@ Implementation notes that matter:
 
 ---
 
+## Spec-driven workflow contracts and ownership boundary
+
+AgentGate ships the **contract layer** for the spec-driven / orchestrated workflow, but
+**not** the workflow engine itself. This boundary is deliberate (DEC-404: `core/orchestration`
+was renamed to `core.handoff` because "orchestration" now names the separate
+`agentorchestrator` repository; see `core/handoff/__init__.py`).
+
+**In AgentGate (`core/handoff/`, the live contract layer):**
+- **Versioned JSON schemas** (`core/handoff/schemas/`): `handoff.schema.json`,
+  `review-findings.schema.json`, `gate-decision.schema.json`, `gate-record.schema.json`,
+  `decision-digest.schema.json`. Each carries a `schema_version` const.
+- **Validators** (`core/handoff/validate.py`): reject malformed/missing-field/wrong-version
+  payloads, enforce path containment on `artifact_references` (no traversal/absolute/symlink
+  escape), require full-hex commit SHAs, and restrict `source_role`/`target_role` to an allowlist.
+  Pure and standalone (no network, no runner import).
+- **`milestone_submit` tool** (`core/tools/registry.py` → `core/handoff/submit.py`):
+  **request-only** — it writes/validates a handoff request and returns a status; it never
+  spawns a process or approves anything. A human authorizes the handoff. It is gated by
+  `AGENTGATE_WORKFLOWS_ENABLED` (default **false**; inert when off, byte-identical behavior).
+- **Usage capture** (`core/handoff/usage.py`): normalized `UsageRecord`
+  (`prompt_tokens`/`completion_tokens`/`total_tokens`, cached-token fields, identity fields);
+  absent provider usage is recorded as `null`, never `0`; capture is opt-in and never breaks a turn.
+
+**Moved to `agentorchestrator` (out of this repo):**
+- **Workspace lifecycle** (SPEC-02): durable SQLite workspace registry, per-workflow Git
+  worktrees, read-only review snapshots, two-phase cleanup — removed from here in `70508a8`
+  ("remove workspace lifecycle (moved to agentorchestrator)").
+- **Gate store and authz** (SPEC-03): the gate-decision store and approval/authz execution —
+  removed here in `a4d3078`. The **schema contracts remain in `core/handoff/schemas/`** so
+  AgentGate can still produce/validate gate records; the store that persists them lives in
+  `agentorchestrator`.
+- Config anchors remain (`AGENTGATE_WORKSPACE_ROOT`, `AGENTGATE_ORCHESTRATION_DB`, DEC-201/202)
+  because agentorchestrator reads the same managed root/db.
+
+**Ownership boundary (durable decision):** AgentGate = runner + contract layer (schemas,
+validators, `milestone_submit`, usage). AgentOrchestrator = workflow engine, workspace
+lifecycle, and gate store. Do not re-add workflow-engine logic to `core/` here; the
+`core.orchestration` shim is deprecated and slated for removal in 0.4.0.
+
 ## Session model
 
 State is **isolated per platform and per thread**, on disk:
