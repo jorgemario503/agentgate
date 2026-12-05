@@ -35,6 +35,10 @@ human.
   as an open question with options; do not edit the spec to match the code.
 - **Missing evidence is `not-verified`, never `pass`.** The absence of proof is not agreement.
 
+## Workspace and documentation discipline
+
+Follow `product-spec-driven` Repository conventions and Phase 5. Read the policy before review; surface missing inputs. Verify explicit spec/milestone/attempt identity and validated artifact paths against the handoff and immutable candidate. Review only the assigned scope and relevant dependencies; do not load retired specs as routine context. Never migrate paths, edit canonical documentation, retire a workspace, or authorize closure in the reviewer role.
+
 ## Procedure
 
 ### 1. Establish what is actually under review
@@ -59,6 +63,8 @@ independence of evidence.
 Scale the depth to the milestone; do not pad. For a code-shaped milestone, interface and
 failure-mode correctness matter more than UI; for a product-shaped milestone, behaviour and
 states matter more than internals. Judge against the governing spec, not a generic checklist.
+
+Assess documentation integrity against the candidate: changed behavior, interfaces, invariants and operations are reflected in canonical repository knowledge; new permanent docs have distinct value; temporary artifacts remain scoped; approved requirements and prior evidence are intact; links and identities are valid; deferred obligations are traceable. Check whether a fresh agent can maintain the affected system using code, tests and current repository docs without retired specs. Report gaps using existing findings and severity rules; do not invent mandatory criteria or new JSON fields. If closure readiness is not verifiable, say so. A milestone recommendation is not specification closure authorization.
 
 ### 4. Build the acceptance-criteria matrix
 
