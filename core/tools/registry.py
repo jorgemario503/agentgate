@@ -22,12 +22,42 @@ from pathlib import Path
 from typing import Callable
 
 
+@dataclass(frozen=True)
+class ToolResult:
+    """One execution's return: the model-facing text plus structured facts.
+
+    Returned by the same invocation that did the work, so nothing is shared
+    between calls. An earlier design stashed the outcome on the ``Tool``
+    object; that is per-*tool*, not per-*call*, so it went stale after a
+    refused call and was overwritten by overlapping ones.
+
+    ``outcome`` is ``None`` for tools with no structured notion of success —
+    for those, ``status`` is ``"ok"`` unless the text carries a failure prefix.
+    """
+
+    text: str
+    status: str = "ok"
+    failure_kind: str = ""
+    #: Verbatim execution facts, e.g. ``{"status": "failed", "exit_code": 1}``.
+    outcome: dict | None = None
+
+
 @dataclass
 class Tool:
-    """A tool exposed to a model: OpenAI function schema + a sync handler."""
+    """A tool exposed to a model: OpenAI function schema + a sync handler.
+
+    ``handler`` returns the exact text the model sees — unchanged, as a bare
+    string. Tools that can report structured facts also supply ``execute``,
+    which returns a :class:`ToolResult` and does the work exactly once.
+
+    ``handler`` and ``execute`` must not both perform the work. The dispatcher
+    prefers ``execute`` when present and falls back to ``handler``.
+    """
 
     schema: dict
     handler: Callable[[dict], str]
+    #: Optional richer entry point returning a :class:`ToolResult`.
+    execute: Callable[[dict], "ToolResult"] | None = None
 
 
 def _tool_schema(name: str, description: str, params: dict, required: list[str]) -> dict:
@@ -46,87 +76,158 @@ def _resolve(cwd: str, path: str) -> Path:
     return p if p.is_absolute() else (Path(cwd) / p)
 
 
-def _make_bash(cwd: str, output_cap: int, bash_timeout: int) -> Callable[[dict], str]:
+def _tool_from_execute(execute):
+    """Return a handler callable that also carries its ``execute``.
+
+    ``t()`` in :func:`build_tools` supplies the schema, so the factory only has
+    to provide the callable. Attaching ``execute`` to the returned function
+    keeps one source of truth for the model-facing text: ``handler`` is just
+    ``execute(...).text``.
+    """
     def handler(args: dict) -> str:
-        cmd = args.get("command", "")
-        if not cmd:
-            return "ERROR: no command provided"
+        return execute(args).text
+    handler.execute = execute  # type: ignore[attr-defined]
+    return handler
+
+
+def _run_bash(cwd: str, output_cap: int, bash_timeout: int, args: dict):
+    """Execute a Bash call once and return (text, outcome).
+
+    The text is byte-identical to what this tool has always returned. The
+    outcome is the structured facts a local consumer needs — chiefly the exit
+    code — so nobody has to parse the text to learn whether it failed.
+
+    Both are produced together because the process must only run once: an
+    "outcome" callback that re-executed the command would double its side
+    effects.
+    """
+    cmd = args.get("command", "")
+    if not cmd:
+        return "ERROR: no command provided", {"status": "failed", "reason": "no_command"}
+    try:
+        proc = subprocess.run(
+            cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=bash_timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return (f"ERROR: command timed out after {bash_timeout}s",
+                {"status": "failed", "reason": "timeout"})
+    except Exception as e:
+        return f"ERROR: {e}", {"status": "failed", "reason": "exception"}
+    out = proc.stdout or ""
+    if proc.stderr:
+        out += f"\n[stderr]\n{proc.stderr}"
+    if proc.returncode != 0:
+        out += f"\n[exit {proc.returncode}]"
+    text = out[:output_cap] or "(no output)"
+    return text, {"status": "ok" if proc.returncode == 0 else "failed",
+                  "exit_code": proc.returncode}
+
+
+def _bash_tool(cwd: str, output_cap: int, bash_timeout: int) -> "Tool":
+    """The Bash tool: runs once and returns its own structured outcome."""
+    def execute(args: dict) -> ToolResult:
+        text, outcome = _run_bash(cwd, output_cap, bash_timeout, args)
+        return ToolResult(
+            text=text,
+            status=outcome["status"],
+            failure_kind=str(outcome.get("reason") or ""),
+            outcome=outcome,
+        )
+
+    return Tool(
+        schema=_tool_schema(
+            "Bash", "Run a shell command in the session workspace.",
+            {"command": {"type": "string"}}, ["command"],
+        ),
+        handler=lambda args: execute(args).text,
+        execute=execute,
+    )
+
+
+def _make_read(cwd: str, output_cap: int):
+    def execute(args: dict) -> ToolResult:
         try:
-            proc = subprocess.run(
-                cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=bash_timeout,
+            text = _resolve(cwd, args.get("file_path", "")).read_text()[:output_cap]
+            return ToolResult(text=text)
+        except Exception as e:
+            return ToolResult(
+                text=f"ERROR reading {args.get('file_path')}: {e}",
+                status="failed", failure_kind="read_error",
             )
-        except subprocess.TimeoutExpired:
-            return f"ERROR: command timed out after {bash_timeout}s"
-        except Exception as e:
-            return f"ERROR: {e}"
-        out = proc.stdout or ""
-        if proc.stderr:
-            out += f"\n[stderr]\n{proc.stderr}"
-        if proc.returncode != 0:
-            out += f"\n[exit {proc.returncode}]"
-        return out[:output_cap] or "(no output)"
-    return handler
+    return _tool_from_execute(execute)
 
 
-def _make_read(cwd: str, output_cap: int) -> Callable[[dict], str]:
-    def handler(args: dict) -> str:
-        try:
-            return _resolve(cwd, args.get("file_path", "")).read_text()[:output_cap]
-        except Exception as e:
-            return f"ERROR reading {args.get('file_path')}: {e}"
-    return handler
-
-
-def _make_write(cwd: str) -> Callable[[dict], str]:
-    def handler(args: dict) -> str:
+def _make_write(cwd: str):
+    def execute(args: dict) -> ToolResult:
         try:
             target = _resolve(cwd, args.get("file_path", ""))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(args.get("content", ""))
-            return f"Wrote {target}"
+            return ToolResult(text=f"Wrote {target}",
+                              outcome={"path": str(target), "bytes_written":
+                                       len(args.get("content", "") or "")})
         except Exception as e:
-            return f"ERROR writing {args.get('file_path')}: {e}"
-    return handler
+            return ToolResult(
+                text=f"ERROR writing {args.get('file_path')}: {e}",
+                status="failed", failure_kind="write_error",
+            )
+    return _tool_from_execute(execute)
 
 
-def _make_edit(cwd: str) -> Callable[[dict], str]:
-    def handler(args: dict) -> str:
+def _make_edit(cwd: str):
+    def execute(args: dict) -> ToolResult:
         try:
             target = _resolve(cwd, args.get("file_path", ""))
             text = target.read_text()
             old, new = args.get("old_string", ""), args.get("new_string", "")
             count = text.count(old)
             if not old or count == 0:
-                return f"ERROR: old_string not found in {target}"
+                # A match failure is a *structured* fact, not prose to re-read.
+                return ToolResult(
+                    text=f"ERROR: old_string not found in {target}",
+                    status="failed", failure_kind="no_match",
+                    outcome={"path": str(target), "matches": 0},
+                )
             if count > 1:
-                return f"ERROR: old_string is ambiguous ({count} matches) in {target}"
+                return ToolResult(
+                    text=f"ERROR: old_string is ambiguous ({count} matches) in {target}",
+                    status="failed", failure_kind="ambiguous_match",
+                    outcome={"path": str(target), "matches": count},
+                )
             target.write_text(text.replace(old, new, 1))
-            return f"Edited {target}"
+            return ToolResult(text=f"Edited {target}",
+                              outcome={"path": str(target), "matches": 1})
         except Exception as e:
-            return f"ERROR editing {args.get('file_path')}: {e}"
-    return handler
+            return ToolResult(
+                text=f"ERROR editing {args.get('file_path')}: {e}",
+                status="failed", failure_kind="edit_error",
+            )
+    return _tool_from_execute(execute)
 
 
-def _make_glob(cwd: str) -> Callable[[dict], str]:
-    def handler(args: dict) -> str:
+def _make_glob(cwd: str):
+    def execute(args: dict) -> ToolResult:
         pattern = args.get("pattern", "")
         base = _resolve(cwd, args.get("path", ".")) if args.get("path") else Path(cwd)
         try:
             matches = sorted(str(p) for p in base.glob(pattern))
         except Exception as e:
-            return f"ERROR in glob: {e}"
-        return "\n".join(matches[:200]) or "(no matches)"
-    return handler
+            return ToolResult(text=f"ERROR in glob: {e}",
+                              status="failed", failure_kind="glob_error")
+        return ToolResult(text="\n".join(matches[:200]) or "(no matches)",
+                          outcome={"matches": len(matches)})
+    return _tool_from_execute(execute)
 
 
-def _make_grep(cwd: str) -> Callable[[dict], str]:
-    def handler(args: dict) -> str:
+def _make_grep(cwd: str):
+    def execute(args: dict) -> ToolResult:
         pattern = args.get("pattern", "")
         base = _resolve(cwd, args.get("path", ".")) if args.get("path") else Path(cwd)
         try:
             rx = re.compile(pattern)
         except re.error as e:
-            return f"ERROR: bad regex: {e}"
+            return ToolResult(text=f"ERROR: bad regex: {e}",
+                              status="failed", failure_kind="bad_regex")
         hits: list[str] = []
         files = [base] if base.is_file() else base.rglob("*")
         for f in files:
@@ -137,11 +238,15 @@ def _make_grep(cwd: str) -> Callable[[dict], str]:
                     if rx.search(line):
                         hits.append(f"{f}:{i}:{line[:200]}")
                         if len(hits) >= 200:
-                            return "\n".join(hits) + "\n(truncated at 200)"
+                            return ToolResult(
+                                text="\n".join(hits) + "\n(truncated at 200)",
+                                outcome={"hits": len(hits), "truncated": True},
+                            )
             except Exception:
                 continue
-        return "\n".join(hits) or "(no matches)"
-    return handler
+        return ToolResult(text="\n".join(hits) or "(no matches)",
+                          outcome={"hits": len(hits), "truncated": False})
+    return _tool_from_execute(execute)
 
 
 def _make_failure_index(source) -> Callable[[dict], str]:
@@ -209,14 +314,16 @@ def build_tools(
     unchanged.
     """
     def t(name, desc, params, required, handler):
-        return Tool(schema=_tool_schema(name, desc, params, required), handler=handler)
+        # A factory may attach `execute` to the callable it returns; carry it
+        # onto the Tool so the dispatcher can use the richer entry point.
+        return Tool(
+            schema=_tool_schema(name, desc, params, required),
+            handler=handler,
+            execute=getattr(handler, "execute", None),
+        )
 
     tools = {
-        "Bash": t(
-            "Bash", "Run a shell command in the session workspace.",
-            {"command": {"type": "string"}}, ["command"],
-            _make_bash(workspace_path, output_cap, bash_timeout),
-        ),
+        "Bash": _bash_tool(workspace_path, output_cap, bash_timeout),
         "Read": t(
             "Read", "Read a text file from the local filesystem.",
             {"file_path": {"type": "string"}}, ["file_path"],

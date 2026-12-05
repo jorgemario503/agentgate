@@ -36,11 +36,21 @@ from core.sessions import SessionState, classify_session
 from core.providers import settings_for
 from core.reasoning import (
     build_request_kwargs,
-    classify_outcome,
+    classify_outcome as classify_reasoning_outcome,
     extract_reasoning_content,
     resolve as resolve_reasoning,
 )
-from core.tools.registry import Tool, build_tools
+from core.tools.registry import Tool, ToolResult, build_tools
+from core.tools.arguments import (
+    ExecutionLog,
+    ExecutionRecord,
+    RepeatTracker,
+    FailureSignature,
+    error_text,
+    operation_identity,
+    parse_arguments,
+    prepare_arguments,
+)
 from core.skills import (
     SkillSession, skills_context_from_config,
     is_skill_read_tool, record_activation_from_result,
@@ -94,6 +104,7 @@ DEFAULT_CONTEXT_WINDOW = _SETTINGS.context_window
 
 
 import re as _re
+
 
 
 def _extract_files(text: str) -> list[str]:
@@ -364,6 +375,10 @@ class DeepInfraAgentClient:
         self._ephemeral_context: Optional[str] = None
         self.on_compact = on_compact
         self._tool_pipeline = tool_pipeline
+        # F3: consecutive-equivalent-failure tracker.
+        self._repeat_tracker = RepeatTracker()
+        # F4: structured execution records, separate from messages.
+        self._executions = ExecutionLog()
         # Archival store for raw tool results, independent of the optional
         # compression pipeline. Set by the runner at construction; None here so
         # a directly-constructed client degrades to "no archival claim" rather
@@ -389,6 +404,14 @@ class DeepInfraAgentClient:
 
     async def query(self, prompt: str, ephemeral_context: Optional[str] = None,
                     explicit_skill_message: Optional[dict] = None) -> None:
+        # A new user turn gets a fresh retry budget. The F3 tracker is created
+        # once per client and reset only by a *success*, so a turn that ended at
+        # the limit left the counter sitting on it. The next turn then began
+        # already exhausted: its first failure tripped the guard and the model
+        # got no retry at all — for the rest of the session. The bound is meant
+        # to stop one turn spiralling, not to ration attempts across a
+        # conversation.
+        self._repeat_tracker = RepeatTracker()
         self.messages.append({"role": "user", "content": prompt})
         self._ephemeral_context = ephemeral_context
         # Explicit //skill body is a lower-trust user message (spec §5), added
@@ -842,7 +865,7 @@ class DeepInfraAgentClient:
                 state = self._reasoning_state()
                 if state.level != "off":
                     # Classify once; a rejection disables reasoning for this thread.
-                    state.state, state.detail = classify_outcome(
+                    state.state, state.detail = classify_reasoning_outcome(
                         request_failed=True, error_message=str(exc), reasoning_text="",
                     )
                     if state.state == "rejected":
@@ -935,7 +958,7 @@ class DeepInfraAgentClient:
         except (KeyError, IndexError):
             return
         text = extract_reasoning_content(message)
-        state.state, state.detail = classify_outcome(
+        state.state, state.detail = classify_reasoning_outcome(
             request_failed=False, error_message="", reasoning_text=text,
         )
         if text:
@@ -966,8 +989,17 @@ class DeepInfraAgentClient:
         budget = max(self.context_window - (self.max_tokens or 0) - HISTORY_RESERVE_TOKENS, (self.max_tokens or 0))
         return max(8_000, min(100_000, int(budget * TOKEN_CHAR_RATIO * 0.25)))
 
-    async def _run_handler(self, tool: Tool, args: dict) -> str:
-        return await asyncio.to_thread(tool.handler, args)
+    async def _run_handler(self, tool: Tool, args: dict) -> "ToolResult":
+        """Run a tool once and return its text plus structured outcome.
+
+        ``execute`` (when the tool provides it) performs the work and returns
+        both; there is no second call to learn the outcome. Falls back to the
+        plain handler for tools with no structured notion of success.
+        """
+        execute = getattr(tool, "execute", None)
+        if execute is not None:
+            return await asyncio.to_thread(execute, args)
+        return ToolResult(text=await asyncio.to_thread(tool.handler, args))
 
     def _auxiliary_budget(self):
         """Budget for the summary model, resolved through the same hierarchy.
@@ -1035,6 +1067,59 @@ class DeepInfraAgentClient:
             {"role": "system", "content": build_summary_prompt()},
             {"role": "user", "content": prefix + text},
         ]
+
+    def _record_execution(self, tool_call_id: str, tool: str,
+                          status: str, failure_kind: str,
+                          executed: bool = True) -> None:
+        """Record what this execution was, off the provider-facing message.
+
+        Kept separate from the ``tool`` message so the request body keeps the
+        exact shape the API expects — no extra keys, and therefore nothing to
+        strip before sending.
+        """
+        self._executions.record(ExecutionRecord(
+            tool_call_id=tool_call_id, tool=tool, status=status,
+            failure_kind=failure_kind, executed=executed,
+        ))
+
+    def _skip_remaining_calls(self, tool_calls, *, already_answered: str,
+                              name: str, count: int, kind: str) -> None:
+        """Answer the calls in this batch that will not run.
+
+        The provider requires exactly one ``tool`` message per ``tool_call`` in
+        the preceding assistant message. When the repeat guard ends the turn
+        part-way through a batch, the calls after it would otherwise have no
+        result, and the *next* request is rejected as malformed — turning a
+        bounded tool loop into a dead session.
+
+        These calls are recorded as skipped and are never executed, so a refused
+        loop still cannot produce a side effect. ``executed=False`` keeps that
+        distinction in the structured record even though the provider-facing
+        message looks like any other failure.
+        """
+        skipped = [
+            tc for tc in tool_calls
+            if tc["id"] != already_answered
+            and not any(m.get("tool_call_id") == tc["id"]
+                        for m in self.messages if m.get("role") == "tool")
+        ]
+        if not skipped:
+            return
+        reason = (
+            f"SKIPPED: tool loop stopped after '{name}' failed the same way "
+            f"{count} times in a row ({kind}). This call was not executed."
+        )
+        for tc in skipped:
+            self.messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": reason,
+            })
+            self._record_execution(
+                tc["id"], tc["function"]["name"], "skipped", "loop_stopped",
+                executed=False,
+            )
+
 
     def _preserve_tool_result(self, text: str, tool_name: str) -> str:
         """Store the raw tool output and return its artifact id ("" on failure).
@@ -1242,13 +1327,22 @@ class DeepInfraAgentClient:
                 yield ResultMessage(session_id=self.session_id, is_error=False)
                 return
             parsed_args: dict[str, dict] = {}
+            preparsed: dict[str, object] = {}
             sanitized_tool_calls = []
             for tc in tool_calls:
-                args = _safe_json_args(tc["function"].get("arguments"))
-                parsed_args[tc["id"]] = args
+                prepared = prepare_arguments(
+                    self.tools.get(tc["function"]["name"]),
+                    tc["function"].get("arguments"),
+                )
+                preparsed[tc["id"]] = prepared
+                parsed_args[tc["id"]] = prepared.args if prepared.ok else {}
+                # Archive the raw payload when parsing failed: a synthesised {}
+                # would erase what the model actually sent.
+                stored = (json.dumps(prepared.args) if prepared.ok
+                          else str(tc["function"].get("arguments") or ""))
                 sanitized_tool_calls.append({
                     **tc,
-                    "function": {**tc["function"], "arguments": json.dumps(args)},
+                    "function": {**tc["function"], "arguments": stored},
                 })
             self.messages.append({
                 "role": "assistant",
@@ -1260,16 +1354,45 @@ class DeepInfraAgentClient:
                 name = fn["name"]
                 args = parsed_args[tc["id"]]
                 tool = self.tools.get(name)
+                # F4: the execution's own result carries its status. `_res` is
+                # the ToolResult returned by the single invocation that did the
+                # work — not state on the shared Tool object, which went stale
+                # after a refusal and was clobbered by overlapping calls.
+                status = "failed"
+                failure_kind = ""
+                _res = None
                 if tool is None:
                     result_text = f"ERROR: unknown tool '{name}'"
+                    failure_kind = "unknown_tool"
+                elif not preparsed[tc["id"]].ok:
+                    # F1+F2: refused before the handler runs, so an invalid
+                    # operation cannot produce a side effect.
+                    result_text = error_text(name, preparsed[tc["id"]])
+                    failure_kind = preparsed[tc["id"]].failure.value
                 elif self.can_use_tool is not None:
                     decision = await self.can_use_tool(name, args)
                     if isinstance(decision, PermissionResultDeny):
                         result_text = f"DENIED: {decision.message}"
+                        failure_kind = "denied"
                     else:
-                        result_text = await self._run_handler(tool, args)
+                        _res = await self._run_handler(tool, args)
+                        result_text = _res.text
                 else:
-                    result_text = await self._run_handler(tool, args)
+                    _res = await self._run_handler(tool, args)
+                    result_text = _res.text
+
+                # Did a handler actually run? A refusal, an unknown tool and a
+                # permission denial all end the call without executing, and the
+                # repeat guard must treat them differently from a real operation
+                # that failed (see FailureSignature.build).
+                _executed = _res is not None
+                if not failure_kind and _res is not None:
+                    status = _res.status
+                    failure_kind = _res.failure_kind
+                elif not failure_kind:
+                    # No execution happened (unknown tool / refused / denied):
+                    # the classification above already ended the call.
+                    status = "failed"
 
                 # Preserve the ORIGINAL result before any lossy transformation.
                 #
@@ -1324,6 +1447,52 @@ class DeepInfraAgentClient:
                     "tool_call_id": tc["id"],
                     "content": result_text,
                 })
+                # F4: execution metadata is recorded in a SEPARATE execution
+                # record, never on the provider-facing message. The message
+                # keeps the exact shape the API expects, so nothing has to be
+                # stripped later.
+                self._record_execution(tc["id"], name, status, failure_kind,
+                                       executed=_executed)
+                # F3: bound repeated equivalent failures. Success resets the
+                # streak; a different failure is debugging, not a spiral.
+                if status == "ok":
+                    self._repeat_tracker.record_success()
+                elif self._repeat_tracker.record_failure(FailureSignature.build(
+                    name, failure_kind or "execution", args,
+                    refused=not _executed,
+                    parse_failure=(preparsed[tc["id"]].failure
+                                   if not preparsed[tc["id"]].ok else None),
+                )):
+                    # The remaining calls in this batch will never run, but the
+                    # assistant message already announced all of them. Every
+                    # tool_call needs a matching tool result or the next request
+                    # is malformed — the provider rejects the turn, and the
+                    # session is left unable to continue. Record them as skipped
+                    # WITHOUT executing: no side effect, valid history.
+                    self._skip_remaining_calls(
+                        tool_calls, already_answered=tc["id"], name=name,
+                        count=self._repeat_tracker.count,
+                        kind=failure_kind or "execution",
+                    )
+                    # Persist before ending the turn. Every other exit path in
+                    # this loop already saves (the completion-error path and the
+                    # no-tool-calls path); this one did not, so the skipped
+                    # results existed only in memory. A restart, or a fresh
+                    # client on the same session, then reopened a transcript
+                    # whose assistant message announced calls with no results —
+                    # the same malformed history the skip logic exists to
+                    # prevent, merely deferred to the next process.
+                    self.session_store.save(self.session_id, self.messages)
+                    yield ResultMessage(
+                        session_id=self.session_id, is_error=True,
+                        result=(
+                            f"Stopped: tool '{name}' failed the same way "
+                            f"{self._repeat_tracker.count} times in a row "
+                            f"({failure_kind or 'execution'}). Not repeating it. "
+                            f"Fix the arguments or choose another approach."
+                        ),
+                    )
+                    return
                 if _is_skill_read:
                     record_activation_from_result(
                         self._skill_session, self._skills_context.catalog,
