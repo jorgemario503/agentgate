@@ -180,3 +180,31 @@ enclose the whole run in a hard cumulative token budget. With `AGENTGATE_LIVE_TE
 unset (the default) they do not run and cost nothing. See
 [live-tests.md](live-tests.md) for the full operator guide (enabling, budget
 semantics, reading results).
+
+## Context Lifecycle Management (CLM) — Phase 1
+
+CLM Phase 1 (delivered; originally specified under `docs/spec/context-lifecycle-*`, now
+consolidated here) makes AgentGate own the inference **context lifecycle** independently of the
+model/provider. It establishes four separated lifecycles: complete recoverable **execution
+history**, bounded **active context**, **task state**, and **evidence artifacts**.
+
+Phase-1 guarantees, enforced by `core/context/*` and its tests:
+
+- **Budget enforcement:** no inference request is knowingly submitted above the resolved context
+  budget; missing configuration cannot silently enable unbounded growth (`core/context/budget.py`,
+  `limits.py`, `estimation.py`).
+- **History vs active context:** execution history stays recoverable after context reduction; the
+  request carries a bounded projection, not the raw archive (`core/context/projection.py`).
+- **Cross-turn/within-turn management:** context management operates within and across turns;
+  completed operations are never replayed (`projection.py`, `dedup.py`, `recall_exclusion.py`).
+- **Tool-call integrity:** tool-call/result relationships remain valid; malformed tool calls cannot
+  invoke handlers; oversized sessions recover without replaying completed side effects
+  (`core/context/tool_pipeline.py`, `tool_compression.py`, `dir_validation.py`).
+- **Observability + regression:** `core/context/*` plus `tests/` (~357 tests) cover the above.
+
+Module map: `budget`, `limits`, `estimation`, `projection`, `dedup`, `recall_exclusion`,
+`managed_guidance`, `repo_map`, `tool_pipeline`, `tool_compression`, `artifacts`, `cache_key`.
+
+**Out of scope / future direction:** the long-term objective — CLM as a fully provider-agnostic,
+shared capability beyond Phase 1 — is **unapproved future architectural direction**, not a
+committed obligation. Revisit via a new specification if pursued.

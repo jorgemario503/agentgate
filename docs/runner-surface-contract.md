@@ -105,6 +105,11 @@ module. It declares which producer contributes which context, and at what scope 
 or every turn). It is a runner dependency, not part of the handoff wire contract, and the
 orchestrator does not name it.
 
+The `core.handoff` contract layer (versioned JSON schemas in `core/handoff/schemas/`, validators,
+the request-only `milestone_submit` tool, and usage capture) and the ownership boundary with the
+separate `agentorchestrator` repository (which owns workspace lifecycle and the gate store) are
+described in [`../ARCHITECTURE.md` → "Spec-driven workflow contracts and ownership boundary"](../ARCHITECTURE.md#spec-driven-workflow-contracts-and-ownership-boundary).
+
 ### 3.2 Third-party dependencies the orchestrator inherits
 
 Installing `agentgaterunner` pulls these automatically — they are base dependencies, not extras:

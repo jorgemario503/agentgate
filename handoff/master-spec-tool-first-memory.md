@@ -15,7 +15,7 @@ Improve task accuracy and reduce repeated context. Let agents look up learned gu
 
 ## Deployment baseline
 
-The November 21 AgentDB 0.7.0 deployment assessment found four directory-tracking records, no curated observations or canonicals, and 596 outcomes. Treat those counts as a dated baseline. The reviewed AgentGate checkout requires AgentDB 0.8.0 or later. Before the pilot, record the installed version, effective capture settings, both legacy consolidation paths, and candidate traces.
+The November 21 AgentDB 0.7.0 deployment assessment found four directory-tracking records, no curated observations or canonicals, and 596 outcomes. Treat those counts as a dated baseline. The reviewed AgentGate checkout requires AgentDB 0.10.0 or later. Before the pilot, record the installed version, effective capture settings, both legacy consolidation paths, and candidate traces.
 
 A successful runner turn can be recorded as `task_complete`. Capture independent work-item outcomes separately. The automatic consolidation hook counts middleware events and can archive its sources. The AgentGate session-close synthesis flag controls a separate path. Keep pilot evidence outside both paths' candidate pools. [AgentGate dependency](https://github.com/jorgemario503/agentgate/blob/520202f4ac86943423da058fec40dc5e8a7eeea2/pyproject.toml#L43) · [Middleware event](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/src/agentdb/adapters/middleware.py#L169) · [Automatic consolidation](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/src/agentdb/interface/client.py#L676)
 
@@ -28,11 +28,11 @@ that changes about this plan:
 |---|---|
 | **Maintainer-managed guidance** — one short instruction for a specific decision, selected by a maintainer-configured record key | **Delivered** as infrastructure (#48, #49). Selected guidance is **inactive** — see below. |
 | Per-request withdrawal of a record | **Delivered** — a consequence of the `select_unique()` lookup, not a separate mechanism |
-| Recall exclusion for the guidance namespace | **Delivered**, DeepInfra-specific, independent of selected guidance |
+| Recall exclusion for the guidance namespace | **Delivered**, DeepInfra-specific, independent of selected guidance. Compaction summaries are excluded on all four runners — a different namespace with no such policy (see *What is actually active today*). |
 | **Learned-claim lifecycle** (Milestone 1 below) | **Deferred.** Implemented and archived at branch `learned-claims-v1` / tag `learned-claims-v1-archive` in agentdb. No consumer needs it yet. |
 | **Automated distillation** (Milestone 2) | **Deferred.** Promotion thresholds and shadow replay have no evidence to tune against. |
 | **Learned search tool** (Milestone 3) | **Deferred.** Requires a taxonomy decision and a consumer. |
-| **Session continuity** (Milestone 4) | **Carried forward** as its own slice; compaction persistence is the first step. |
+| **Session continuity** (Milestone 4) | **Part delivered** — compaction persistence, summary exclusion and exactly-once retained-handoff delivery shipped (#51, #52); the episodic-recall audit closed with no runtime change (#53). Recovery for a re-created session and `recall_session` remain deferred. See [`continuity-slice-spec.md`](continuity-slice-spec.md). |
 
 ### Why selected guidance is inactive
 
@@ -51,11 +51,23 @@ but inactive.
 
 ### What is actually active today
 
-* records under `memory/guidance/` never reach the model through generic recall
-  (DeepInfra only; the exclusion is a public `AgentDBMiddleware(exclude_key_prefixes=)`
-  option, and the other open-model runners do not pass it);
+* records under `memory/guidance/` never reach the model through generic recall —
+  **DeepInfra only**; Local, Fireworks and Claude pass `include_guidance=False`. The
+  exclusion is the public `AgentDBMiddleware(exclude_key_prefixes=)` option;
+* records under `memory/compaction/summary/` never reach the model through generic
+  recall on **all four runners** (DeepInfra, Local, Fireworks, Claude). A handover note
+  belongs to the session that wrote it, and this namespace carries no guidance policy,
+  so every runner that injects generic recall excludes it;
 * a withdrawn guidance record stops resolving on the next request;
+* the legacy compaction callbacks persist the summary and retain it in the
+  compacted transcript (#51). DeepInfra’s normal budgeted path now projects
+  a bounded provider request from an append-only transcript (CLM M1, #56);
+* if the transcript already contains a legacy handoff, the resume digest
+  omits its duplicate (#52);
 * the repo map injects at session start or resume, unchanged.
+
+Maintainer-managed guidance remains **available but inactive** until a host supplies a
+verified work item (see *Why selected guidance is inactive*).
 
 ## Milestone 1 — AgentDB claim lifecycle (deferred, see scope decision)
 
@@ -92,13 +104,92 @@ Record which revisions the agent saw, which checks it performed, and what verifi
 
 Bound how long full tool results are replayed. Preserve valid assistant/tool message pairs when pruning. Test that withdrawn or out-of-scope claim text stops replaying after a scope change or correction.
 
-## Milestone 4 — Episodic recall and summary recovery (carried forward)
+## Milestone 4 — Episodic recall and summary recovery (part delivered, remainder deferred)
 
-Fix summary persistence independently on DeepInfra, Fireworks, and Local. Their compaction callbacks call the removed `checkpoint()` before `write_compaction_summary()`, which can skip the AgentDB write. Test the real callback path against an API without `checkpoint()`. [AgentGate callback](https://github.com/jorgemario503/agentgate/blob/520202f4ac86943423da058fec40dc5e8a7eeea2/runners/deepinfra.py#L961) · [AgentDB changelog](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/CHANGELOG.md#L24)
+**Delivered** — [`continuity-slice-spec.md`](continuity-slice-spec.md) is the design of record:
 
-Make compaction handoffs idempotent by logical session and covered history range. Make recovery state durable before dropping the covered history. On resume, look up the handoff by exact logical session. If equivalent state is already loaded, skip the duplicate. Otherwise supply one brief block covering the objective, decisions, open work, and next step.
+* **Legacy compaction persistence** (#51). Removing the obsolete `checkpoint()`
+  call restored summary writes on DeepInfra, Fireworks, and Local. Tests verified
+  that compaction kept the summary in the transcript and persisted it in AgentDB.
+  Under CLM M1 (#56), DeepInfra’s normal budgeted path projects a bounded request
+  from an append-only transcript and skips the legacy compaction callback.
+* **Summary exclusion from generic recall** (#51) on all four runners.
+* **Retained-handoff deduplication** (#52). The resume digest avoids replaying
+  a legacy handoff that is already in the transcript.
+* **Episodic-recall audit** (#53, pre-CLM baseline). Response capture was disabled
+  in the audited deployment. The capture-enabled fixture showed duplication,
+  but AgentDB 0.10.0 response records carry no stable link to their transcript
+  entries. Any future audit must measure coverage in the actual provider request
+  after projection.
 
-Pilot a read-only `recall_session(query)` tool for retained details from the authorized current session. Return bounded excerpts with references. Filter automatic raw episodic replay and similarity-selected resume summaries before they consume selection budget. Use representative retained history for evaluation. Test duplicate episodes, intact history, missing history, unrelated summary hits, and reused thread IDs. Keep a rollback flag. Verify Claude's tool and native resume behavior separately before extending the rollout.
+**Still deferred**, each with its reopening condition in the continuity slice:
+
+* **Recovering a missing handoff for the same logical session** — needs a trusted
+  logical-session identity from host state. Similar wording is insufficient; a thread id
+  is an address, not a session.
+* **Bounded handoff when state is missing** (criterion 2).
+* **Further replay reduction** (criterion 4).
+* **`recall_session`** — no evidence yet that older detail is needed beyond the handoff.
+* **Automated learning** (Milestones 1–3 above).
+
+**What the deferred work needs, before it is picked up.**
+
+Handoff *recovery* turns on one missing piece: a trusted logical-session identity, written
+when state was persisted and matched exactly on resume. Without it a lookup can only
+compare wording, and two sessions can produce summaries that read alike while describing
+different work. A thread id cannot serve — it is a conversation address, permanent on
+Telegram and WhatsApp, so one address routinely hosts many logical sessions.
+
+`recall_session` stays unjustified: neither the episodic-recall audit nor the resume
+fixtures produced evidence that older detail is needed beyond the handoff. It should be
+specified only against such evidence, with duplicate-episode, intact-history,
+missing-history, unrelated-summary and reused-thread-id cases, plus a rollback flag and
+separate verification of Claude's tool and native resume behaviour.
+
+## Neutral asset API — prerequisite for adoption
+
+AgentDB is developing a neutral, mechanism-only asset API as `db.assets` on the
+**candidate branch `feat/neutral-asset-api`**: `put`, `get`, `find`, `relate`,
+`related`, `expire`, `rank_by`. It adds no schema and delegates to the same store
+and permission router the richer client uses. This is a *candidate*, not a released
+version: AgentGate's declared dependency (AgentDB 0.10.0 and later) does not contain
+it.
+
+**The governing principle is unchanged: AgentDB authorizes reads, and AgentGate
+chooses what authorized context reaches the model.** The neutral API supplies the
+mechanism; it must not become a path around access control.
+
+**Prerequisite — read authorization across the asset read methods (agentdb PR #25).**
+PR #25 targets the candidate branch, not `main` and not a released version. The
+reviewed revision had two gaps:
+
+* `find()` filtered by author and never applied the read policy, so under a
+  deny-by-default policy an agent could write a record it was forbidden to read and
+  read it back through `find()`, while `get()` denied the same key;
+* `get()`, `find()` and `related()` disagreed about relation endpoints, and the
+  endpoint check consulted the key policy rather than the record-level rule, so a
+  derived canonical with an unreadable source could still leak through a relation.
+
+PR #25 applies the full record-level read rule to every endpoint, before any result
+limit, and leaves `select_unique()` unchanged.
+
+**AgentGate adoption requires the corrected API in the version AgentGate actually
+uses.** Merging #25 into the candidate branch is necessary but not sufficient: the fix
+must reach the artifact AgentGate installs — a released AgentDB version (or an
+explicitly pinned commit) whose `db.assets` carries the corrected read path. A
+candidate-branch merge alone changes nothing for AgentGate, which resolves AgentDB
+through its dependency declaration.
+
+Until that condition is met, `db.assets.find()` is not a safe read path for a
+policy-scoped deployment and AgentGate must not use it to assemble authorized context.
+Even then, adoption is a separate decision that needs a consumer from the milestone
+work below.
+
+**Known limit carried forward.** `find()`'s `agent_id` is both the caller identity and
+the author filter, so a permitted caller cannot *list* another author's records though
+it can `get()` them by key. This is deferred until a consumer needs cross-author
+listing; it would then need a distinct caller-identity argument — an API change, not
+a documentation fix.
 
 ## AgentGate decision record
 
