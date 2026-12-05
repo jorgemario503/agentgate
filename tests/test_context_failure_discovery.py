@@ -232,3 +232,195 @@ class TestDigestContent:
         assert "status=" in content
         assert "ref=clm:" in content
         assert "ref=clm:" in content
+
+
+# ---------------------------------------------------------------------------
+# Structured execution evidence for `failure_index`
+# ---------------------------------------------------------------------------
+#
+# The classifier used to read only the tool result *text*. Two consequences,
+# both reproduced before this change:
+#   - a Bash call that exited 0 but quoted an error in its output was reported
+#     to the model as an unresolved failure;
+#   - a real failure whose text carried no marker was invisible.
+#
+# These tests drive the `failure_index` handler the model actually calls, not a
+# helper, so the assertion is about what the model is told.
+
+from core.tools.arguments import ExecutionLog, ExecutionRecord
+from core.tools.registry import _make_failure_index
+
+
+def _call(call_id, name, args):
+    return {"role": "assistant", "content": None,
+             "tool_calls": [{"id": call_id, "type": "function",
+                             "function": {"name": name,
+                                          "arguments": json.dumps(args)}}]}
+
+
+def _result(call_id, text):
+    return {"role": "tool", "tool_call_id": call_id, "content": text}
+
+
+def _log(*records):
+    log = ExecutionLog()
+    for rec in records:
+        log.record(rec)
+    return log
+
+
+def _failure_index(archive, executions=None) -> str:
+    """What `failure_index` returns for this archive, as the model sees it."""
+    records = build_failure_records(
+        archive, session_id="s", workspace_id="w", executions=executions,
+    )
+    return _make_failure_index(lambda: FailureIndex(records))({"query": "", "limit": 5})
+
+
+class TestStructuredEvidenceOverridesText:
+    def test_a_passing_command_quoting_an_error_is_not_a_failure(self):
+        """Bash exited 0; the error text belongs to a fixture it printed."""
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "run the tests"},
+            _call("c1", "Bash", {"command": "pytest tests/"}),
+            _result("c1", "1 passed\n[fixture] error: expected 2 got 3"),
+        ]
+        # Legacy text classification calls this a failure...
+        assert "recorded failure" in _failure_index(archive)
+        # ...but the execution record knows the command succeeded.
+        out = _failure_index(archive, _log(ExecutionRecord("c1", "Bash", "ok")))
+        assert "No consolidated failures" in out
+
+    def test_a_real_failure_with_marker_free_output_is_reported(self):
+        """Edit returned failure_kind=no_match, but said so in plain words."""
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "apply the edit"},
+            _call("c1", "Edit", {"file_path": "a.py",
+                                 "old_string": "x", "new_string": "y"}),
+            _result("c1", "Could not apply the change."),
+        ]
+        # Legacy text classification cannot see it...
+        assert "No consolidated failures" in _failure_index(archive)
+        # ...the structured record can.
+        out = _failure_index(archive, _log(
+            ExecutionRecord("c1", "Edit", "failed", failure_kind="no_match")))
+        assert "recorded failure" in out
+        assert "no_match" not in out, "failure_index reports the reason, not the kind"
+
+    def test_removing_the_records_restores_legacy_classification(self):
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "run"},
+            _call("c1", "Bash", {"command": "pytest"}),
+            _result("c1", "1 passed\nerror: expected 2"),
+        ]
+        suppressed = _failure_index(archive, _log(ExecutionRecord("c1", "Bash", "ok")))
+        legacy_none = _failure_index(archive, None)
+        legacy_empty = _failure_index(archive, ExecutionLog())
+        assert "No consolidated failures" in suppressed
+        assert "recorded failure" in legacy_none
+        assert legacy_none == legacy_empty, (
+            "an empty log must behave exactly like no log at all"
+        )
+
+    def test_a_handler_that_only_returns_text_still_uses_the_text_scan(self):
+        """No record written -> the pre-existing behaviour, unchanged."""
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "edit"},
+            _call("c1", "Edit", {"file_path": "a.py"}),
+            _result("c1", "ERROR: old_string not found"),
+        ]
+        out = _failure_index(archive, ExecutionLog())
+        assert "recorded failure" in out
+
+
+class TestSkippedAndOrderingCannotClearAFailure:
+    CMD = {"command": "migrate --step 1"}
+
+    def _failed_then(self, second_id, second_text):
+        return [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "go"},
+            _call("c1", "Bash", self.CMD),
+            _result("c1", "Traceback: boom"),
+            _call(second_id, "Bash", self.CMD),
+            _result(second_id, second_text),
+        ]
+
+    def test_a_skipped_retry_does_not_resolve_the_failure(self):
+        """Skipped is neither a failure nor a success.
+
+        The skip notice contains no failure marker, so a text scan reads it as
+        a success and clears the real failure behind it.
+        """
+        archive = self._failed_then("c2", "SKIPPED: tool loop stopped")
+        log = _log(
+            ExecutionRecord("c1", "Bash", "failed", failure_kind="execution"),
+            ExecutionRecord("c2", "Bash", "skipped", failure_kind="loop_stopped",
+                            executed=False),
+        )
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=log)
+        assert records, "the real failure must still be indexed"
+        assert all(not r.resolved for r in records)
+
+    def test_an_earlier_success_does_not_resolve_a_later_failure(self):
+        """Only a success that happened *later* can resolve a failure."""
+        archive = self._failed_then("c2", "Traceback: boom")
+        # c1 succeeded, c2 failed — the success is before the failure.
+        archive[3] = _result("c1", "ok, clean output")
+        log = _log(ExecutionRecord("c1", "Bash", "ok"),
+                   ExecutionRecord("c2", "Bash", "failed"))
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=log)
+        assert records
+        assert all(not r.resolved for r in records), (
+            "a success that preceded the failure must not clear it"
+        )
+
+    def test_a_later_success_does_resolve_an_earlier_failure(self):
+        archive = self._failed_then("c2", "ok, clean output")
+        log = _log(ExecutionRecord("c1", "Bash", "failed"),
+                   ExecutionRecord("c2", "Bash", "ok"))
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=log)
+        assert records
+        assert records[0].resolved is True
+
+
+class TestExecutionLogLookup:
+    """The bounded lookup: unambiguous, describing a real outcome, or nothing."""
+
+    def test_unknown_id_returns_no_answer(self):
+        assert ExecutionLog().outcome_kind("nope") is None
+
+    def test_a_verdict_is_returned(self):
+        log = _log(ExecutionRecord("c1", "Bash", "ok"),
+                   ExecutionRecord("c2", "Bash", "failed"))
+        assert log.outcome_kind("c1") == "ok"
+        assert log.outcome_kind("c2") == "failed"
+
+    def test_a_skipped_call_is_reported_as_skipped_not_unknown(self):
+        log = _log(ExecutionRecord("c1", "Bash", "skipped", executed=False))
+        assert log.outcome_kind("c1") == "skipped"
+        # The boolean form cannot express this, so it declines.
+        assert log.outcome_for("c1") is None
+
+    def test_duplicate_ids_are_ambiguous_and_decline(self):
+        log = _log(ExecutionRecord("c1", "Bash", "ok"),
+                   ExecutionRecord("c1", "Bash", "failed"))
+        assert log.outcome_kind("c1") is None
+
+    def test_a_status_that_is_not_a_verdict_declines(self):
+        log = _log(ExecutionRecord("c1", "Bash", "interrupted"))
+        assert log.outcome_kind("c1") is None
+
+    def test_the_lookup_is_bounded_with_the_log(self):
+        log = ExecutionLog(limit=2)
+        for i in range(5):
+            log.record(ExecutionRecord(f"c{i}", "Bash", "ok"))
+        assert log.outcome_kind("c0") is None, "evicted record must not answer"
+        assert log.outcome_kind("c4") == "ok"

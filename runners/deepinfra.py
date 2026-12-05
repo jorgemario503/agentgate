@@ -1851,6 +1851,13 @@ class DeepInfraRunner:
                 holder_client.messages,
                 session_id=thread_id,
                 workspace_id=workspace_path,
+                # Structured outcomes from this client's executions, keyed by the
+                # same tool_call_id the archive uses. When a record is present,
+                # unambiguous and describes a real outcome, it decides; otherwise
+                # classification falls back to the text scan exactly as before.
+                # In-memory only — after a restart the log is empty and the
+                # fallback applies, which is the pre-existing behaviour.
+                executions=getattr(holder_client, "_executions", None),
             )
             return FailureIndex(records)
 

@@ -1027,6 +1027,7 @@ def build_failure_records(
     session_id: str,
     workspace_id: str,
     limit: int = FailureIndex.MAX_RECORDS,
+    executions=None,
 ) -> list[FailureRecord]:
     """Extract failure records from an archive, resolving their outcomes.
 
@@ -1034,6 +1035,13 @@ def build_failure_records(
     objective succeeded. This is a conservative rule: it can only ever mark a
     failure as resolved when a later identical attempt worked, so it never
     hides a failure that is still open.
+
+    ``executions`` is an optional :class:`core.tools.arguments.ExecutionLog`.
+    When it can answer for a tool result unambiguously (see
+    ``ExecutionLog.outcome_for``), its structured verdict is used instead of
+    reading the result text. Otherwise classification falls back to the text
+    markers, exactly as before — so an archive with no records, or a handler
+    that only returns text, behaves identically to today.
     """
     objectives: dict[str, tuple[str, str, int]] = {}
     for index, message in enumerate(messages):
@@ -1050,33 +1058,57 @@ def build_failure_records(
                 index,
             )
 
-    successes: set[tuple[str, str]] = set()
-    pending: list[FailureRecord] = []
+    # Position of each success, per (tool, objective). A success resolves only
+    # failures that appeared BEFORE it; an earlier success says nothing about a
+    # later failure. This used to be a bare set, so a success at index 3 cleared
+    # a failure at index 9 — marking an open failure resolved, which is the one
+    # thing this rule promises never to do.
+    successes: dict[tuple[str, str], list[int]] = {}
+    pending: list[tuple[int, FailureRecord]] = []
     for index, message in enumerate(messages):
         if message.get("role") != "tool":
             continue
         call_id = str(message.get("tool_call_id") or "")
         tool, objective, _ = objectives.get(call_id, ("tool", "", -1))
-        if _is_failure_result(message):
-            # ``resolved`` is decided AFTER the scan (see below): a later
-            # identical attempt that succeeded clears it. Evaluating it here
-            # would only ever see successes that came *before* the failure.
-            pending.append(FailureRecord(
+        failed = _result_failed(message, executions)
+        if failed:
+            pending.append((index, FailureRecord(
                 reference=archive_ref(session_id, workspace_id, index),
                 tool=tool,
                 objective=objective,
                 reason=_failure_reason(message),
                 resolved=False,
-            ))
-        else:
-            successes.add((tool, objective))
+            )))
+        elif failed is False:
+            successes.setdefault((tool, objective), []).append(index)
 
     records: list[FailureRecord] = []
-    for record in pending:
-        record.resolved = (record.tool, record.objective) in successes
+    for index, record in pending:
+        later = successes.get((record.tool, record.objective), ())
+        record.resolved = any(success_index > index for success_index in later)
         records.append(record)
 
     return records[-limit:]
+
+
+def _result_failed(message: dict, executions=None) -> Optional[bool]:
+    """Did this tool result fail? ``None`` when it counts as neither.
+
+    Structured evidence wins when available; the text scan is the fallback. A
+    skipped call yields ``None`` from the log, so it counts as neither a failure
+    nor a success — it must not resolve an earlier failure. The fallback is
+    *not* consulted for a skipped call: the skip text ("SKIPPED: …") contains no
+    failure marker, so the text scan would read it as a success.
+    """
+    if executions is not None:
+        kind = executions.outcome_kind(str(message.get("tool_call_id") or ""))
+        if kind == "failed":
+            return True
+        if kind == "ok":
+            return False
+        if kind == "skipped":
+            return None
+    return _is_failure_result(message)
 
 
 # ---------------------------------------------------------------------------

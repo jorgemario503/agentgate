@@ -112,8 +112,9 @@ an observer would be recording a per-session guess.
 
 ## 7. Decision — one consumer needs this now: `failure_index`
 
-**Status:** proposed, not implemented. This section is the finding; no runtime
-change accompanies it.
+**Status:** **implemented on DeepInfra** (this section updated from proposal to
+record of what shipped). The proposal below is kept, with a *What shipped*
+section at the end recording the three places the implementation differs from it.
 
 Section 6 named "outcome persistence" as the blocking prerequisite for a
 passive AgentDB observer. This section records a *different* consumer, found by
@@ -132,10 +133,10 @@ The same classification feeds three other decisions:
 
 | Consumer | Site | Decision it changes |
 |---|---|---|
-| `failure_index` tool | `projection.py:1060` | whether a failure is reported to the model at all |
+| `failure_index` tool | `projection.py:1073` | whether a failure is reported to the model at all |
 | Unresolved-failure protection | `projection.py:322` | whether a tool result is protected from reduction |
 | Checkpoint failure digest | `projection.py:699` | which failures survive into the digest |
-| `PreparedArchive.failure_flags` | `projection.py:1235` | per-message failure flag used across reduction levels |
+| `PreparedArchive.failure_flags` | `projection.py:1267` | per-message failure flag used across reduction levels |
 
 **Who consumes it:** the model, within the same turn, through `failure_index`;
 and the reduction machinery, when deciding what it may not discard.
@@ -266,3 +267,98 @@ not change the provider message shape. Managed guidance, learned search,
 automated distillation and same-session recovery keep their existing reopening
 conditions (`handoff/master-spec-tool-first-memory.md`,
 `handoff/continuity-slice-spec.md`).
+
+---
+
+## 8. What shipped — structured evidence for `failure_index`
+
+**Runtime change, DeepInfra only.** Three places where the implementation
+differs from the proposal in §7, each for a reason found while implementing.
+
+### 8.1 A lookup on the bounded log, not a dict
+
+`ExecutionLog.outcome_kind(tool_call_id)` (`core/tools/arguments.py`) returns
+`"ok"`, `"failed"`, `"skipped"`, or `None`. `outcome_for()` is the boolean form.
+
+It answers only when the record can be **matched unambiguously** and **actually
+describes an outcome**. It declines (`None`) when:
+
+* no record exists for the id — a text-only handler, an archive from a previous
+  process, or a record the bounded log has already evicted;
+* **more than one** record shares the id — guessing is worse than declining;
+* the status is not a real verdict (only `"ok"` / `"failed"` answer).
+
+The bound is the log's own: eviction is a decline, not a wrong answer.
+
+### 8.2 Skipped is a third answer, not a missing one
+
+The proposal said a skipped call yields "neither a failure nor a success" and
+let it fall through to `None`. **That was wrong in practice.** `None` means
+"no structured answer", so the caller falls back to the text scan — and the
+skip notice (`"SKIPPED: tool loop stopped"`) contains no failure marker, so the
+text scan reads it as a *success* and clears the real failure behind it.
+Reproduced before the fix: a skipped retry marked an open failure
+`resolved=True`.
+
+`outcome_kind` therefore returns `"skipped"` explicitly, and `_result_failed`
+treats it as neither — **without** consulting the fallback. Skipped is known
+not to count, which is different from unknown.
+
+### 8.3 A success resolves only a *later* failure
+
+The proposal assumed this already held. It did not. `successes` was a
+`set[tuple[str, str]]`, so `resolved` was pure membership: a success at index 3
+cleared a failure at index 9. Only the failure-then-success order was tested.
+
+This is a **pre-existing bug on `origin/main`**, independent of structured
+evidence, and it contradicts the docstring's own promise ("it never hides a
+failure that is still open"). Successes are now recorded with their index and a
+failure is resolved only by a success at a strictly greater index.
+
+### 8.4 What changed, precisely
+
+| File | Change |
+|---|---|
+| `core/tools/arguments.py` | `ExecutionLog.outcome_kind` / `outcome_for` (added) |
+| `core/context/projection.py` | `build_failure_records(..., executions=None)`; `_result_failed` helper; success positions instead of a set |
+| `runners/deepinfra.py` | `_failure_index_source` passes `holder_client._executions` |
+| `tests/test_context_failure_discovery.py` | 13 tests, driven through the real `failure_index` handler |
+
+**Not changed:** `protected_indices` (`projection.py:322`), the checkpoint
+digest (`:699`), and `PreparedArchive.failure_flags` (`:1267`) keep the text
+classifier. The runtime change is confined to the `failure_index` path, so
+context-reduction behaviour is untouched. Provider message shape, history
+format, and the AgentDB integration are also unchanged — an empty or absent log
+behaves exactly like `origin/main`.
+
+### 8.5 Verification
+
+Driven through `_make_failure_index` — the handler the model actually calls:
+
+| Case | Legacy text | With structured records |
+|---|---|---|
+| Bash exit 0, output quotes an error | reported as failure | **omitted** |
+| Edit `no_match`, marker-free text | invisible | **reported** |
+| Skipped retry after a real failure | failure cleared | **failure kept** |
+| Success *before* a failure | failure cleared | **failure kept** |
+| Success *after* a failure | failure resolved | failure resolved |
+| No records / empty log | text scan | **identical to legacy** |
+
+Fail-first confirmed: the 13 new tests fail against unmodified `origin/main`
+(the `executions` parameter does not exist), and the two behavioural gaps were
+reproduced directly against the legacy function — skipped-retry and
+earlier-success both returned `resolved=True` where `False` is correct.
+
+Suite: 1553 passed, 3 skipped (was 1540; +13 are these tests).
+
+### 8.6 Still deferred, unchanged
+
+`files_written=[]` remains missing evidence and prose-extracted paths remain
+*mentions* (§3). Those feed `record_turn_context`, whose consumer is the
+deferred AgentDB integration. `ExecutionLog` is still not persisted; after a
+restart `failure_index` degrades to text classification, which is the accepted
+behaviour in §7. Reopening condition for making it durable: a consumer that
+must answer "did this fail" for a session it did not observe.
+
+Local and Fireworks need the same one-line wiring if `failure_index` is enabled
+there; neither builds a `failure_index` tool today.
