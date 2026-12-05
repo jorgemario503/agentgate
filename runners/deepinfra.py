@@ -703,6 +703,15 @@ class DeepInfraAgentClient:
         Returns None only when no summary model is configured (the path is then
         unreachable). An unresolvable summary model raises: an unknown limit on
         an auxiliary request is the same class of defect as on the primary one.
+
+        **Operator overrides are not inherited.** ``DEEPINFRA_CONTEXT_WINDOW`` /
+        ``CONTEXT_WINDOW`` are set for the *primary* model. Applying them to a
+        smaller summary model would inflate its window — a 1,000,000 override
+        aimed at a 1M primary would silently tell the budget that a 32,768
+        summariser can take 1M units, reintroducing exactly the overflow this
+        method exists to prevent. The summary model therefore resolves from
+        verified catalog metadata and maintained capability definitions only,
+        never from the primary's configuration.
         """
         if not SUMMARY_MODEL_ID:
             return None
@@ -710,10 +719,11 @@ class DeepInfraAgentClient:
         if cached is not None:
             return cached
         from core.context.budget import ContextBudget
+        from core.context.limits import resolve_context_limit
 
-        self._aux_budget = ContextBudget.for_model(
-            SUMMARY_MODEL_ID,
-            provider="deepinfra",
+        limit = resolve_context_limit(SUMMARY_MODEL_ID, provider="deepinfra")
+        self._aux_budget = ContextBudget(
+            limit=limit,
             reserved_output=SUMMARY_MAX_TOKENS or 2_048,
         )
         return self._aux_budget

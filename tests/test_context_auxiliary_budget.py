@@ -192,3 +192,54 @@ class TestLegacyCompactionCannotBecomeReachable:
 
         source = inspect.getsource(di.DeepInfraRunner._get_or_create_client)
         assert "client._budget = " in source
+
+
+class TestOverridesDoNotLeakToTheSummaryModel:
+    """An override aimed at the primary window must not inflate the summariser."""
+
+    def test_a_large_primary_override_does_not_enlarge_the_summary_model(
+        self, aux_client, monkeypatch
+    ):
+        # An operator sets a 1M window for the primary model.
+        monkeypatch.setenv("DEEPINFRA_CONTEXT_WINDOW", "1000000")
+        client = aux_client(summary_model=SMALL_WINDOW_MODEL)
+        budget = client._auxiliary_budget()
+        assert budget.limit.tokens == 32_768, (
+            "the primary's override leaked onto the summary model: "
+            f"{budget.limit.describe}"
+        )
+        assert budget.limit.source.value == "catalog"
+
+    def test_the_auxiliary_request_still_fits_under_a_primary_override(
+        self, aux_client, monkeypatch
+    ):
+        monkeypatch.setenv("DEEPINFRA_CONTEXT_WINDOW", "1000000")
+        client = aux_client(summary_model=SMALL_WINDOW_MODEL)
+        import asyncio
+        asyncio.run(client._summarize_tool_result("z" * 40_000, "Bash"))
+
+        budget = client._auxiliary_budget()
+        for call in client.provider.calls:
+            measured = budget.measure(call["messages"])
+            assert measured.permitted, (
+                f"aux request exceeded the summary model under a primary override: "
+                f"{measured.estimated_input:,} > {measured.usable:,}"
+            )
+
+    def test_the_primary_still_honours_its_own_override(self, monkeypatch):
+        """The override must still work where it was aimed: the primary model.
+
+        Resolved through the provider settings object, which is where an
+        operator's variable actually lands; ``resolve_context_limit`` called
+        bare would only consult the catalog.
+        """
+        from core.context.limits import resolve_from_settings
+        from core.providers import settings_for
+
+        monkeypatch.setenv("DEEPINFRA_CONTEXT_WINDOW", "1000000")
+        primary = resolve_from_settings(
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            settings=settings_for("deepinfra"),
+        )
+        assert primary.tokens == 1_000_000
+        assert primary.source.value == "provider_config"

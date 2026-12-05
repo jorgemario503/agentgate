@@ -99,9 +99,10 @@ class ProjectionPolicy:
     #: Maximum characters of one carried mandate shown in the checkpoint. The
     #: entry is never dropped, only abbreviated; the archive holds the full text.
     mandate_preview_chars: int = 400
-    #: How many carried mandates appear inline in the checkpoint digest. All of
-    #: them are referenced in the returned index; this bounds only the inline
-    #: text so the checkpoint does not grow with the archive.
+    #: Retained for backward compatibility of the policy object. Mandates are
+    #: no longer capped inline: every applicable constraint is preserved and the
+    #: budget gate rejects the request if the set cannot fit. A fixed inline
+    #: count would reintroduce the silent-omission defect it was meant to fix.
     mandate_digest_entries: int = 20
     #: How many consolidated failures appear inline in the checkpoint digest.
     #: The rest stay reachable through the failure index, so this bounds the
@@ -592,20 +593,29 @@ def _consolidate(
     mandate_index = [line.split("]", 1)[0].lstrip("- [").strip() for line in mandates]
     mandate_block = ""
     if mandates:
-        shown = mandates[-policy.mandate_digest_entries:]
+        # Every mandate goes into the outgoing context. There is no inline cap.
+        #
+        # An earlier version kept the newest 20 inline and referred the rest to
+        # an index. That satisfied durability and discoverability but NOT the
+        # mandatory-preservation invariant: an applicable constraint the model
+        # was never told about is not a constraint the model can honour, and a
+        # model cannot be relied on to search for a rule it does not know
+        # exists. Ordering does not help either — dropping the OLDEST is wrong
+        # precisely because old constraints are the ones most likely to be
+        # long-standing policy.
+        #
+        # So preservation is total and the budget gate absorbs the cost: if the
+        # full mandatory set cannot fit, `smallest_fitting_level` returns None
+        # and the request is refused rather than silently narrowed. Bounded
+        # context therefore means "bounded permitted requests", not "every
+        # possible history is permitted".
+        shown = mandates
         total = len(mandates)
-        header = (
+        mandate_block = (
             "\nCarried forward from consolidated turns"
-            f" ({total} message(s); each tagged with its archive reference"
+            f" ({total} message(s); each tagged with its archive reference):\n"
+            + "\n".join(shown)
         )
-        if total > len(shown):
-            header += (
-                f"; showing the most recent {len(shown)} inline. "
-                f"{total - len(shown)} earlier message(s) are indexed and retrievable "
-                "via `failure_index`/archive references — query them rather than "
-                "assuming they did not exist"
-            )
-        mandate_block = header + "):\n" + "\n".join(shown)
 
     # Provenance-bearing protected messages (failures, decisions, edits) stay
     # as messages: their shape matters to the model.

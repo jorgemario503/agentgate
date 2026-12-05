@@ -50,17 +50,44 @@ def archive_with_failures(count: int, *, total_turns: int | None = None) -> list
 
 
 class TestDigestIsBounded:
-    def test_the_digest_does_not_grow_with_the_archive(self):
-        sizes = []
+    def test_the_failure_digest_does_not_grow_with_the_archive(self):
+        """The FAILURE digest is bounded; the mandate block is not (deliberately).
+
+        Mandates are preserved in full because an applicable constraint the
+        model never sees cannot be honoured — that is the mandatory-preservation
+        invariant, and it outranks a constant checkpoint size. Failures are
+        different: they are supporting history that on-demand retrieval serves
+        well, so their digest stays fixed.
+        """
+        failure_lines = []
         for count in (50, 200, 800):
             projection = project(
                 archive_with_failures(count), level=ReductionLevel.CONSOLIDATE,
                 policy=ProjectionPolicy(consolidation_window_turns=5),
                 session_id="s", workspace_id="w",
             )
-            sizes.append(len(projection.messages[0]["content"]))
-        # Bounded: the checkpoint must not scale with the number of failures.
-        assert max(sizes) - min(sizes) < 2000, sizes
+            content = projection.messages[0]["content"]
+            failure_lines.append(sum(1 for line in content.splitlines()
+                                     if "status=failed" in line))
+        assert len(set(failure_lines)) == 1, (
+            f"failure digest grew with the archive: {failure_lines}"
+        )
+        assert failure_lines[0] <= ProjectionPolicy().failure_digest_entries
+
+    def test_the_queryable_index_is_bounded_regardless_of_archive_size(self):
+        """`Projection.failure_index` is the reference list (data, not context).
+
+        It is not sent to the provider, so it is not size-bounded; what must be
+        bounded is the queryable surface built from the archive, which is what a
+        model actually interacts with.
+        """
+        for count in (50, 400, 900):
+            index = FailureIndex(
+                build_failure_records(archive_with_failures(count),
+                                      session_id="s", workspace_id="w")
+            )
+            assert len(index) <= FailureIndex.MAX_RECORDS
+            assert len(index.query("", limit=50)) <= 50
 
     def test_the_digest_states_how_many_are_not_shown(self):
         projection = project(
