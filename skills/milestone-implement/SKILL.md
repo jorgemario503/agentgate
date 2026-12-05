@@ -36,9 +36,13 @@ If they differ on **process** (who approves, what may transition), stop and ask 
 
 ## Procedure
 
+## Workspace and documentation discipline
+
+Follow the lifecycle policy in `product-spec-driven` (Repository conventions and Phase 5). Read it before work; if unavailable, surface the missing input. Work only in the explicitly assigned spec/milestone/attempt workspace and authorized code/doc scope. Validate IDs, paths and coordinator contracts; never infer the assignment from recent files. Coordinate shared writes and use the assigned isolated branch/worktree. Do not rename approved paths or migrate another spec.
+
 ### 1. Read the approved inputs before changing anything
 
-- The approved design/requirements, master spec, and this milestone's spec.
+- Current canonical repository documentation, the assigned approved design/requirements, master spec, and this milestone's spec. Load other specs only for declared dependencies; retired specs are not routine inputs.
 - The decision log, including decisions marked `approved` vs `proposed`.
 - Relevant previous review findings, if this is a fix attempt.
 - The governing spec's versioned contracts for any artifact you must produce.
@@ -60,6 +64,8 @@ If a required input is missing or contradictory, stop and surface it rather than
 - Keep default-off behaviour genuinely inert: a feature flag off means byte-identical
   behaviour, not merely "mostly unused."
 
+Update existing canonical repository documentation for changed behavior, contracts, invariants and operations within authorized scope. Prefer code/tests/generated contracts where sufficient. Create new durable docs only for distinct nonduplicative future value. Keep temporary reports and notes in the assigned workspace; do not create global logs or duplicate status files.
+
 ### 4. Run the specified checks
 
 - Run exactly the verification commands the milestone spec names.
@@ -80,7 +86,7 @@ Write `implementation-report.md` in the milestone directory, containing:
 - **Open questions** requiring a human decision.
 - **The exact review commit hash** — the immutable candidate the reviewer must inspect.
 
-Report accurately, including what you did *not* do.
+Report accurately, including what you did *not* do. Include canonical documentation changes, remaining knowledge-promotion obligations, dependencies and evidence paths. Do not create a separate closeout report.
 
 ### 6. Prepare a stable candidate
 
@@ -101,6 +107,8 @@ Report accurately, including what you did *not* do.
 Your milestone is not accepted until the coordinator and the gate say so. Report any
 `CHANGES_REQUESTED` outcome back into a new attempt against the same milestone; do not
 silently revise history or mutate a prior submission.
+
+Do not mark a milestone accepted, close a specification, retire its workspace, or remove historical evidence. Prepare consolidation only; Phase 5 requires separate authorization. Do not update status to imply acceptance before a recorded gate decision.
 
 ## When to stop and ask the human
 

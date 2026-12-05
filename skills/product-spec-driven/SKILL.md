@@ -1,6 +1,6 @@
 ---
 name: product-spec-driven
-description: Guide specification-first product and code development, approved milestone implementation, independent review, and governed agent-to-agent handoffs using versioned artifacts under docs/spec. Use for requirement discovery, governing specs, coding/review milestones, handoff decisions, and human approval gates.
+description: Guide specification-first product and code development, approved milestone implementation, independent review, and governed agent-to-agent handoffs using versioned artifacts under docs/spec. Use for requirement discovery, governing specs, coding/review milestones, handoff decisions, human approval gates, concurrent specification workspaces, and specification closure.
 metadata:
   agentgate:
     triggers:
@@ -9,19 +9,21 @@ metadata:
       - break this into milestones
       - spec-driven
       - handoff to review
+      - close a spec
+      - clean up spec workspace
 ---
 
 # Spec-Driven Development
 
 ## Purpose and authority
 
-Use this skill for **specification-first development of a product or codebase** — a new application, a new subsystem, or a substantial change to an existing system. Work in two stages: (1) define and approve the design/requirements, then (2) define and approve the master implementation specification and milestone plan. Implement only after the relevant specifications have been approved.
+Use this skill for **specification-first development of a product or codebase** — a new application, a new subsystem, or a substantial change to an existing system. Establish the approved baseline in two stages: (1) define and approve the design/requirements, then (2) define and approve the master implementation specification and milestone plan. Implement only after the relevant specifications have been approved.
 
 Treat approved requirements and master specifications as authoritative. Never silently alter requirements to fit an implementation. Surface ambiguity, conflicts, missing information, and proposed deviations with a recommendation and explicit human decision request when material.
 
 ## Governing spec inputs
 
-Before Phase 1, locate and read the project's **governing specification** — typically the approved or working spec under `docs/spec/`, or whichever document the human names as authoritative.
+Before Phase 1, read the current repository documentation, applicable ADRs, and any explicitly assigned open governing specification. Never select a specification by modification time. For new work, establish a new specification identity and baseline; do not treat retired specs as required inputs.
 
 This skill supplies the **process** (stages, roles, gates, artifact obligations, handoff discipline). A governing spec supplies the **project-specific contracts** (concrete schemas, field sets, milestone definitions, acceptance checks).
 
@@ -45,40 +47,35 @@ The initial deployment uses **same-host runners, explicit handoff submission, sk
 
 ## Repository conventions
 
-Keep all specification and milestone deliverables under `docs/spec/`.
+Treat `docs/spec/` as an ephemeral workspace for open specifications only, not a permanent knowledge base or archive. Current system knowledge belongs in canonical repository documentation, code, tests, and contracts outside this workspace.
 
-Use a milestone directory named:
+Use this default layout for new specifications (create only substantive files):
 
-`docs/spec/{milestone#-spec-generic-name_milestone-generic-name}/{deliverable-name}`
+```text
+docs/spec/
+  README.md                         # index of open specs only
+  SPEC-001-product-refactor/
+    spec.md                         # approved requirements/design/master contracts
+    plan.md                         # milestone roadmap and dependencies
+    status.md                       # current progress and blockers
+    milestones/
+      M01-data-contracts/
+        milestone-spec.md
+        attempts/
+          attempt-001/
+            implementation-report.md
+            handoff.json
+            review-report.md
+            review-findings.json
+        gate-decision.json
+```
 
-Interpret the placeholders as follows:
-
-- `milestone#`: a zero-padded sequential number, e.g. `01`, `02`, `03`.
-- `spec-generic-name`: a concise, stable kebab-case identifier for the specification or workstream.
-- `milestone-generic-name`: a concise, stable kebab-case milestone label.
-- `deliverable-name`: a descriptive kebab-case filename with the appropriate extension.
-
-Example:
-
-`docs/spec/01-product-design_discovery/product-design-spec.md`
-
-`docs/spec/02-mobile-foundation_app-shell/milestone-spec.md`
-
-`docs/spec/02-mobile-foundation_app-shell/implementation-report.md`
-
-`docs/spec/02-mobile-foundation_app-shell/review-report.md`
-
-`docs/spec/02-mobile-foundation_app-shell/gate-decision.json`
-
-`docs/spec/02-mobile-foundation_app-shell/handoff.json`
-
-`docs/spec/02-mobile-foundation_app-shell/review-findings.json`
-
-This skill lives at the repository's skill-discovery location supported by the agent runtime — `skills/product-spec-driven/SKILL.md`, discovered by AgentGate's catalog (`AGENTGATE_SKILLS_DIR`, default `skills/`). **Do not also assume a standalone Markdown file is automatically discovered by every agent runtime.** All project deliverables still belong in `docs/spec/`; the skill carries the procedure, `docs/spec/` carries the artifacts.
-
-Do not rename milestone directories after approval without an explicit migration decision. Reference requirement IDs, milestone IDs, and exact commit hashes in reports.
-
-`docs/spec/` is the **project's canonical deliverable location**. Handoff and review reports, decisions, and traceability links belong in the corresponding milestone directory. The coordinator may independently maintain ephemeral/durable operational state (events, leases, retry counters, execution logs) in AgentGate's private storage; that is **not** a second source of truth for approved project specs or milestone reports. Do not overwrite prior evidence or reviews: use unique attempt IDs and link the final human-facing deliverables to the applicable attempt. Treat output paths as validated, contained repository-relative paths.
+- Allocate unique, immutable, never-reused specification IDs (`SPEC-NNN`, expanding digits as needed) through a trusted allocator or serialized human-approved registry that survives retirement. Never derive the next ID from open directories alone. Use stable kebab-case slugs, milestone IDs (`MNN` within a spec), and attempt IDs. Qualify requirement and finding identities by spec/milestone as appropriate; preserve existing approved IDs and schemas.
+- Assign agents explicit spec ID, milestone ID, attempt ID, and validated paths. Use isolated branches/worktrees for concurrent work. Declare affected components, shared contracts/docs, dependencies and conflicts in the plan; coordinate overlapping writes and serialize shared index changes. Do not assume directory isolation prevents code conflicts.
+- Keep one status and plan per spec; the root README indexes open specs and links to their status, without duplicating facts. No global session log, closed-spec archive, or unrelated artifacts. Optional handoff notes must be scoped, temporary, and never replace structured handoffs.
+- Load repository knowledge and the assigned spec; consult other open specs only for declared dependencies and historical evidence only for explicit investigations or relevant fix attempts.
+- The approved governing schema and coordinator path validators remain authoritative. The layout above is a default, not authorization to rename existing approved paths or change schemas. Verify compatibility before adoption; require an explicit migration decision for existing paths, active handoffs, or incompatible validators. Preserve artifact identity and immutable attempt evidence. Stop affected migration if compatibility is unverified.
+- Keep the skill at `skills/product-spec-driven/SKILL.md` (AgentGate catalog via `AGENTGATE_SKILLS_DIR`, default `skills/`). Project artifacts are distinct from the skill and coordinator operational state. While open, keep canonical deliverables within the assigned workspace; after closure, preserve required historical artifacts in verified durable storage outside the active workspace. Never overwrite prior evidence. Validate contained repository-relative paths and exact commit hashes.
 
 ## Phase 1 — Requirements and design (before coding)
 
@@ -123,9 +120,9 @@ Prefer vertical feature slices that can be verified end to end. Require human ap
 
 For each authorized milestone:
 
-1. Read the current approved product design, master spec, milestone spec, decision log, and relevant previous review findings.
+1. Read the assigned spec and milestone, canonical repository documentation, approved decisions, and relevant previous review findings. Verify explicit spec/milestone/attempt identity.
 2. Confirm the base commit and working-tree state; do not overwrite unrelated work.
-3. Implement only the milestone's approved scope, preserving traceability to requirement IDs.
+3. Implement only the milestone's approved scope, preserving traceability to requirement IDs. Update affected canonical repository documentation alongside code; prefer existing documents and identify any remaining knowledge-promotion obligations.
 4. Run specified checks. Report failed, skipped, and unavailable checks accurately; never claim a test ran when it did not.
 5. Write `implementation-report.md` with summary, changed files, requirement coverage, test commands/results, risks, deviations, open questions, and exact review commit hash.
 6. Hand off a stable commit/PR for independent review. Do not mark the milestone approved.
@@ -137,7 +134,7 @@ If an unresolved decision materially affects correctness, security, product beha
 
 The review agent must inspect the actual diff at the specified commit, relevant implementation, test evidence, and specifications. Do not rely solely on the coding agent's report. Review an immutable candidate commit/snapshot in an independent checkout or otherwise isolated workspace; do not review a moving working tree. Do not inherit the implementer's conversation history or write permissions. Approve only evidence actually inspected; a reviewer recommendation is not an execution authorization.
 
-Check requirement traceability, functional behavior, UI/UX alignment, architecture/contracts, security/privacy, accessibility, error handling, test adequacy, regressions, and scope changes. Distinguish verified facts from assumptions and untested claims.
+Check documentation accuracy, durable knowledge coverage, workspace isolation, requirement traceability, functional behavior, UI/UX alignment, architecture/contracts, security/privacy, accessibility, error handling, test adequacy, regressions, and scope changes. Distinguish verified facts from assumptions and untested claims.
 
 Write `review-report.md` and a machine-readable `review-findings.json` for the same reviewed candidate, with:
 
@@ -208,11 +205,24 @@ For every agent-to-agent execution request:
 
 Use a strict finite state machine for requested/authorized/running/reviewed/accepted/rejected/blocked transitions; do not route using unvalidated free-form model text. Maintain separate **handoff approval**, **review recommendation**, and **gate decision** records. The canonical milestone `gate-decision.json` must accurately identify its decision authority, policy and recorded status.
 
+## Phase 5 — Specification closure and knowledge promotion
+
+Acceptance of a milestone is not closure of a specification. Close only after all required milestones have recorded acceptance under existing gate policy, or scope has been explicitly revised by the human. Never treat deferred requirements as completed; transfer them to an authorized tracked destination with owner and traceability. Unresolved mandatory requirements, gates, or dependencies block closure.
+
+The human owner authorizes closure and assigns a responsible agent or approved process. Neither implementer nor reviewer gains closure authority from its normal role. Do not invent a coordinator transition or bypass existing permissions. If no supported closure mechanism exists, prepare a proposal and await authorization.
+
+1. Reconcile the accepted implementation, tests, requirements, decisions, and remaining obligations. Inspect existing README, architecture, contracts, domain docs, ADRs and runbooks before proposing new files.
+2. Promote durable current behavior, invariants, constraints, operational instructions and significant decision rationale to their canonical repository locations. Update existing docs first; prefer code/tests/generated contracts when sufficient. Preserve approved decisions and do not silently change requirements. A new permanent file is justified only if it has distinct future value, no canonical overlap, a clear owner/location, and usefulness independent of the completed spec. Zero new permanent files is valid.
+3. Verify clean-room readiness: a fresh agent using current code, tests, repository documentation and applicable ADRs can understand and extend the affected system without reading retired specs, reports or session history. Independently review documentation changes under existing authorization; record concrete evidence and gaps, not just a claim of completeness.
+4. Preserve the approved baseline, immutable attempts, reports, handoffs, findings, gate decisions, IDs and required traceability in durable versioned storage. For Git-tracked evidence, verify the retained commit/ref and exact path/hash can be retrieved; for ignored/untracked evidence, use an approved durable store and verify restoration and integrity. A local move or temporary backup alone is insufficient. Confirm coordinator references resolve after retirement, including historical lookups; if not, stop and request migration approval. Never rewrite historical evidence.
+5. After explicit closure authorization, retire the entire completed workspace from the current tree and remove its open-index entry. Do not create `docs/spec/archive/` or retain a completion report in the active workspace. Preserve required evidence outside it. Do not remove active or shared files, change ignore policy, or perform irreversible deletion without authorization. Check other open specs and live docs for dependencies and broken links before retirement.
+6. Verify the final workspace contains only open specs and its index; verify repository docs, evidence retrieval, references, and unrelated work. Report the retained evidence location, promoted knowledge, retired paths, unresolved blockers and checks. If blocked, keep the spec open with a closure blocker rather than claiming completion.
+
 ## Change control and traceability
 
 - Give requirements stable IDs (`PRD-001`, `UX-001`, `SEC-001`) and decisions stable IDs (`DEC-001`).
 - Version approved specifications; record what changed, why, who approved it, and which milestones are affected.
-- Keep `decision-log.md` current; distinguish `proposed`, `approved`, `rejected`, and `deferred` decisions.
+- Keep the applicable decision register current; distinguish `proposed`, `approved`, `rejected`, and `deferred` decisions.
 - A spec change after approval requires impact analysis and human approval before affected implementation proceeds.
 - Reviewer findings must map back to acceptance criteria, code, tests, or a clearly labeled advisory recommendation.
 - Prefer concise, actionable Markdown. Avoid duplicate sources of truth; link to canonical specifications rather than copying them.
