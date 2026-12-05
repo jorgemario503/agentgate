@@ -46,6 +46,7 @@ from core.tools.arguments import (
     ExecutionRecord,
     RepeatTracker,
     FailureSignature,
+    TEXT_ONLY_STATUS,
     error_text,
     operation_identity,
     parse_arguments,
@@ -999,7 +1000,16 @@ class DeepInfraAgentClient:
         execute = getattr(tool, "execute", None)
         if execute is not None:
             return await asyncio.to_thread(execute, args)
-        return ToolResult(text=await asyncio.to_thread(tool.handler, args))
+        # A text-only handler supplies no structured verdict, so this wrapper
+        # must not invent one. ToolResult defaults status to "ok", and a
+        # consumer reading that would treat "ERROR: ..." prose as a success —
+        # `tool_result_read` returns exactly such text when an artifact is
+        # unavailable. The marker below says "no structured outcome was
+        # produced"; see ExecutionLog.outcome_kind.
+        return ToolResult(
+            text=await asyncio.to_thread(tool.handler, args),
+            status=TEXT_ONLY_STATUS,
+        )
 
     def _auxiliary_budget(self):
         """Budget for the summary model, resolved through the same hierarchy.

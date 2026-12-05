@@ -38,6 +38,10 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Callable, Iterable, Optional
 
+#: Operation identity is shared with the F3 repeat guard: the same question
+#: ("is this the same attempt?") asked by two consumers, so one answer.
+from core.tools.arguments import operation_identity
+
 #: Prefix that marks an AgentGate projection stub. A model-authored argument
 #: string never starts with this, so a stub can never be read as a live request.
 #:
@@ -1032,47 +1036,98 @@ def build_failure_records(
     """Extract failure records from an archive, resolving their outcomes.
 
     A failure counts as resolved when a *later* tool call on the same tool and
-    objective succeeded. This is a conservative rule: it can only ever mark a
-    failure as resolved when a later identical attempt worked, so it never
-    hides a failure that is still open.
+    the same **operation** succeeded. This is a conservative rule: it can only
+    ever mark a failure as resolved when a later identical attempt worked, so it
+    never hides a failure that is still open.
+
+    "Same operation" means the same tool name and the same canonicalised
+    arguments — see :func:`operation_identity`. It deliberately is **not** the
+    short ``objective`` preview shown to the model: that preview names one
+    identifying argument (for ``Edit``, the file path), so two different edits
+    to the same file would otherwise share an identity and a successful one
+    would resolve a failed one that never actually worked. The preview stays as
+    display text on the record.
 
     ``executions`` is an optional :class:`core.tools.arguments.ExecutionLog`.
     When it can answer for a tool result unambiguously (see
-    ``ExecutionLog.outcome_for``), its structured verdict is used instead of
+    ``ExecutionLog.outcome_kind``), its structured verdict is used instead of
     reading the result text. Otherwise classification falls back to the text
-    markers, exactly as before — so an archive with no records, or a handler
-    that only returns text, behaves identically to today.
+    markers, exactly as before — so an archive with no records, a handler that
+    only returns text, or an ambiguous match all behave identically to today.
     """
-    objectives: dict[str, tuple[str, str, int]] = {}
-    for index, message in enumerate(messages):
-        if message.get("role") != "assistant":
-            continue
-        for call in message.get("tool_calls") or []:
-            call_id = call.get("id")
-            if not call_id:
-                continue
-            function = (call or {}).get("function") or {}
-            objectives[call_id] = (
-                str(function.get("name") or "tool"),
-                intent_preview(_parse_arguments(function.get("arguments")), 60),
-                index,
-            )
+    objectives: dict[str, tuple[str, str, str, int]] = {}
+    occurrences: dict[str, int] = {}
 
-    # Position of each success, per (tool, objective). A success resolves only
+    def _operation_key(tool: str, args) -> str:
+        return f"{tool}\x00{operation_identity(args)}"
+
+    def _descriptor(function) -> tuple[str, str, str]:
+        """(tool, display preview, operation key) for one tool_call."""
+        function = function or {}
+        name = str(function.get("name") or "tool")
+        args = _parse_arguments(function.get("arguments"))
+        return name, intent_preview(args, 60), _operation_key(name, args)
+
+    # Pair each archived result with the call it actually answers.
+    #
+    # A call id is only unique within one assistant message; the archive spans
+    # many, so a retained older result can share an id with a newer one. Keying
+    # on the id alone let the *newer* call's arguments overwrite the older
+    # call's, which attributed an old failure to a different operation and let a
+    # newer success resolve it. The transcript already encodes the correct
+    # pairing positionally: a tool result answers the call that most recently
+    # preceded it. Walking in order and consuming the pending call preserves it.
+    pending_by_id: dict[str, list[tuple[str, str, str]]] = {}
+    for index, message in enumerate(messages):
+        role = message.get("role")
+        if role == "assistant":
+            for call in message.get("tool_calls") or []:
+                call_id = call.get("id")
+                if not call_id:
+                    continue
+                tool, preview, op_key = _descriptor(call.get("function"))
+                pending_by_id.setdefault(str(call_id), []).append(
+                    (tool, preview, op_key))
+                objectives[str(call_id)] = (tool, preview, op_key, index)
+        elif role == "tool":
+            key = str(message.get("tool_call_id") or "")
+            if not key:
+                continue
+            occurrences[key] = occurrences.get(key, 0) + 1
+
+    # Second pass: resolve each result to its own call, in archive order.
+    resolved_by_call: dict[int, tuple[str, str, str]] = {}
+    queues = {k: list(v) for k, v in pending_by_id.items()}
+    for index, message in enumerate(messages):
+        if message.get("role") != "tool":
+            continue
+        key = str(message.get("tool_call_id") or "")
+        queue = queues.get(key)
+        if queue:
+            resolved_by_call[index] = queue.pop(0)
+        else:
+            # A result with no preceding call: fall back to the last known
+            # descriptor for that id, or a neutral one.
+            tool, preview, op_key, _ = objectives.get(key, ("tool", "", "tool\x00", -1))
+            resolved_by_call[index] = (tool, preview, op_key)
+
+    # Position of each success, per operation key. A success resolves only
     # failures that appeared BEFORE it; an earlier success says nothing about a
     # later failure. This used to be a bare set, so a success at index 3 cleared
     # a failure at index 9 — marking an open failure resolved, which is the one
     # thing this rule promises never to do.
-    successes: dict[tuple[str, str], list[int]] = {}
-    pending: list[tuple[int, FailureRecord]] = []
+    successes: dict[str, list[int]] = {}
+    pending: list[tuple[int, str, FailureRecord]] = []
     for index, message in enumerate(messages):
         if message.get("role") != "tool":
             continue
         call_id = str(message.get("tool_call_id") or "")
-        tool, objective, _ = objectives.get(call_id, ("tool", "", -1))
-        failed = _result_failed(message, executions)
+        tool, objective, op_key = resolved_by_call.get(
+            index, ("tool", "", "tool\x00"))
+        failed = _result_failed(message, executions,
+                               occurrences=occurrences.get(call_id, 0))
         if failed:
-            pending.append((index, FailureRecord(
+            pending.append((index, op_key, FailureRecord(
                 reference=archive_ref(session_id, workspace_id, index),
                 tool=tool,
                 objective=objective,
@@ -1080,18 +1135,19 @@ def build_failure_records(
                 resolved=False,
             )))
         elif failed is False:
-            successes.setdefault((tool, objective), []).append(index)
+            successes.setdefault(op_key, []).append(index)
 
     records: list[FailureRecord] = []
-    for index, record in pending:
-        later = successes.get((record.tool, record.objective), ())
+    for index, op_key, record in pending:
+        later = successes.get(op_key, ())
         record.resolved = any(success_index > index for success_index in later)
         records.append(record)
 
     return records[-limit:]
 
 
-def _result_failed(message: dict, executions=None) -> Optional[bool]:
+def _result_failed(message: dict, executions=None, *,
+                   occurrences: Optional[int] = None) -> Optional[bool]:
     """Did this tool result fail? ``None`` when it counts as neither.
 
     Structured evidence wins when available; the text scan is the fallback. A
@@ -1101,7 +1157,10 @@ def _result_failed(message: dict, executions=None) -> Optional[bool]:
     failure marker, so the text scan would read it as a success.
     """
     if executions is not None:
-        kind = executions.outcome_kind(str(message.get("tool_call_id") or ""))
+        kind = executions.outcome_kind(
+            str(message.get("tool_call_id") or ""),
+            transcript_occurrences=occurrences,
+        )
         if kind == "failed":
             return True
         if kind == "ok":

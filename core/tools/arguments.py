@@ -333,6 +333,18 @@ class FailureSignature:
         return cls(tool=tool, kind=kind, operation=operation_identity(args))
 
 
+#: Status recorded when a tool supplied no structured outcome at all — a
+#: text-only handler whose result was wrapped in a default ``ToolResult``.
+#:
+#: Distinct from ``"ok"`` on purpose. ``ToolResult.status`` defaults to ``"ok"``,
+#: so a plain-string handler (``tool_result_read`` is one) would otherwise be
+#: recorded as a *success* no matter what its text said, and a consumer reading
+#: that verdict would treat ``"ERROR: artifact not accessible"`` as a pass. This
+#: marker says "no verdict was produced"; consumers must fall back to the text
+#: classifier they used before.
+TEXT_ONLY_STATUS = "text_only"
+
+
 @dataclass(frozen=True)
 class ExecutionRecord:
     """What one tool execution actually was.
@@ -397,7 +409,8 @@ class ExecutionLog:
             return False
         return None
 
-    def outcome_kind(self, tool_call_id: str) -> Optional[str]:
+    def outcome_kind(self, tool_call_id: str,
+                     transcript_occurrences: Optional[int] = None) -> Optional[str]:
         """``"ok"``, ``"failed"``, ``"skipped"``, or ``None`` when unknown.
 
         ``"skipped"`` is distinct from ``None`` on purpose. A skipped call has no
@@ -405,9 +418,21 @@ class ExecutionLog:
         Collapsing it into ``None`` sends callers to a text fallback, and the
         fallback reads "not obviously an error" as success, which silently
         resolves a real failure.
+
+        ``transcript_occurrences`` is how many times this id appears in the
+        archive being classified. It must be passed when the caller is matching
+        a record to an archived result: a call id is only unique within one
+        assistant message, but the archive spans many, so the same id can recur.
+        If the archive holds the id more than once, this single in-memory record
+        cannot say *which* occurrence it describes, so the match is ambiguous and
+        the result is ``None``. Without this check a newer success whose id
+        collides with a retained older failure would suppress that older failure
+        entirely — the record is matched, but to the wrong occurrence.
         """
         key = str(tool_call_id or "")
         if not key:
+            return None
+        if transcript_occurrences is not None and transcript_occurrences > 1:
             return None
         matches = [r for r in self._records if r.tool_call_id == key]
         if len(matches) != 1:
@@ -417,6 +442,9 @@ class ExecutionLog:
             return "skipped"
         if record.status in ("ok", "failed"):
             return record.status
+        # TEXT_ONLY_STATUS (and any other non-verdict) declines, so consumers
+        # fall back to the text classifier rather than trusting a defaulted
+        # "ok" that no handler actually asserted.
         return None
 
 

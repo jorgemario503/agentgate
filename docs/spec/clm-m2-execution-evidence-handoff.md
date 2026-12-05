@@ -362,3 +362,118 @@ must answer "did this fail" for a session it did not observe.
 
 Local and Fireworks need the same one-line wiring if `failure_index` is enabled
 there; neither builds a `failure_index` tool today.
+
+---
+
+## 9. Review follow-up — three findings, and the root cause behind two of them
+
+Independent review of PR #63 (`5101536`) raised three defects. All three were
+reproduced before being fixed. Finding 2's investigation uncovered a fourth,
+pre-existing defect that is the actual reason two of the findings existed.
+
+### 9.1 A text-only handler was recorded as a success
+
+**Defect.** `_run_handler` (`runners/deepinfra.py`) falls back to
+`ToolResult(text=await asyncio.to_thread(tool.handler, args))` for a tool with
+no `execute`. `ToolResult.status` defaults to `"ok"`, so **every** call to such
+a tool was recorded as a success regardless of what it returned.
+`tool_result_read` is exactly that shape: on an unavailable artifact it returns
+`"ERROR: artifact not accessible for this session."` — and `failure_index`
+reported nothing.
+
+Reproduced through dispatch: the recorded status was `ok` and `failure_index`
+said "No consolidated failures are recorded for this session."
+
+**Fix.** `TEXT_ONLY_STATUS = "text_only"` (`core/tools/arguments.py`) marks the
+wrap site. `outcome_kind` returns `None` for it, so consumers fall back to the
+text classifier — the behaviour that existed before structured evidence was
+added. DeepInfra only: it is the only runner that consumes these records, and
+applying the marker where nothing reads it would leave three runners
+half-consistent.
+
+**Test.** `test_a_text_only_handler_error_is_listed_through_the_wiring` drives
+a real DeepInfra turn with a handler-only tool and asserts on the record
+**dispatch created**, not a hand-built one — the defect is in what dispatch
+writes, so a hand-built record cannot catch it.
+
+### 9.2 An id collision was not detected
+
+**Defect.** `outcome_kind` checked for duplicates only *within the log*. But a
+call id is unique only within one assistant message, while the archive spans
+many, so a retained older failure can share an id with a newer success. With
+one record in memory the match looked unambiguous and the newer success cleared
+the older failure.
+
+**Fix.** `outcome_kind(..., transcript_occurrences=None)` declines when the
+archive holds the id more than once. The caller passes the count it observed.
+
+### 9.3 — and the root cause both 9.1 and 9.2 exposed: pairing was by id alone
+
+**Defect (pre-existing, on `origin/main` before structured evidence).**
+`build_failure_records` built `objectives[call_id]` from assistant messages, so
+a repeated id **overwrote** the earlier call's arguments. An old failure was
+then attributed to the *newer* call's operation, and a newer success resolved
+it. Reproduced: a `migrate --step 1` failure was reported as
+`objective='command=migrate --step 2'`.
+
+This is why §9.2 could not be fixed by the ambiguity check alone — the older
+failure had already been re-attributed before the check ran.
+
+**Fix.** Pair positionally. A tool result answers the call that most recently
+preceded it, which the transcript already encodes; the pass walks in order and
+consumes each id's pending call. Fallback to the last known descriptor when a
+result has no preceding call.
+
+### 9.4 Resolution now uses operation identity
+
+**Defect.** Resolution matched on `(tool, objective)`, and `objective` is the
+60-char display preview built from `INTENT_KEYS` — for `Edit`, `file_path` only.
+Two different edits to the same file shared an identity, so a successful one
+resolved a failed one that never worked.
+
+**Fix.** Match on the tool name plus canonicalised full arguments
+(`operation_identity`, already used by the F3 repeat guard — the same question
+asked by two consumers, so one answer). `objective` remains the display text
+and is unchanged; the long form is only used for matching.
+
+Verified: a successful edit differing in `new_string`/`old_string` does not
+resolve; a byte-identical retry does.
+
+### 9.5 What changed
+
+| File | Change |
+|---|---|
+| `core/tools/arguments.py` | `TEXT_ONLY_STATUS`; `outcome_kind(..., transcript_occurrences=None)` |
+| `core/context/projection.py` | positional call↔result pairing; operation-identity resolution; `occurrences` threaded to `_result_failed` |
+| `runners/deepinfra.py` | `_run_handler` marks the text-only wrap |
+| `tests/` | 12 new regressions, incl. two driven through DeepInfra dispatch |
+
+**Unchanged:** `protected_indices`, the checkpoint digest and
+`PreparedArchive.failure_flags` keep the text classifier, so context-reduction
+behaviour is untouched. Provider message shape, history format and the AgentDB
+integration are unchanged.
+
+### 9.6 Verification
+
+Fail-first against `5101536`, then pass with the fixes. The import of
+`TEXT_ONLY_STATUS` fails to collect on the old head, so the behavioural proof
+was taken through dispatch directly:
+
+| Case | `5101536` | With fixes |
+|---|---|---|
+| `tool_result_read` error via dispatch | recorded `ok`; **suppressed** | recorded `text_only`; **reported** |
+| older failure sharing an id with a newer success | cleared | preserved, unresolved |
+| older failure keeps its own arguments | re-attributed to newer call | **own** arguments |
+| edit differing only in `new_string` | resolved | **unresolved** |
+| identical retry | resolved | resolved |
+
+Preserved: skipped calls, chronological ordering, and absent-record fallback
+all still pass. Suite: **1566 passed, 5 skipped** (was 1554; the 5 skips are 3
+pre-existing plus 2 runner-scoped skips for the DeepInfra-only marker).
+
+### 9.7 Still deferred
+
+`files_written=[]` remains missing evidence and prose-extracted paths remain
+*mentions* (§3); both feed `record_turn_context`, whose consumer is the deferred
+AgentDB integration. `ExecutionLog` is still not persisted — after a restart
+`failure_index` degrades to text classification, unchanged from §7.

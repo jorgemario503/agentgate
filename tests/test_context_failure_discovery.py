@@ -424,3 +424,172 @@ class TestExecutionLogLookup:
             log.record(ExecutionRecord(f"c{i}", "Bash", "ok"))
         assert log.outcome_kind("c0") is None, "evicted record must not answer"
         assert log.outcome_kind("c4") == "ok"
+
+
+# ---------------------------------------------------------------------------
+# Review follow-up: text-only handlers, id collisions, operation identity
+# ---------------------------------------------------------------------------
+
+from core.tools.arguments import TEXT_ONLY_STATUS
+
+
+class TestTextOnlyHandlersKeepTheFallback:
+    """A handler that returns only a string supplies no verdict.
+
+    ``ToolResult.status`` defaults to ``"ok"``, so wrapping a plain handler's
+    string recorded every such call as a success — including one whose text was
+    ``"ERROR: …"``. ``tool_result_read`` is exactly that shape.
+    """
+
+    def test_an_error_from_a_text_only_handler_is_reported(self):
+        from core.context.tool_pipeline import tool_result_read_handler
+        from core.tools.registry import Tool, _tool_schema
+
+        class _Unavailable:
+            def read_original(self, artifact_id, offset=0, limit=0):
+                raise PermissionError("not this session")
+
+        handler = tool_result_read_handler(_Unavailable())
+        text = handler({"artifact_id": "clm:deadbeef"})
+        assert text.startswith("ERROR:"), "fixture must produce an error"
+
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "retrieve the original"},
+            _call("c1", "tool_result_read", {"artifact_id": "clm:deadbeef"}),
+            _result("c1", text),
+        ]
+        # The record the runner writes for a text-only handler.
+        log = _log(ExecutionRecord("c1", "tool_result_read", TEXT_ONLY_STATUS))
+
+        out = _failure_index(archive, log)
+        assert "recorded failure" in out, (
+            "a real error from a text-only handler must not be suppressed"
+        )
+        # And the fallback agrees with legacy classification.
+        assert out == _failure_index(archive, None)
+
+    def test_the_log_declines_a_text_only_record(self):
+        log = _log(ExecutionRecord("c1", "tool_result_read", TEXT_ONLY_STATUS))
+        assert log.outcome_kind("c1") is None
+        assert log.outcome_for("c1") is None
+
+
+class TestAmbiguousIdsAcrossTheTranscript:
+    """A retained result and a newer one can share a call id.
+
+    A call id is unique only within one assistant message. The execution log
+    holds one record per id, so when the archive holds the id twice that record
+    cannot say which occurrence it describes — the match must decline.
+    """
+
+    def test_a_reused_id_declines_the_structured_match(self):
+        log = _log(ExecutionRecord("c1", "Bash", "ok"))
+        assert log.outcome_kind("c1", transcript_occurrences=2) is None
+        # One occurrence is unambiguous and still answers.
+        assert log.outcome_kind("c1", transcript_occurrences=1) == "ok"
+
+    def test_an_older_failure_sharing_an_id_is_preserved(self):
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "migrate"},
+            _call("c1", "Bash", {"command": "migrate --step 1"}),
+            _result("c1", "Traceback: boom"),
+            _call("c1", "Bash", {"command": "migrate --step 2"}),
+            _result("c1", "ok, clean"),
+        ]
+        log = _log(ExecutionRecord("c1", "Bash", "ok"))
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=log)
+        assert records, "the older failure must survive an id collision"
+        assert all(not r.resolved for r in records), (
+            "a success for a DIFFERENT operation must not resolve it"
+        )
+
+    def test_each_result_is_attributed_to_its_own_call(self):
+        """The older failure keeps the OLD arguments, not the newer ones."""
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "migrate"},
+            _call("c1", "Bash", {"command": "migrate --step 1"}),
+            _result("c1", "Traceback: boom"),
+            _call("c1", "Bash", {"command": "migrate --step 2"}),
+            _result("c1", "ok, clean"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert records
+        assert "step 1" in records[0].objective, (
+            f"attributed to the wrong call: {records[0].objective!r}"
+        )
+
+    def test_a_reused_id_with_the_same_operation_still_resolves(self):
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "migrate"},
+            _call("c1", "Bash", {"command": "migrate --step 1"}),
+            _result("c1", "Traceback: boom"),
+            _call("c1", "Bash", {"command": "migrate --step 1"}),
+            _result("c1", "ok, clean"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert records and records[0].resolved is True
+
+
+class TestResolutionUsesOperationIdentity:
+    """A success resolves a failure only for the SAME operation.
+
+    The display objective names one identifying argument (for ``Edit``, the
+    file path), so two different edits to one file shared an identity and a
+    successful one resolved a failed one that never actually worked.
+    """
+
+    def _edit_archive(self, first_args, second_args):
+        return [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "edit it"},
+            _call("c1", "Edit", first_args),
+            _result("c1", "Traceback: no_match"),
+            _call("c2", "Edit", second_args),
+            _result("c2", "ok, applied"),
+        ]
+
+    #: Same file, different replacement — a genuinely different operation.
+    DIFFERENT = (
+        {"file_path": "a.py", "old_string": "x", "new_string": "FIRST"},
+        {"file_path": "a.py", "old_string": "y", "new_string": "SECOND"},
+    )
+    #: Byte-identical arguments — the same operation retried.
+    SAME = (
+        {"file_path": "a.py", "old_string": "x", "new_string": "SAME"},
+        {"file_path": "a.py", "old_string": "x", "new_string": "SAME"},
+    )
+
+    def test_a_different_replacement_does_not_resolve(self):
+        archive = self._edit_archive(*self.DIFFERENT)
+        log = _log(ExecutionRecord("c1", "Edit", "failed"),
+                   ExecutionRecord("c2", "Edit", "ok"))
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=log)
+        assert records
+        assert all(not r.resolved for r in records), (
+            "an edit with different arguments is a different operation"
+        )
+
+    def test_the_same_operation_still_resolves(self):
+        archive = self._edit_archive(*self.SAME)
+        log = _log(ExecutionRecord("c1", "Edit", "failed"),
+                   ExecutionRecord("c2", "Edit", "ok"))
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=log)
+        assert records and records[0].resolved is True
+
+    def test_the_short_preview_is_still_the_display_objective(self):
+        """Identity is the full operation; display stays short."""
+        archive = self._edit_archive(*self.DIFFERENT)
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert records
+        assert records[0].objective == "file_path=a.py"
+        assert len(records[0].objective) <= 60
