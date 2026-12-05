@@ -404,6 +404,14 @@ class DeepInfraAgentClient:
 
     async def query(self, prompt: str, ephemeral_context: Optional[str] = None,
                     explicit_skill_message: Optional[dict] = None) -> None:
+        # A new user turn gets a fresh retry budget. The F3 tracker is created
+        # once per client and reset only by a *success*, so a turn that ended at
+        # the limit left the counter sitting on it. The next turn then began
+        # already exhausted: its first failure tripped the guard and the model
+        # got no retry at all — for the rest of the session. The bound is meant
+        # to stop one turn spiralling, not to ration attempts across a
+        # conversation.
+        self._repeat_tracker = RepeatTracker()
         self.messages.append({"role": "user", "content": prompt})
         self._ephemeral_context = ephemeral_context
         # Explicit //skill body is a lower-trust user message (spec §5), added
@@ -1443,7 +1451,8 @@ class DeepInfraAgentClient:
                 # record, never on the provider-facing message. The message
                 # keeps the exact shape the API expects, so nothing has to be
                 # stripped later.
-                self._record_execution(tc["id"], name, status, failure_kind)
+                self._record_execution(tc["id"], name, status, failure_kind,
+                                       executed=_executed)
                 # F3: bound repeated equivalent failures. Success resets the
                 # streak; a different failure is debugging, not a spiral.
                 if status == "ok":
@@ -1465,6 +1474,15 @@ class DeepInfraAgentClient:
                         count=self._repeat_tracker.count,
                         kind=failure_kind or "execution",
                     )
+                    # Persist before ending the turn. Every other exit path in
+                    # this loop already saves (the completion-error path and the
+                    # no-tool-calls path); this one did not, so the skipped
+                    # results existed only in memory. A restart, or a fresh
+                    # client on the same session, then reopened a transcript
+                    # whose assistant message announced calls with no results —
+                    # the same malformed history the skip logic exists to
+                    # prevent, merely deferred to the next process.
+                    self.session_store.save(self.session_id, self.messages)
                     yield ResultMessage(
                         session_id=self.session_id, is_error=True,
                         result=(

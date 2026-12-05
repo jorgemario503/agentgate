@@ -1,7 +1,8 @@
 # CLM M2 — Execution integrity: implementation report
 
 **Milestone:** CLM Phase 1, M2 (execution integrity)
-**Review candidate:** `08d2522bb8e5a66220f5002a68ade18066e11c1c`
+**Review candidate:** pending — see §10 (re-review follow-up)
+**Previously reviewed:** `e4f1843` (PR #61 head as first submitted)
 **Base:** `origin/main` @ `3387104` (merge base `3387104`)
 **Governing inputs:**
 - `docs/spec/clm-m2-tool-lifecycle-assessment.md` (defines F1–F4; brought in at `57bf981`)
@@ -182,19 +183,19 @@ exactly `['content', 'role', 'tool_call_id']`
 **Focused (M2):**
 ```
 python -m pytest tests/test_tool_arguments.py tests/test_tool_dispatch_integrity.py -q
-120 passed
+144 passed
 ```
 
 **Full suite:**
 ```
 python -m pytest tests/ -q
-1516 passed, 3 skipped
+1540 passed, 3 skipped
 ```
 
 The 3 skips are pre-existing and unrelated to this milestone.
 
-Baseline for comparison: `d0f95ea` ran 1486 passed / 3 skipped. The +30 tests
-are the two regressions' coverage.
+Progression: `d0f95ea` 1486 → `e4f1843` 1516 → re-review head 1540.
+The +24 at re-review are the three findings' coverage (§10).
 
 **Independent reproductions run during implementation** (not committed as
 tests, but they are how R1 and R2 were found):
@@ -282,24 +283,144 @@ original test is preserved; its incorrect premise is not.
 2. **Should `executed=False` records surface to the model?** Currently the model
    sees `SKIPPED: ...` text only. The structured distinction exists in
    `ExecutionLog` but nothing reads it yet. Left for the AgentDB milestone.
+   *(The flag itself is now recorded correctly — see §10, finding 3.)*
 3. **Should the F1 guard also apply to `Read` on a missing file?** Currently a
    missing file is a handler-level failure (`read_error`), not a refusal. That
    seems right — it is a real operation that failed — but it is a judgement
-   call worth confirming.
+   call worth confirming. **Left in place at re-review** as instructed.
 
 ---
 
 ## 9. Handoff
 
-**Review candidate: `08d2522bb8e5a66220f5002a68ade18066e11c1c`**
+**Review candidate: pending — committed at the head of PR #61 after the
+re-review fixes (§10).**
 
-This commit is stable and is the exact tree the numbers above were measured on.
 `d0f95ea` is preserved in history as the pre-regression-fix state;
-`125aa56` is the regression fix; `57bf981` adds the governing document;
-`08d2522` corrects the evidence handoff.
+`125aa56` is the F3 regression fix; `57bf981` adds the governing document;
+`08d2522` corrects the evidence handoff; `e4f1843` is the head as first
+submitted for review.
 
 The reviewer is asked to judge against F1–F4 in
 `docs/spec/clm-m2-tool-lifecycle-assessment.md`, not against the AgentDB
 backlog. **A milestone recommendation is not specification closure
 authorization** — CLM M1 is delivered and merged; M2 scope is not complete, and
 closure remains a separate, explicitly authorized act.
+
+---
+
+## 10. Re-review follow-up — three findings fixed
+
+Independent review of `e4f1843` raised three defects. All three were
+**reproduced on the reviewed head before any change**, and each new test was
+confirmed to fail against `e4f1843` and pass with the fix. All three fixes are
+applied identically to DeepInfra, Fireworks and Local.
+
+### Finding 1 — an interrupted batch was not persisted
+
+**Defect.** The guard ended the turn by yielding a terminal `ResultMessage` and
+returning, and that was the **only** exit path in the tool loop that did not
+call `session_store.save`. The completion-error path saves
+(`receive_response`, the `if error:` branch) and the no-tool-calls path saves.
+So the skipped results added by `_skip_remaining_calls` existed only in memory:
+a restart, or a fresh client on the same session, reopened a transcript whose
+assistant message announced calls with no results — the same malformed history
+the skip logic exists to prevent, merely deferred to the next process.
+
+Reproduced: after a stopped 4-call batch the in-memory transcript had four
+paired results, and the session file did not exist at all.
+
+**Fix.** `self.session_store.save(self.session_id, self.messages)` immediately
+after `_skip_remaining_calls`, before the terminal yield.
+
+**Tests** (`TestInterruptedBatchIsPersisted`, 3 × 3 runners):
+- `test_the_stopped_transcript_is_on_disk` — the persisted transcript has every
+  announced call id paired with exactly one result.
+- `test_a_fresh_client_resumes_without_a_graceful_disconnect` — a new client is
+  built on the same history directory with **no** `disconnect()` call, then
+  `connect()`ed; the resumed history has no unanswered calls. This is the
+  strongest form the review asked for.
+- `test_skipped_handlers_never_run_on_resume` — handler invocation count equals
+  `MAX_IDENTICAL_FAILURES`; skipped calls never execute on either path.
+
+### Finding 2 — the retry streak leaked across turns
+
+**Defect.** `RepeatTracker` is created once per client and reset only by a
+*success*. A turn that ended at the limit therefore left the counter sitting on
+it, and the next user turn began already exhausted: its first failure tripped
+the guard and the model got **zero** retries, permanently, for the rest of the
+session.
+
+Reproduced: turn 1 made 3 handler calls and stopped; turn 2 with the same
+operation made 0.
+
+**Fix.** `self._repeat_tracker = RepeatTracker()` at the top of `query()` — the
+user-turn boundary. The three-failure limit is unchanged and still applies
+*within* a turn.
+
+**Tests** (`TestRetryBudgetIsPerTurn`, 3 × 3 runners):
+- `test_a_new_turn_gets_a_fresh_budget` — turn 2 gets the full budget for the
+  same operation.
+- `test_the_limit_still_holds_within_one_turn` — the per-turn bound still bites;
+  the reset did not weaken it.
+
+> **Test-fixture note.** The first version of this test queued a closing text
+> reply after each batch. Because the guard *ends* turn one, that reply is never
+> consumed, which shifted the queue and made turn two read a no-tool-calls
+> message — a fixture bug that looked exactly like a product bug. The fixture
+> now queues only what is actually read, and `_batch` takes a `prefix` so call
+> ids are unique across turns (two batches both using `c1..cN` made a later
+> turn's results look like they already answered the earlier turn's calls).
+
+### Finding 3 — `executed` was never passed to the structured log
+
+**Defect.** `_record_execution` declares `executed: bool = True`, and every call
+site omitted it. The runner *computed* `_executed` (used for F3's
+refused-vs-executed equivalence) but never forwarded it, so a call refused
+during validation — no handler, no side effect — was recorded exactly like one
+that ran and failed.
+
+Reproduced: `Write({"file_path": "t.py"})` with `handler ran: 0` produced
+`status=failed kind=missing_required executed=True`.
+
+**Fix.** Pass the existing flag: `executed=_executed`. No new state; the runner
+already had it.
+
+**Tests** (`TestExecutedFlagIsRecorded`, 3 × 3 runners):
+- `test_a_validation_refusal_is_recorded_as_not_executed` — `executed is False`,
+  and the spy confirms the handler never ran.
+- `test_a_handler_that_ran_and_failed_is_recorded_as_executed` —
+  `executed is True` for a real execution failure, so the flag is not simply
+  always false.
+- `test_an_unknown_tool_is_recorded_as_not_executed` — a third non-execution
+  path is classified correctly.
+
+### Regression risk checked
+
+`executed` now distinguishes refusals from executions. F3 **already** used
+`_executed` for `FailureSignature.build(refused=...)`, so the equivalence
+behaviour is unchanged — the fix records a fact the guard already relied on.
+No attempt-limit token was introduced in the tracker or in dispatch.
+
+### Preserved from the reviewed head
+
+- Alternating incomplete payloads still reach the failure limit
+  (`test_differently_broken_refusals_are_still_bounded`, 3 runners).
+- Distinct executed operations still continue despite byte-identical failure
+  text (`TestDistinctOperationsAreNotCollapsed`, 3 tests × 3 runners).
+- Provider message shape unchanged — `['content', 'role', 'tool_call_id']`
+  (`test_provider_messages_carry_no_execution_metadata`).
+- History format unchanged — `core/history.py` untouched.
+
+### Still deferred (verified absent from this change)
+
+AgentDB observation wiring (`record_turn_context` / `finalize_turn_async` call
+sites untouched; `files_written` still the literal `[]`) and durable execution
+logging (`ExecutionLog` is still in-memory; `core/tools/arguments.py` not
+modified by this follow-up).
+
+### Left in place for review
+
+The three items the previous review was asked to hold: the
+`MAX_IDENTICAL_FAILURES = 3` threshold, the provider message shape, and the
+`Read`-on-missing-file classification (`read_error`, not a refusal).

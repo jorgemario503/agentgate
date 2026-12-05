@@ -498,12 +498,17 @@ def _edit_tool(text="ERROR: old_string not found", kind="no_match"):
     return tool, calls
 
 
-def _batch(*path_args):
-    """One assistant message carrying several Edit calls."""
+def _batch(*path_args, prefix="c"):
+    """One assistant message carrying several Edit calls.
+
+    ``prefix`` keeps call ids unique across turns. Two batches in one session
+    that both used ``c1..cN`` made a later turn's results look like they
+    already answered the earlier turn's calls.
+    """
     return {"choices": [{"message": {
         "role": "assistant", "content": None,
         "tool_calls": [
-            {"id": f"c{i + 1}", "type": "function",
+            {"id": f"{prefix}{i + 1}", "type": "function",
              "function": {"name": "Edit", "arguments": json.dumps(args)}}
             for i, args in enumerate(path_args)
         ],
@@ -663,3 +668,235 @@ class TestStoppedBatchLeavesValidHistory:
         calls, results = _pairing(client)
         missing = [c for c in calls if c not in results]
         assert missing == [], f"{nick}: {missing} unanswered in history"
+
+
+# ---------------------------------------------------------------------------
+# Review follow-up: persistence, per-turn budget, and the executed flag
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("module,nick", RUNNERS)
+class TestInterruptedBatchIsPersisted:
+    """A stopped batch must survive a restart, not just live in memory.
+
+    Before this, the guard ended the turn by yielding a terminal ResultMessage
+    and returning — the only exit path in the loop that did not call
+    ``session_store.save``. Every other path already saved (the completion-error
+    path, the no-tool-calls path). So the skipped results existed only in
+    memory: a process restart, or a fresh client on the same session, reopened
+    a transcript whose assistant message announced calls that had no results.
+    """
+
+    def test_the_stopped_transcript_is_on_disk(self, module, nick,
+                                              monkeypatch, tmp_path):
+        client, _ = _make(module, monkeypatch, tmp_path, [
+            _batch(*[{"file_path": "a.py", "old_string": "x", "new_string": "y"}] * 5),
+            text_reply("done"),
+        ])
+        tool, _calls = _edit_tool()
+        client.tools = {"Edit": tool}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        saved = module.JsonFileSessionStore(directory=str(tmp_path / "h")).load("s1")
+        assert saved, f"{nick}: nothing was persisted for the stopped turn"
+        calls = [tc["id"] for m in saved
+                 if m.get("role") == "assistant" and m.get("tool_calls")
+                 for tc in m["tool_calls"]]
+        results = [m.get("tool_call_id") for m in saved if m.get("role") == "tool"]
+        assert calls, f"{nick}: no tool calls in the persisted transcript"
+        assert sorted(calls) == sorted(results), (
+            f"{nick}: persisted transcript has unpaired calls — "
+            f"calls={calls} results={results}"
+        )
+
+    def test_a_fresh_client_resumes_without_a_graceful_disconnect(
+        self, module, nick, monkeypatch, tmp_path
+    ):
+        """The strongest form: no disconnect(), just a new client on the session."""
+        client, _ = _make(module, monkeypatch, tmp_path, [
+            _batch(*[{"file_path": "a.py", "old_string": "x", "new_string": "y"}] * 5),
+            text_reply("done"),
+        ])
+        tool, _calls = _edit_tool()
+        client.tools = {"Edit": tool}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+        # Deliberately no client.disconnect().
+
+        resumed, provider = _make(module, monkeypatch, tmp_path, [text_reply("resumed")])
+        resumed.tools = {}
+        resumed.messages = [{"role": "system", "content": "S"}]
+
+        class _NoStore:
+            """Resume into the SAME history directory, without re-creating it."""
+            base = str(tmp_path)
+            def get_session_meta(self, thread_id=None): return None
+            def append_audit_log(self, *a, **kw): return None
+
+        history = module.JsonFileSessionStore(directory=str(tmp_path / "h"))
+        resumed.session_store = history
+        resumed.connect_ok = True
+        import asyncio
+        asyncio.run(resumed.connect())
+
+        # What a provider would validate on the next request.
+        calls = [tc["id"] for m in resumed.messages
+                 if m.get("role") == "assistant" and m.get("tool_calls")
+                 for tc in m["tool_calls"]]
+        results = [m.get("tool_call_id") for m in resumed.messages
+                   if m.get("role") == "tool"]
+        assert calls, f"{nick}: resumed session lost the tool calls"
+        missing = [c for c in calls if c not in results]
+        assert missing == [], f"{nick}: resumed with unanswered calls {missing}"
+
+    def test_skipped_handlers_never_run_on_resume(self, module, nick,
+                                                  monkeypatch, tmp_path):
+        client, _ = _make(module, monkeypatch, tmp_path, [
+            _batch(*[{"file_path": "a.py", "old_string": "x", "new_string": "y"}] * 5),
+            text_reply("done"),
+        ])
+        tool, calls = _edit_tool()
+        client.tools = {"Edit": tool}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        from core.tools.arguments import MAX_IDENTICAL_FAILURES
+        assert len(calls) == MAX_IDENTICAL_FAILURES, (
+            f"{nick}: {len(calls)} handler invocations, expected the limit"
+        )
+
+
+@pytest.mark.parametrize("module,nick", RUNNERS)
+class TestRetryBudgetIsPerTurn:
+    """The three-failure limit is a per-turn budget, not a session lifetime cap.
+
+    The tracker is created once per client and only reset by a *success*, so a
+    turn that hit the limit left the counter sitting at the limit. The next user
+    turn began already exhausted: the first failure tripped the guard and the
+    model got no retry at all, for the whole life of the session.
+    """
+
+    def test_a_new_turn_gets_a_fresh_budget(self, module, nick,
+                                            monkeypatch, tmp_path):
+        same = {"file_path": "a.py", "old_string": "x", "new_string": "y"}
+        # NOTE: the guard ENDS turn one, so it never consumes a closing text
+        # reply. Queue only what is actually read: batch, then the next turn's
+        # batch. Adding a text reply between them would shift the queue and
+        # make turn two read a no-tool-calls reply instead of its batch.
+        client, _ = _make(module, monkeypatch, tmp_path, [
+            _batch(*[same] * 3, prefix="a"),
+            _batch(*[same] * 3, prefix="b"),
+        ])
+        tool, calls = _edit_tool()
+        client.tools = {"Edit": tool}
+        client.messages = [{"role": "system", "content": "S"}]
+        client.max_tool_iterations = 10
+
+        from core.tools.arguments import MAX_IDENTICAL_FAILURES
+        import asyncio
+
+        asyncio.run(client.query("turn one"))
+        drain(client.receive_response())
+        after_turn_one = len(calls)
+        assert after_turn_one == MAX_IDENTICAL_FAILURES, nick
+
+        asyncio.run(client.query("turn two"))
+        drain(client.receive_response())
+
+        # The same operation, retried in a new turn, must get the full budget.
+        retried = len(calls) - after_turn_one
+        assert retried == MAX_IDENTICAL_FAILURES, (
+            f"{nick}: new turn got {retried} attempts, expected "
+            f"{MAX_IDENTICAL_FAILURES} — the streak leaked across turns"
+        )
+
+    def test_the_limit_still_holds_within_one_turn(self, module, nick,
+                                                   monkeypatch, tmp_path):
+        same = {"file_path": "a.py", "old_string": "x", "new_string": "y"}
+        client, _ = _make(module, monkeypatch, tmp_path, [
+            _batch(*[same] * 5), text_reply("done"),
+        ])
+        tool, calls = _edit_tool()
+        client.tools = {"Edit": tool}
+        client.messages = [{"role": "system", "content": "S"}]
+        client.max_tool_iterations = 10
+
+        from core.tools.arguments import MAX_IDENTICAL_FAILURES
+        import asyncio
+        asyncio.run(client.query("one turn"))
+        drain(client.receive_response())
+
+        assert len(calls) == MAX_IDENTICAL_FAILURES, (
+            f"{nick}: the per-turn bound did not hold"
+        )
+
+
+@pytest.mark.parametrize("module,nick", RUNNERS)
+class TestExecutedFlagIsRecorded:
+    """``executed`` must say whether dispatch happened, not default to True.
+
+    ``_record_execution`` defaults ``executed`` to True and every call site
+    omitted it, so a call refused during validation — no handler, no side
+    effect — was recorded exactly like one that ran and failed.
+    """
+
+    def test_a_validation_refusal_is_recorded_as_not_executed(
+        self, module, nick, monkeypatch, tmp_path
+    ):
+        client, _ = _make(module, monkeypatch, tmp_path, [
+            tool_reply("c1", "Write", '{"file_path": "t.py"}'),
+            text_reply("done"),
+        ])
+        spy = SpyTool()
+        client.tools = {"Write": spy.tool}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        rec = client._executions.last()
+        assert rec is not None, nick
+        assert rec.failure_kind == "missing_required", nick
+        assert rec.executed is False, (
+            f"{nick}: refused call recorded as executed; no handler ran"
+        )
+        assert spy.calls == [], nick
+
+    def test_a_handler_that_ran_and_failed_is_recorded_as_executed(
+        self, module, nick, monkeypatch, tmp_path
+    ):
+        client, _ = _make(module, monkeypatch, tmp_path, [
+            _batch({"file_path": "a.py", "old_string": "x", "new_string": "y"}),
+            text_reply("done"),
+        ])
+        tool, calls = _edit_tool()
+        client.tools = {"Edit": tool}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        assert calls, f"{nick}: handler did not run"
+        rec = client._executions.last()
+        assert rec is not None, nick
+        assert rec.status == "failed", nick
+        assert rec.executed is True, (
+            f"{nick}: executed failure recorded as not-executed"
+        )
+
+    def test_an_unknown_tool_is_recorded_as_not_executed(self, module, nick,
+                                                        monkeypatch, tmp_path):
+        client, _ = _make(module, monkeypatch, tmp_path, [
+            tool_reply("c1", "Nonesuch", '{"x": "y"}'),
+            text_reply("done"),
+        ])
+        client.tools = {}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        rec = client._executions.last()
+        assert rec is not None, nick
+        assert rec.failure_kind == "unknown_tool", nick
+        assert rec.executed is False, nick
