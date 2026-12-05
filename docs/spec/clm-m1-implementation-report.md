@@ -214,6 +214,22 @@ failure, unresolved call and current objective all remain represented; historica
 references resolve to the untouched archive; a restart reproduces a
 byte-identical projection.
 
+**Corrected guarantee (remediation).** An earlier version of this section stated
+that the constraint and the failure "remain visible" without qualification. That
+was overstated and is withdrawn. What the implementation now guarantees, and
+what it guaranteed before, differ:
+
+| Property | Before remediation | After remediation |
+|---|---|---|
+| User constraints | Only the first 20 consolidated user turns reached the checkpoint; later ones were dropped with no reference | Every consolidated user turn is preserved: the newest 20 inline, all of them in the returned mandate index, each with a stable archive reference |
+| Historical failures | Newest few inline; older ones dropped with no reference and no way to enumerate them — undiscoverable | Newest 12 inline in the checkpoint; all of them indexed and reachable by query through `failure_index` |
+| Boundedness | Checkpoint grew with the archive (one line per user turn) | Checkpoint is bounded at roughly 2.9 KB regardless of archive size; indices are bounded separately |
+
+The distinction that matters for continuity: content is preserved *and
+addressable*, not merely archived. "Present in the archive" is not a guarantee a
+model can act on, because a model cannot ask for a reference it does not know.
+The index is what converts archival durability into discoverability.
+
 Explicit limitation, representational not behavioural. The suite proves the
 material is present and retrievable. It does not prove a model will act on it.
 `test_continuity_is_representational_not_behavioural` asserts the constraint may

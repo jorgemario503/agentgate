@@ -489,12 +489,14 @@ class DeepInfraAgentClient:
         """
         return getattr(self, "_budget", None)
 
-    def _emit_budget_event(self, report, *, event: str) -> None:
+    def _emit_budget_event(self, report, *, event: str, auxiliary: bool = False) -> None:
         """Structured telemetry. Counts and provenance only, never content."""
         try:
             record = report.as_dict()
             record["event"] = f"context_budget_{event}"
             record["session_id"] = self.session_id
+            if auxiliary:
+                record["path"] = "auxiliary"
             print(f"[clm] {json.dumps(record, separators=(',', ':'))}")
         except Exception:
             pass
@@ -689,46 +691,130 @@ class DeepInfraAgentClient:
     async def _run_handler(self, tool: Tool, args: dict) -> str:
         return await asyncio.to_thread(tool.handler, args)
 
+    def _auxiliary_budget(self):
+        """Budget for the summary model, resolved through the same hierarchy.
+
+        The auxiliary path is an inference request and is subject to the same
+        invariant as the primary one. Before CLM it reserved output using
+        ``TOKEN_CHAR_RATIO = 3.5`` and never consulted the summary model's own
+        window, so a chunk request could exceed a small model's capacity
+        silently.
+
+        Returns None only when no summary model is configured (the path is then
+        unreachable). An unresolvable summary model raises: an unknown limit on
+        an auxiliary request is the same class of defect as on the primary one.
+        """
+        if not SUMMARY_MODEL_ID:
+            return None
+        cached = getattr(self, "_aux_budget", None)
+        if cached is not None:
+            return cached
+        from core.context.budget import ContextBudget
+
+        self._aux_budget = ContextBudget.for_model(
+            SUMMARY_MODEL_ID,
+            provider="deepinfra",
+            reserved_output=SUMMARY_MAX_TOKENS or 2_048,
+        )
+        return self._aux_budget
+
+    def _fit_chunk_to_budget(self, prefix: str, text: str, budget) -> str:
+        """Trim ``text`` until this one summarisation request fits ``budget``.
+
+        Measures the *rendered* request — system prompt, user prefix and body —
+        through the same estimator the primary gate uses, so the two cannot
+        drift. The returned text is what may be sent; an empty return means even
+        a minimal request cannot fit, which the caller treats as a refusal.
+        """
+        messages = self._summary_messages(prefix, text)
+        if budget.fits(messages):
+            return text
+        # Binary search the largest prefix of the body that fits.
+        low, high = 0, len(text)
+        best = ""
+        while low <= high:
+            mid = (low + high) // 2
+            candidate = text[:mid]
+            if budget.fits(self._summary_messages(prefix, candidate)):
+                best = candidate
+                low = mid + 1
+            else:
+                high = mid - 1
+        return best
+
+    def _summary_messages(self, prefix: str, text: str) -> list[dict]:
+        return [
+            {"role": "system", "content": build_summary_prompt()},
+            {"role": "user", "content": prefix + text},
+        ]
+
     async def _summarize_tool_result(self, result: str, tool_name: str) -> str:
         cap = self._max_tool_result_chars
-        if not SUMMARY_MODEL_ID:
-            return result[:cap] + f"\n...[truncated from {len(result):,} chars]"
+        budget = self._auxiliary_budget()
+        if budget is None:
+            # No summary model: reduction is a hard truncation, and the notice
+            # says so explicitly rather than implying a summary was produced.
+            return (result[:cap]
+                    + f"\n...[original {len(result):,} chars; truncated to {cap:,} "
+                      f"because no summary model is configured; full output is "
+                      f"preserved in the execution archive]")
         chunk_size = SUMMARY_CHUNK_CHARS
         chunks = [result[i:i + chunk_size] for i in range(0, len(result), chunk_size)]
         n = len(chunks)
-        per_chunk_tokens = max(50, min(SUMMARY_MAX_TOKENS or int(cap / (n * TOKEN_CHAR_RATIO)), int(cap / (n * TOKEN_CHAR_RATIO))))
-        async def _do_summarize(text: str, label: str, max_tok: int) -> str:
+
+        def build_prefix(label: str) -> str:
+            return (
+                f"Summarize this '{tool_name}' tool output ({label}), "
+                f"preserving all technical details:\n\n"
+            )
+
+        # Reserve output against the summary model's own window, capped by the
+        # configured summary length. Never the old chars/3.5 arithmetic.
+        per_chunk_tokens = min(
+            SUMMARY_MAX_TOKENS or 2_048,
+            max(256, budget.limit.tokens // (2 * max(1, n))),
+        )
+
+        async def _do_summarize(text: str, label: str) -> str:
+            prefix = build_prefix(label)
+            fitted = self._fit_chunk_to_budget(prefix, text, budget)
+            if not fitted:
+                print(f"[clm] auxiliary request for {label} cannot fit "
+                      f"{budget.limit.describe} — refusing to send")
+                return ""
+            report = budget.measure(self._summary_messages(prefix, fitted))
+            self._emit_budget_event(report, event="permitted", auxiliary=True)
             try:
                 completion = await self._client.chat.completions.create(
                     model=SUMMARY_MODEL_ID,
-                    **({"max_tokens": max_tok} if SUMMARY_MAX_TOKENS is not None else {}),
-                    **({"temperature": SUMMARY_TEMPERATURE} if SUMMARY_TEMPERATURE is not None else {}),
-                    messages=[
-                        {"role": "system", "content": build_summary_prompt()},
-                        {"role": "user", "content": (
-                            f"Summarize this '{tool_name}' tool output ({label}), "
-                            f"preserving all technical details:\n\n{text}"
-                        )},
-                    ],
+                    max_tokens=per_chunk_tokens,
+                    **({"temperature": SUMMARY_TEMPERATURE}
+                       if SUMMARY_TEMPERATURE is not None else {}),
+                    messages=self._summary_messages(prefix, fitted),
                 )
                 return completion.model_dump(exclude_none=True)["choices"][0]["message"]["content"].strip()
             except Exception as e:
                 print(f"[deepinfra] tool result summarization failed ({label}): {e}")
                 return ""
+
         labels = [f"part {i + 1}/{n}" if n > 1 else "full content" for i in range(n)]
         summaries = list(await asyncio.gather(*[
-            _do_summarize(c, l, per_chunk_tokens) for c, l in zip(chunks, labels)
+            _do_summarize(c, l) for c, l in zip(chunks, labels)
         ]))
         valid = [s for s in summaries if s]
         if not valid:
             return (result[:cap]
-                    + f"\n...[{len(result):,} chars — summarization failed, truncated at {cap:,}]")
+                    + f"\n...[original {len(result):,} chars; summarization could not "
+                      f"fit the summary model's budget, truncated to {cap:,}; full "
+                      f"output is preserved in the execution archive]")
         combined = "\n\n".join(valid)
         if len(combined) > cap:
-            final = await _do_summarize(combined[:chunk_size], "final merge", SUMMARY_MAX_TOKENS)
+            final = await _do_summarize(combined[:chunk_size], "final merge")
             if final:
                 return final
-            return combined[:cap] + f"\n...[truncated after summarization, {len(combined):,} chars]"
+            return (combined[:cap]
+                    + f"\n...[reduced to {cap:,} chars after summarization; full "
+                      f"output is preserved in the execution archive]")
         return combined
 
     async def receive_response(self):
@@ -1150,6 +1236,28 @@ class DeepInfraRunner:
             _tool_pipeline = ToolResultPipeline(
                 store.base, session_id=thread_id, workspace_id=workspace_path,
             )
+        _index_holder: dict[str, Any] = {}
+
+        def _failure_index_source():
+            """Built lazily from the live archive on each call.
+
+            Resolved at call time, not registry-construction time, so failures
+            recorded since the registry was built are discoverable. The client
+            is looked up through the holder because it is assigned immediately
+            below and captured by reference.
+            """
+            from core.context.projection import FailureIndex, build_failure_records
+
+            holder_client = _index_holder.get("client")
+            if holder_client is None:
+                return FailureIndex()
+            records = build_failure_records(
+                holder_client.messages,
+                session_id=thread_id,
+                workspace_id=workspace_path,
+            )
+            return FailureIndex(records)
+
         client = DeepInfraAgentClient(
             model=self._model.model_id,
             context_window=self._model.context_window,
@@ -1158,6 +1266,7 @@ class DeepInfraRunner:
                 output_cap=_OUTPUT_CAP, bash_timeout=_BASH_TIMEOUT_SECONDS,
                 pipeline=_tool_pipeline,
                 skills_catalog=skills_ctx.catalog if skills_ctx.enabled else None,
+                failure_index_source=_failure_index_source,
                 workflows_enabled=_cfg.AGENTGATE_WORKFLOWS_ENABLED,
                 workflow_registry_dir=_cfg.AGENTGATE_WORKFLOW_REGISTRY_DIR,
                 source_role="implementer",
@@ -1181,6 +1290,9 @@ class DeepInfraRunner:
         # class of defect where a blank window silently disabled every guard.
         client._budget = self._build_context_budget(self._model.model_id)
         client._workspace_id = workspace_path
+        # Resolve the failure-index handler against the live client, so it reads
+        # the archive as it stands at call time rather than a stale snapshot.
+        _index_holder["client"] = client
         await client.connect()
         self._clients[thread_id] = client
         self._session_workspace_paths[thread_id] = workspace_path

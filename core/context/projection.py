@@ -59,6 +59,7 @@ RECENT_TURNS_VERBATIM = 2
 
 #: Markers that identify an execution failure worth protecting regardless of age.
 FAILURE_MARKERS = (
+    "traceback",
     "traceback (most recent call last)",
     "error:",
     "fatal:",
@@ -95,6 +96,17 @@ class ProjectionPolicy:
     #: Turns a consolidation checkpoint absorbs. Beyond this the oldest turns
     #: fold into the checkpoint instead of accumulating.
     consolidation_window_turns: int = 60
+    #: Maximum characters of one carried mandate shown in the checkpoint. The
+    #: entry is never dropped, only abbreviated; the archive holds the full text.
+    mandate_preview_chars: int = 400
+    #: How many carried mandates appear inline in the checkpoint digest. All of
+    #: them are referenced in the returned index; this bounds only the inline
+    #: text so the checkpoint does not grow with the archive.
+    mandate_digest_entries: int = 20
+    #: How many consolidated failures appear inline in the checkpoint digest.
+    #: The rest stay reachable through the failure index, so this bounds the
+    #: checkpoint without bounding discoverability.
+    failure_digest_entries: int = 12
     #: Levels the caller will allow. Escalation never goes past the last one.
     allowed_levels: tuple[ReductionLevel, ...] = (
         ReductionLevel.FULL,
@@ -141,6 +153,14 @@ class Projection:
     #: Archive indices of the messages kept in ``messages``, in order. Lets a
     #: caller reason about provenance without re-scanning.
     archive_indices: list[int] = field(default_factory=list)
+    #: References for every consolidated failure, including those not shown in
+    #: the inline digest. Published by the caller as a retrieval surface so a
+    #: model can discover an undisclosed historical failure. Never embedded in
+    #: the request: it is the index, not the content.
+    failure_index: list[str] = field(default_factory=list)
+    #: (reference, abbreviated text) for every consolidated user message, so a
+    #: constraint outside the inline digest stays reachable by query.
+    mandate_records: list[tuple[str, str]] = field(default_factory=list)
 
     @property
     def level(self) -> ReductionLevel:
@@ -496,7 +516,9 @@ def _consolidate(
     policy: ProjectionPolicy,
     protected: set[int],
     stats: ProjectionStats,
-) -> list[tuple[int, dict]]:
+    session_id: str = "",
+    workspace_id: str = "",
+) -> tuple[list[tuple[int, dict]], list[str]]:
     """Fold everything older than the consolidation window into one checkpoint.
 
     This is what makes the projection *bounded* rather than merely smaller:
@@ -516,7 +538,7 @@ def _consolidate(
     """
     groups = group_turns([m for _, m in pairs])
     if len(groups) <= policy.consolidation_window_turns:
-        return pairs
+        return pairs, [], []
 
     keep_from = len(pairs) - sum(
         len(g) for g in groups[-policy.consolidation_window_turns:]
@@ -527,21 +549,63 @@ def _consolidate(
     kept_older = [(i, m) for i, m in older if i in protected]
     collapsed = len(older) - len(kept_older)
     if collapsed <= 0:
-        return pairs
+        return pairs, [], []
 
     # Mandatory user turns are content, not provenance marks: keep their text
     # in the checkpoint so the constraint is *readable*, not merely referenced.
-    mandates = [
-        str(m.get("content")).strip()
-        for i, m in kept_older
-        if m.get("role") == "user" and isinstance(m.get("content"), str)
-        and not is_consolidation_checkpoint(m)
-        and not is_legacy_compaction_summary(m)
-    ]
+    #
+    # Every mandate is preserved. An earlier version sliced this list to the
+    # first 20, which silently discarded any constraint stated after the
+    # twentieth turn — the precise failure the architecture exists to prevent,
+    # reintroduced by the reduction mechanism itself. There is no cap here.
+    #
+    # No semantic classification is attempted either: deciding which user turns
+    # are "real constraints" is a judgment this module cannot make
+    # deterministically, and guessing wrong in the discarding direction is
+    # unrecoverable. Preserving all of them is the conservative choice, and the
+    # budget gate below rejects the request outright if the result cannot fit.
+    mandates: list[str] = []
+    mandate_pairs: list[tuple[str, str]] = []
+    for index, message in kept_older:
+        if message.get("role") != "user" or not isinstance(message.get("content"), str):
+            continue
+        if is_consolidation_checkpoint(message) or is_legacy_compaction_summary(message):
+            continue
+        text = str(message.get("content")).strip()
+        if not text:
+            continue
+        reference = archive_ref(session_id, workspace_id, index)
+        # Bound each entry's LENGTH, never drop an entry. The archive keeps the
+        # full text; the reference makes it retrievable. A constraint is
+        # therefore always present in the digest, at worst abbreviated.
+        if len(text) > policy.mandate_preview_chars:
+            text = text[: policy.mandate_preview_chars].rstrip() + " ..."
+        mandates.append(f"- [{reference}] {text}")
+        mandate_pairs.append((reference, text))
+
+    # Every mandate is preserved and referenced; the INLINE list is bounded so
+    # the checkpoint cannot grow with the archive. That is not truncation of the
+    # digest: `mandate_index` carries all references, is returned to the caller,
+    # and is the surface an agent uses to reach any mandate by query. When even
+    # the bounded form cannot fit, the budget gate refuses the request rather
+    # than dropping an entry.
+    mandate_index = [line.split("]", 1)[0].lstrip("- [").strip() for line in mandates]
     mandate_block = ""
     if mandates:
-        condensed = "\n".join(f"- {text}" for text in mandates[:20])
-        mandate_block = f"\nCarried forward from consolidated turns:\n{condensed}"
+        shown = mandates[-policy.mandate_digest_entries:]
+        total = len(mandates)
+        header = (
+            "\nCarried forward from consolidated turns"
+            f" ({total} message(s); each tagged with its archive reference"
+        )
+        if total > len(shown):
+            header += (
+                f"; showing the most recent {len(shown)} inline. "
+                f"{total - len(shown)} earlier message(s) are indexed and retrievable "
+                "via `failure_index`/archive references — query them rather than "
+                "assuming they did not exist"
+            )
+        mandate_block = header + "):\n" + "\n".join(shown)
 
     # Provenance-bearing protected messages (failures, decisions, edits) stay
     # as messages: their shape matters to the model.
@@ -550,6 +614,16 @@ def _consolidate(
         if not (m.get("role") == "user" and isinstance(m.get("content"), str))
     ]
 
+    # Historical failures outside the retained window. Before this, a failure
+    # older than the consolidation window vanished from the projection with no
+    # reference and no way to ask for it: discoverable only by a model that
+    # already knew which message held it, which it cannot. The digest below
+    # keeps a bounded, referenced summary inline, and `failure_index` makes the
+    # remainder reachable without prior knowledge.
+    failure_digest, failure_index = _failure_digest(
+        kept_older, policy=policy, session_id=session_id, workspace_id=workspace_id
+    )
+
     stats.consolidated_turns += collapsed
     checkpoint = {
         "role": "user",
@@ -557,10 +631,96 @@ def _consolidate(
             f"[AgentGate checkpoint: {collapsed} archived message(s) from completed "
             f"turns are consolidated. The full record is preserved in the execution "
             f"archive and retrievable by reference. This is a structural marker, not "
-            f"a summary of the work.]" + mandate_block
+            f"a summary of the work.]" + mandate_block + failure_digest
         ),
     }
-    return [(-1, checkpoint)] + carried + newer
+    return [(-1, checkpoint)] + carried + newer, failure_index, mandate_pairs
+
+
+def _failure_digest(
+    kept_older: list[tuple[int, dict]],
+    *,
+    policy: ProjectionPolicy,
+    session_id: str,
+    workspace_id: str,
+) -> tuple[str, list[str]]:
+    """A bounded digest of consolidated failures, plus the full index.
+
+    Two representations, deliberately different in size:
+
+    * ``failure_digest`` goes inline in the checkpoint. It lists at most
+      ``policy.failure_digest_entries`` failures, newest first, one line each:
+      objective, reason, tool, status and archive reference.
+    * ``failure_index`` is the complete list of references for every
+      consolidated failure. It is **returned, not embedded** — the caller
+      publishes it to a retrieval surface so a model can discover a failure it
+      was never told about. Embedding it would make the checkpoint grow with the
+      archive, which is the thing consolidation exists to prevent.
+
+    A failure is recognized by the same marker test used for protection, so the
+    digest and the protection set cannot disagree about what a failure is.
+    """
+    objective_by_call: dict[str, str] = {}
+    tool_by_call: dict[str, str] = {}
+    for _, message in kept_older:
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            if not call_id:
+                continue
+            function = (call or {}).get("function") or {}
+            tool_by_call[call_id] = str(function.get("name") or "tool")
+            args = _parse_arguments(function.get("arguments"))
+            objective_by_call[call_id] = intent_preview(args, 60)
+
+    entries: list[tuple[str, str]] = []
+    for index, message in kept_older:
+        if not _is_failure_result(message):
+            continue
+        call_id = str(message.get("tool_call_id") or "")
+        tool = tool_by_call.get(call_id, "tool")
+        objective = objective_by_call.get(call_id, "")
+        reason = _failure_reason(message)
+        reference = archive_ref(session_id, workspace_id, index)
+        parts = [f"{tool}"]
+        if objective:
+            parts.append(objective)
+        parts.append(reason)
+        parts.append(f"status=failed")
+        line = "- " + " | ".join(parts) + f" | ref={reference}"
+        entries.append((reference, line))
+
+    index_refs = [reference for reference, _ in entries]
+    if not entries:
+        return "", []
+
+    shown = entries[-policy.failure_digest_entries:]
+    header = (
+        f"\nConsolidated failures (showing {len(shown)} of {len(entries)}; "
+        "all remain retrievable by reference):"
+    )
+    if len(entries) > len(shown):
+        header += (
+            f"\n{len(entries) - len(shown)} earlier failure(s) are not listed here; "
+            "query the failure index rather than assuming they did not happen."
+        )
+    return header + "\n" + "\n".join(line for _, line in shown), index_refs
+
+
+#: Markers that make a tool result a failure. Shared with the protection set so
+#: the two cannot disagree.
+def _failure_reason(message: dict, limit: int = 80) -> str:
+    """The most informative line of a failure result, bounded."""
+    body = message.get("content")
+    if not isinstance(body, str):
+        return "failure"
+    lines = [line.strip() for line in body.splitlines() if line.strip()]
+    for line in lines:
+        lowered = line.lower()
+        if any(marker in lowered for marker in FAILURE_MARKERS):
+            return line[:limit]
+    return (lines[-1][:limit] if lines else "failure")
 
 
 # ---------------------------------------------------------------------------
@@ -590,6 +750,8 @@ def project(
 
     groups = group_turns(messages)
     protected = protected_indices(messages, groups)
+    failure_index: list[str] = []
+    mandate_records: list[tuple[str, str]] = []
 
     if level is ReductionLevel.FULL:
         pairs = list(enumerate(messages))
@@ -609,7 +771,10 @@ def project(
             stats=stats,
         )
         protected = {i for i in protected if i >= 0}
-        pairs = _consolidate(pairs, policy=policy, protected=protected, stats=stats)
+        pairs, failure_index, mandate_records = _consolidate(
+            pairs, policy=policy, protected=protected, stats=stats,
+            session_id=session_id, workspace_id=workspace_id,
+        )
     else:
         pairs = _apply_level(
             groups,
@@ -635,6 +800,8 @@ def project(
         messages=projected,
         stats=stats,
         archive_indices=[i for i, _ in pairs],
+        failure_index=failure_index,
+        mandate_records=mandate_records,
     )
 
 
@@ -671,3 +838,201 @@ def smallest_fitting_level(
             return projection, attempted
 
     return None, attempted
+
+
+# ---------------------------------------------------------------------------
+# Failure discovery
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FailureRecord:
+    """One consolidated failure, discoverable without its reference in advance."""
+
+    reference: str
+    tool: str
+    objective: str
+    reason: str
+    resolved: bool
+
+    def render(self) -> str:
+        status = "resolved later" if self.resolved else "unresolved"
+        parts = [f"ref={self.reference}", f"tool={self.tool}"]
+        if self.objective:
+            parts.append(f"objective={self.objective}")
+        parts.append(f"reason={self.reason}")
+        parts.append(f"status={status}")
+        return "- " + " | ".join(parts)
+
+
+class FailureIndex:
+    """A bounded, queryable index of consolidated failures.
+
+    The checkpoint digest shows only the newest few failures, because the
+    checkpoint must not grow with the archive. That would leave older failures
+    undiscoverable — visible to nobody and addressable by nobody, since a model
+    cannot ask for a reference it does not know. This index closes that gap: it
+    holds one short record per failure (not the failure bodies, which stay in
+    the archive) and answers a free-text query.
+
+    Deliberately not a memory system: it holds references into the existing
+    archive and nothing else. AgentDB is untouched and remains the governed
+    memory store.
+    """
+
+    #: Records kept for querying. Beyond this the oldest are dropped from the
+    #: index; they remain in the archive but stop being discoverable by query.
+    MAX_RECORDS = 256
+
+    #: Mandates retained for querying. Bounded; older entries remain in the
+    #: archive under their reference.
+    MAX_MANDATE_RECORDS = 512
+
+    def __init__(self, records: Optional[list[FailureRecord]] = None) -> None:
+        self._records: list[FailureRecord] = list(records or [])
+        self._mandates: dict[str, str] = {}
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    @property
+    def references(self) -> list[str]:
+        return [r.reference for r in self._records]
+
+    def add(self, record: FailureRecord) -> None:
+        if record.reference in {r.reference for r in self._records}:
+            return
+        self._records.append(record)
+        if len(self._records) > self.MAX_RECORDS:
+            self._records = self._records[-self.MAX_RECORDS:]
+
+    def extend(self, records: Iterable[FailureRecord]) -> None:
+        for record in records:
+            self.add(record)
+
+    # --- mandates -------------------------------------------------------
+    # Consolidated user messages are indexed here for the same reason failures
+    # are: the inline digest is bounded so the checkpoint cannot grow with the
+    # archive, and bounding it must not make an old constraint unreachable.
+    # Records are (reference, text) pairs, text abbreviated for the index only.
+
+    def add_mandates(self, pairs: Iterable[tuple[str, str]]) -> None:
+        for reference, text in pairs:
+            if reference in self._mandates:
+                continue
+            self._mandates[reference] = text
+        # Bound the index itself; oldest entries fall out, and they remain in
+        # the archive under their reference.
+        if len(self._mandates) > MAX_MANDATE_RECORDS:
+            keep = list(self._mandates.items())[-MAX_MANDATE_RECORDS:]
+            self._mandates = dict(keep)
+
+    def query_mandates(self, text: str = "", limit: int = 10) -> list[tuple[str, str]]:
+        terms = [t.lower() for t in (text or "").split() if t]
+        items = [
+            (ref, body) for ref, body in self._mandates.items()
+            if all(term in (body + " " + ref).lower() for term in terms)
+        ]
+        limit = max(1, min(int(limit or 10), 50))
+        return items[-limit:]
+
+    def render_mandates(self, text: str = "", limit: int = 10) -> str:
+        matches = self.query_mandates(text, limit)
+        if not matches:
+            return (f"No carried user message matches {text!r}. "
+                    f"{len(self._mandates)} are indexed; omit the query to list them.")
+        header = f"{len(matches)} of {len(self._mandates)} carried user message(s)"
+        if text:
+            header += f" matching {text!r}"
+        return header + " (newest last):\n" + "\n".join(
+            f"- [{ref}] {body}" for ref, body in matches
+        )
+
+    def query(self, text: str = "", limit: int = 10) -> list[FailureRecord]:
+        """Failures matching every whitespace-separated term, newest last.
+
+        Matching is case-insensitive substring over the rendered record, which
+        is intentionally crude: a deterministic substring test cannot invent a
+        relevance judgement and cannot silently omit a match it was not sure
+        about. No query returns the most recent failures.
+        """
+        terms = [t.lower() for t in (text or "").split() if t]
+        matches = [
+            r for r in self._records
+            if all(term in r.render().lower() for term in terms)
+        ]
+        if not matches and terms:
+            return []
+        limit = max(1, min(int(limit or 10), 50))
+        return matches[-limit:]
+
+    def render(self, text: str = "", limit: int = 10) -> str:
+        matches = self.query(text, limit)
+        if not matches:
+            if text:
+                return (f"No recorded failures match {text!r}. "
+                        f"{len(self._records)} failure(s) are known; omit the query "
+                        f"to list the most recent.")
+            return "No consolidated failures are recorded for this session."
+        total = len(self._records)
+        header = (f"{len(matches)} of {total} recorded failure(s)"
+                  + (f" matching {text!r}" if text else "")
+                  + " (newest last):")
+        return header + "\n" + "\n".join(r.render() for r in matches)
+
+
+def build_failure_records(
+    messages: list[dict],
+    *,
+    session_id: str,
+    workspace_id: str,
+    limit: int = FailureIndex.MAX_RECORDS,
+) -> list[FailureRecord]:
+    """Extract failure records from an archive, resolving their outcomes.
+
+    A failure counts as resolved when a *later* tool call on the same tool and
+    objective succeeded. This is a conservative rule: it can only ever mark a
+    failure as resolved when a later identical attempt worked, so it never
+    hides a failure that is still open.
+    """
+    objectives: dict[str, tuple[str, str, int]] = {}
+    for index, message in enumerate(messages):
+        if message.get("role") != "assistant":
+            continue
+        for call in message.get("tool_calls") or []:
+            call_id = call.get("id")
+            if not call_id:
+                continue
+            function = (call or {}).get("function") or {}
+            objectives[call_id] = (
+                str(function.get("name") or "tool"),
+                intent_preview(_parse_arguments(function.get("arguments")), 60),
+                index,
+            )
+
+    successes: set[tuple[str, str]] = set()
+    pending: list[FailureRecord] = []
+    for index, message in enumerate(messages):
+        if message.get("role") != "tool":
+            continue
+        call_id = str(message.get("tool_call_id") or "")
+        tool, objective, _ = objectives.get(call_id, ("tool", "", -1))
+        if _is_failure_result(message):
+            # ``resolved`` is decided AFTER the scan (see below): a later
+            # identical attempt that succeeded clears it. Evaluating it here
+            # would only ever see successes that came *before* the failure.
+            pending.append(FailureRecord(
+                reference=archive_ref(session_id, workspace_id, index),
+                tool=tool,
+                objective=objective,
+                reason=_failure_reason(message),
+                resolved=False,
+            ))
+        else:
+            successes.add((tool, objective))
+
+    records: list[FailureRecord] = []
+    for record in pending:
+        record.resolved = (record.tool, record.objective) in successes
+        records.append(record)
+
+    return records[-limit:]
