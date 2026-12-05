@@ -137,33 +137,38 @@ async def _run_and_reply(runner, platform, thread_id, channel, prompt, workspace
     async def thread_post(text):
         await _post(channel, thread_id, text)
 
-    async def cleanup():
+    try:
+        try:
+            response, session_id = await runner.run_prompt(
+                thread_id=thread_id,
+                workspace_path=workspace_path,
+                prompt=prompt,
+                resume_session_id=resume_session_id,
+                post_fn=thread_post,
+                message_id=message_ts,
+                platform=platform,
+            )
+        except TaskInterrupted:
+            response, status = "🛑 Cancelled.", "octagonal_sign"
+        except RuntimeError as e:
+            response, status = f"❌ Error: {str(e)[:1500]}", "x"
+        else:
+            platform.session_store.update_session_id(thread_id, session_id)
+            status = "white_check_mark"
+
+        try:
+            await _deliver(channel, thread_id, response or "")
+        except Exception as exc:
+            # Slack may have accepted earlier chunks (or the last one before a
+            # transport failure). Reposting the reply could duplicate them.
+            print(f"[slack] Reply delivery unconfirmed for message {message_ts}: {type(exc).__name__}")
+            status = "warning"
+        await _add_reaction(channel, message_ts, status)
+    finally:
         watchdog.cancel()
+        await asyncio.gather(watchdog, return_exceptions=True)
         await _remove_reaction(channel, message_ts, THINKING_EMOJI)
         await _remove_reaction(channel, message_ts, config.SLOW_RESPONSE_EMOJI)
-
-    try:
-        response, session_id = await runner.run_prompt(
-            thread_id=thread_id,
-            workspace_path=workspace_path,
-            prompt=prompt,
-            resume_session_id=resume_session_id,
-            post_fn=thread_post,
-            message_id=message_ts,
-            platform=platform,
-        )
-    except TaskInterrupted:
-        await cleanup()
-        await _post(channel, thread_id, "🛑 Cancelled.")
-        return
-    except RuntimeError as e:
-        await cleanup()
-        await _post(channel, thread_id, f"❌ Error: {str(e)[:1500]}")
-        return
-
-    await cleanup()
-    platform.session_store.update_session_id(thread_id, session_id)
-    await _deliver(channel, thread_id, response or "")
 
 
 # ---------------------------------------------------------------------------
@@ -290,29 +295,41 @@ def _register_handlers(platform: PlatformConfig):
         start_msg = classify_session(
             meta, False,
         ).opener(idle_notified=idle_notified_at(meta) is not None)
-        await _post(
-            channel, thread_id,
-            f"{start_msg}...\n"
-            f"When the agent needs permission (e.g. git commit/push), you'll be asked "
-            f"`@bot yes` / `@bot no` right here.",
-        )
+        # The session instructions ride on the opening message instead of a
+        # follow-up, so the only later post is the reply itself. A separate
+        # "✅ Session active" post could not be conditional on the turn
+        # succeeding, so a first turn that failed still announced success.
+        #
+        # This announcement is best-effort. It used to be unguarded, so a Slack
+        # failure here raised out of the handler and the turn never ran: the
+        # user saw no reply and no terminal reaction at all. The outcome that
+        # matters is the reaction on the user's own message, applied by
+        # _run_and_reply, so a failed announcement must not suppress it.
+        try:
+            await _post(
+                channel, thread_id,
+                f"{start_msg}...\n"
+                f"When the agent needs permission (e.g. git commit/push), you'll be asked "
+                f"`@bot yes` / `@bot no` right here.\n"
+                f"Tag me in this thread to continue.\n"
+                f"Commands: `@bot stop session` · `@bot session status`",
+            )
+        except Exception as exc:
+            print(f"[slack] Could not post the session opener for message {message_ts}: "
+                  f"{type(exc).__name__}")
 
         workspace_path = store.ensure_workspace(
             thread_id, claude_settings=wants_claude_settings(runner)
         )
         store.register_session(thread_id, channel, workspace_path)
         meta = store.get_session_meta(thread_id)
+        # The terminal reaction on the user's message (✅ / ❌ / 🛑 / ⚠️) is the
+        # only outcome signal for a first turn too.
         await _run_and_reply(
             runner, platform, thread_id, channel, clean_text,
             workspace_path=workspace_path,
             resume_session_id=meta.get("session_id"),
             message_ts=message_ts,
-        )
-
-        await _post(
-            channel, thread_id,
-            "✅ Session active. Tag me in this thread to continue.\n"
-            "Commands: `@bot stop session` · `@bot session status`",
         )
 
 
