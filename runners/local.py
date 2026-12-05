@@ -57,6 +57,7 @@ from core.tools.arguments import (
     RepeatTracker,
     FailureSignature,
     error_text,
+    operation_identity,
     parse_arguments,
     prepare_arguments,
 )
@@ -665,6 +666,44 @@ class LocalAgentClient:
             failure_kind=failure_kind, executed=executed,
         ))
 
+    def _skip_remaining_calls(self, tool_calls, *, already_answered: str,
+                              name: str, count: int, kind: str) -> None:
+        """Answer the calls in this batch that will not run.
+
+        The provider requires exactly one ``tool`` message per ``tool_call`` in
+        the preceding assistant message. When the repeat guard ends the turn
+        part-way through a batch, the calls after it would otherwise have no
+        result, and the *next* request is rejected as malformed — turning a
+        bounded tool loop into a dead session.
+
+        These calls are recorded as skipped and are never executed, so a refused
+        loop still cannot produce a side effect. ``executed=False`` keeps that
+        distinction in the structured record even though the provider-facing
+        message looks like any other failure.
+        """
+        skipped = [
+            tc for tc in tool_calls
+            if tc["id"] != already_answered
+            and not any(m.get("tool_call_id") == tc["id"]
+                        for m in self.messages if m.get("role") == "tool")
+        ]
+        if not skipped:
+            return
+        reason = (
+            f"SKIPPED: tool loop stopped after '{name}' failed the same way "
+            f"{count} times in a row ({kind}). This call was not executed."
+        )
+        for tc in skipped:
+            self.messages.append({
+                "role": "tool",
+                "tool_call_id": tc["id"],
+                "content": reason,
+            })
+            self._record_execution(
+                tc["id"], tc["function"]["name"], "skipped", "loop_stopped",
+                executed=False,
+            )
+
     async def receive_response(self):
         for _ in range(self.max_tool_iterations):
             try:
@@ -779,6 +818,11 @@ class LocalAgentClient:
                     _res = await self._run_handler(tool, args)
                     result_text = _res.text
 
+                # Did a handler actually run? A refusal, an unknown tool and a
+                # permission denial all end the call without executing, and the
+                # repeat guard must treat them differently from a real operation
+                # that failed (see FailureSignature.build).
+                _executed = _res is not None
                 if not failure_kind and _res is not None:
                     status = _res.status
                     failure_kind = _res.failure_kind
@@ -813,10 +857,23 @@ class LocalAgentClient:
                 # streak; a different failure is debugging, not a spiral.
                 if status == "ok":
                     self._repeat_tracker.record_success()
-                elif self._repeat_tracker.record_failure(FailureSignature(
-                    tool=name, kind=failure_kind or "execution",
-                    detail=str(result_text)[:160],
+                elif self._repeat_tracker.record_failure(FailureSignature.build(
+                    name, failure_kind or "execution", args,
+                    refused=not _executed,
+                    parse_failure=(preparsed[tc["id"]].failure
+                                   if not preparsed[tc["id"]].ok else None),
                 )):
+                    # The remaining calls in this batch will never run, but the
+                    # assistant message already announced all of them. Every
+                    # tool_call needs a matching tool result or the next request
+                    # is malformed — the provider rejects the turn, and the
+                    # session is left unable to continue. Record them as skipped
+                    # WITHOUT executing: no side effect, valid history.
+                    self._skip_remaining_calls(
+                        tool_calls, already_answered=tc["id"], name=name,
+                        count=self._repeat_tracker.count,
+                        kind=failure_kind or "execution",
+                    )
                     yield ResultMessage(
                         session_id=self.session_id, is_error=True,
                         result=(

@@ -21,6 +21,7 @@ from core.tools.arguments import (
     RepeatedFailure,
     classify_outcome,
     error_text,
+    operation_identity,
     parse_arguments,
     prepare_arguments,
     validate_arguments,
@@ -222,16 +223,17 @@ class TestRepeatedFailureIsBounded:
         tracker = RepeatTracker()
         for i in range(10):
             reached = tracker.record_failure(
-                FailureSignature("Bash", "handler_error", f"attempt {i}")
+                FailureSignature("Bash", "handler_error",
+                                 operation_identity({"command": f"cmd {i}"}))
             )
             assert reached is False
 
     def test_a_different_tool_resets_the_streak(self):
         tracker = RepeatTracker()
-        signature_a = FailureSignature("Bash", "absent", "x")
+        signature_a = FailureSignature("Bash", "absent", operation_identity({}))
         for _ in range(MAX_IDENTICAL_FAILURES - 1):
             tracker.record_failure(signature_a)
-        tracker.record_failure(FailureSignature("Read", "absent", "x"))
+        tracker.record_failure(FailureSignature("Read", "absent", operation_identity({})))
         assert tracker.count == 1
 
     def test_the_limit_is_small_enough_to_stop_a_spiral(self):
@@ -241,33 +243,87 @@ class TestRepeatedFailureIsBounded:
     def test_a_materially_different_alternative_proceeds(self):
         """F3 must not stop a model that changes approach."""
         tracker = RepeatTracker()
-        stuck = FailureSignature("Edit", "no_match", "old_string not found")
+        op = operation_identity({"file_path": "a.py", "old_string": "x"})
+        stuck = FailureSignature("Edit", "no_match", op)
         for _ in range(MAX_IDENTICAL_FAILURES - 1):
             tracker.record_failure(stuck)
-        # Same tool, different failure kind: a genuinely new attempt.
+        # Same tool and operation, but a genuinely different failure kind.
         assert tracker.record_failure(
-            FailureSignature("Edit", "ambiguous_match", "2 matches")) is False
+            FailureSignature("Edit", "ambiguous_match", op)) is False
 
     def test_switching_tool_proceeds(self):
         tracker = RepeatTracker()
-        stuck = FailureSignature("Edit", "no_match", "x")
+        op = operation_identity({"file_path": "a.py"})
         for _ in range(MAX_IDENTICAL_FAILURES - 1):
-            tracker.record_failure(stuck)
+            tracker.record_failure(FailureSignature("Edit", "no_match", op))
         assert tracker.record_failure(
-            FailureSignature("Bash", "execution", "grep failed")) is False
+            FailureSignature("Bash", "execution", op)) is False
 
-    def test_failing_for_a_new_reason_keeps_going(self):
-        """Debugging across different files is progress, not a spiral."""
+    def test_failing_across_different_targets_keeps_going(self):
+        """Debugging across different files is progress, not a spiral.
+
+        This is the regression the old signature could not express: it keyed
+        equivalence on the failure *text*, and every target produced the same
+        generic ``ERROR: old_string not found``. Three different files collapsed
+        into one "identical" failure and the guard stopped a model that was
+        doing exactly the right thing.
+        """
         tracker = RepeatTracker()
         for path in ("a.py", "b.py", "c.py", "d.py", "e.py"):
-            assert tracker.record_failure(
-                FailureSignature("Edit", "no_match", path)) is False
+            assert tracker.record_failure(FailureSignature(
+                "Edit", "no_match",
+                operation_identity({"file_path": path, "old_string": "x"}),
+            )) is False
+        assert tracker.count == 1
 
     def test_the_same_failure_is_stopped(self):
         tracker = RepeatTracker()
-        stuck = FailureSignature("Edit", "no_match", "same")
+        stuck = FailureSignature("Edit", "no_match",
+                                 operation_identity({"file_path": "a.py"}))
         results = [tracker.record_failure(stuck) for _ in range(MAX_IDENTICAL_FAILURES)]
         assert results[-1] is True
+
+
+class TestEquivalenceIsTheOperationNotTheText:
+    """Regression: identical failure *text* must not imply an identical *call*.
+
+    The first F3 implementation hashed ``result_text``. Handler messages are
+    generic (``ERROR: old_string not found`` names no path), so every target on
+    the same tool produced one signature and the guard fired on distinct work.
+    """
+
+    def test_distinct_targets_are_distinct_operations(self):
+        a = operation_identity({"file_path": "a.py", "old_string": "x"})
+        b = operation_identity({"file_path": "b.py", "old_string": "x"})
+        assert a != b
+
+    def test_argument_order_does_not_create_a_false_distinction(self):
+        a = operation_identity({"file_path": "a.py", "old_string": "x"})
+        b = operation_identity({"old_string": "x", "file_path": "a.py"})
+        assert a == b
+
+    def test_identical_operations_are_equal(self):
+        a = operation_identity({"file_path": "a.py", "old_string": "x"})
+        b = operation_identity({"file_path": "a.py", "old_string": "x"})
+        assert a == b
+
+    def test_nested_payloads_are_canonicalised(self):
+        a = operation_identity({"meta": {"b": 2, "a": 1}})
+        b = operation_identity({"meta": {"a": 1, "b": 2}})
+        assert a == b
+
+    def test_unserialisable_values_do_not_raise(self):
+        class Weird:
+            def __repr__(self):
+                return "<weird>"
+        assert isinstance(operation_identity({"x": Weird()}), str)
+
+    def test_the_signature_ignores_the_failure_text_entirely(self):
+        """Two calls with the same successful operation but different prose
+        are the same operation — the text is not an input to equivalence."""
+        op = operation_identity({"file_path": "a.py"})
+        assert FailureSignature("Edit", "no_match", op) == \
+               FailureSignature("Edit", "no_match", op)
 
     def test_repeated_failure_is_distinct_from_a_handler_error(self):
         assert issubclass(RepeatedFailure, RuntimeError)

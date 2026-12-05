@@ -251,19 +251,86 @@ def classify_outcome(outcome: dict, result_text) -> tuple:
     return "ok", ""
 
 
+def operation_identity(args) -> str:
+    """A stable, order-independent identity for the *operation* being attempted.
+
+    Built from the validated arguments, never from failure text. Two calls that
+    would do the same thing get the same identity; two calls against different
+    targets do not, even when the handler returns byte-identical prose.
+
+    This exists because the first F3 implementation keyed equivalence on
+    ``result_text``. Three ``Edit`` calls against three different files each
+    returned the same generic ``ERROR: old_string not found``, so they collapsed
+    into one signature and the guard stopped a model that was doing sensible
+    debugging across distinct targets.
+
+    Nested dicts/lists are canonicalised (sorted keys, JSON-safe values) so an
+    ordering difference in a serialised payload cannot masquerade as a new
+    operation.
+    """
+    if not isinstance(args, dict):
+        return repr(args)
+    canonical = {
+        str(key): _canonical_value(value)
+        for key, value in sorted(args.items(), key=lambda kv: str(kv[0]))
+    }
+    try:
+        return json.dumps(canonical, sort_keys=True, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return repr(canonical)
+
+
+def _canonical_value(value):
+    """Recursively normalise a value into something JSON-stable."""
+    if isinstance(value, dict):
+        return {str(k): _canonical_value(v) for k, v in sorted(
+            value.items(), key=lambda kv: str(kv[0]))}
+    if isinstance(value, (list, tuple)):
+        return [_canonical_value(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
 @dataclass(frozen=True)
 class FailureSignature:
     """A repeatable identity for one failure.
 
     Two failures are "equivalent" only when they are the same tool, the same
-    failure kind, and the same offending detail. A model that tries a different
-    tool, or fails differently, is debugging — not spiralling — and resets the
-    counter.
+    structured failure kind, and the same *operation* — where the operation is
+    derived from the validated arguments (see :func:`operation_identity`), not
+    from the handler's output text.
+
+    The distinction matters: a model retrying one broken call is spiralling;
+    a model failing against three different targets is debugging. Keying on the
+    failure text made those indistinguishable, because the same generic message
+    is produced for every target.
     """
 
     tool: str
     kind: str
-    detail: str
+    operation: str
+
+    @classmethod
+    def build(cls, tool: str, kind: str, args, *, refused: bool = False,
+              parse_failure: Optional["ParseFailure"] = None) -> "FailureSignature":
+        """Build the signature for one failed call.
+
+        Refused calls are keyed on *what was wrong with the request*, not on the
+        arguments. A call rejected for ``missing_required`` carries whatever
+        partial payload the model happened to send, so hashing those arguments
+        would make every malformed attempt a distinct "operation" and no
+        refusal spiral would ever reach the bound — the exact D-4 pattern
+        (fifteen calls, each differently broken) that this guard exists to
+        stop. The operation is therefore the failure mode itself.
+
+        Executed calls keep the real operation, because a handler that failed
+        against a different target is genuinely a different attempt.
+        """
+        if refused:
+            return cls(tool=tool, kind=kind,
+                       operation=f"<refused:{parse_failure or 'invalid'}>")
+        return cls(tool=tool, kind=kind, operation=operation_identity(args))
 
 
 @dataclass(frozen=True)
