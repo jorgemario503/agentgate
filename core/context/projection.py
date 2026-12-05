@@ -590,12 +590,16 @@ def _consolidate(
         mandates.append(f"- [{reference}] {text}")
         mandate_pairs.append((reference, text))
 
-    # Every mandate is preserved and referenced; the INLINE list is bounded so
-    # the checkpoint cannot grow with the archive. That is not truncation of the
-    # digest: `mandate_index` carries all references, is returned to the caller,
-    # and is the surface an agent uses to reach any mandate by query. When even
-    # the bounded form cannot fit, the budget gate refuses the request rather
-    # than dropping an entry.
+    # Every mandate's COMPLETE text is preserved and referenced. The mandate
+    # block therefore grows with the number of consolidated user messages; it is
+    # NOT constant-sized, and an earlier comment claiming otherwise was wrong.
+    #
+    # Activated requests stay bounded because the budget gate refuses any
+    # request the mandatory set cannot fit. Some histories must eventually be
+    # rejected, and that refusal is the correct outcome rather than a silent
+    # omission or an abbreviation. `mandate_index` carries all references for
+    # on-demand retrieval, which complements — but never substitutes for —
+    # active inclusion.
     mandate_index = [line.split("]", 1)[0].lstrip("- [").strip() for line in mandates]
     mandate_block = ""
     if mandates:

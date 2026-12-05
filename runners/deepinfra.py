@@ -24,7 +24,7 @@ from core.config import (
 from core.agentdb import AgentDBSurface, prune_session_directories
 from core.context.cache_key import cache_key_kwargs, retry_without_cache_key
 from core.context.budget import ContextBudgetExceeded
-from core.context.projection import ProjectionPolicy, smallest_fitting_level
+from core.context.projection import ProjectionPolicy, project, smallest_fitting_level
 from core.history import JsonFileHistoryStore
 from core.prompts import (
     apply_system_prompt,
@@ -103,6 +103,42 @@ def _extract_dirs(text: str, workspace_path: str = "") -> list[str]:
     from core.context.dir_evidence import extract_existing_dirs
     return extract_existing_dirs(text, workspace_path=workspace_path)
 
+#: Substrings that identify a provider CONTEXT-LIMIT rejection specifically.
+#: Deliberately narrow: an unrelated HTTP 400 (bad model, malformed payload,
+#: permissions) must never be treated as a context problem and retried.
+_CONTEXT_LIMIT_MARKERS = (
+    "maximum context length",
+    "context length",
+    "context_length_exceeded",
+    "reduce the length of the messages",
+    "too many tokens",
+    "exceeds the maximum",
+)
+
+
+def _is_context_limit_error(exc: BaseException) -> bool:
+    """True only for a provider rejection about context size.
+
+    Matches the message body and, where present, the provider's structured
+    error ``code``. Anything else is not a context error.
+    """
+    for attr in ("code", "type"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, str) and value == "context_length_exceeded":
+            return True
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            if error.get("code") == "context_length_exceeded":
+                return True
+            text = str(error.get("message", ""))
+            if any(m in text.lower() for m in _CONTEXT_LIMIT_MARKERS):
+                return True
+    message = str(exc).lower()
+    return any(marker in message for marker in _CONTEXT_LIMIT_MARKERS)
+
+
 def resolve_model(value: str | None) -> ModelSpec:
     raw = (value or settings_for("deepinfra").model or "").strip()
     if not raw:
@@ -125,6 +161,9 @@ COMPACT_TRIGGER_RATIO = 0.7
 #: Maximum auxiliary summarisation requests in flight at once. Bounds
 #: concurrent expenditure and avoids provider rate-limit bursts.
 AUX_MAX_CONCURRENCY = 3
+#: How many times a provider-reported context-limit rejection may be retried
+#: with a stronger reduction. Strictly bounded: each attempt is re-measured.
+CLM_RECOVERY_ATTEMPTS = 2
 #: Maximum chunks one oversized tool result may be split into. Beyond this the
 #: remainder is archived and explicitly reported as not summarised, rather than
 #: silently queued.
@@ -447,20 +486,38 @@ class DeepInfraAgentClient:
             return outgoing
 
         schema_list = [t.schema for t in self.tools.values()] if self.tools else []
-        estimate = lambda msgs: budget.measure(msgs, tool_schemas=schema_list).estimated_input
+
+        # Capture the per-request injections ONCE, before selection.
+        #
+        # Reduction selection must measure what will actually be sent. An
+        # earlier version fitted the archive-derived projection alone and only
+        # added ephemeral context and skill restoration afterwards, so a
+        # projection that fit on its own but not once rendered was rejected
+        # outright instead of escalating to a stronger level that would have
+        # fitted. Capturing here also avoids re-running the stateful skill
+        # reactivation lookup once per candidate level.
+        injections = self._request_injections()
+
+        def render(messages: list[dict]) -> list[dict]:
+            """The complete outgoing request for a candidate projection."""
+            return self._render_request(messages, injections)
 
         projection, attempted = smallest_fitting_level(
             self.messages,
-            fits=lambda msgs: budget.fits(msgs, tool_schemas=schema_list),
+            fits=lambda msgs: budget.fits(
+                render(msgs), tool_schemas=schema_list
+            ),
             policy=self._projection_policy,
             session_id=self.session_id,
             workspace_id=self._workspace_id,
-            estimate=estimate,
+            estimate=lambda msgs: budget.measure(
+                render(msgs), tool_schemas=schema_list
+            ).estimated_input,
         )
 
         if projection is None:
             report = budget.measure(
-                self.messages,
+                render(self.messages),
                 tool_schemas=schema_list,
                 reduction_level=int(attempted[-1].level) if attempted else 0,
                 reduction_passes=len(attempted),
@@ -469,9 +526,9 @@ class DeepInfraAgentClient:
             self._emit_budget_event(report, event="rejected")
             raise ContextBudgetExceeded(report)
 
-        # Re-splice this turn's ephemeral context onto the projected view.
-        # Projection works on the archive, which does not carry it.
-        projected = self._with_ephemeral_context(projection.messages)
+        # Render the selected projection into the complete outgoing request,
+        # using the same captured injections selection was measured with.
+        projected = render(projection.messages)
 
         # The gate measures what will ACTUALLY be sent. A projection that fits
         # the archive can still exceed the budget once ephemeral context, skill
@@ -495,6 +552,47 @@ class DeepInfraAgentClient:
 
         self._emit_budget_event(report, event="permitted")
         return projected
+
+    def _request_injections(self) -> dict:
+        """Capture this request's out-of-archive messages exactly once.
+
+        Skill reactivation is stateful (it records what it restored), so it must
+        not be re-evaluated once per candidate reduction level. Capturing the
+        result here keeps selection pure and repeatable.
+        """
+        return {
+            "ephemeral": self._ephemeral_context,
+            "skills": list(self._skill_reactivation_messages()),
+        }
+
+    def _render_request(self, messages: list[dict], injections: dict) -> list[dict]:
+        """Insert captured injections into a candidate projection.
+
+        Placement mirrors ``_build_outgoing_messages``: skill messages first,
+        then the ephemeral block, both immediately before the newest user turn.
+        Skill content keeps its lower-trust USER role and is never promoted to
+        system.
+        """
+        rendered = list(messages)
+        skills = injections.get("skills") or []
+        ephemeral = injections.get("ephemeral")
+        if not (skills or ephemeral):
+            return rendered
+
+        for i in range(len(rendered) - 1, -1, -1):
+            if rendered[i].get("role") == "user":
+                for message in reversed(skills):
+                    rendered.insert(i, dict(message))
+                if ephemeral:
+                    rendered.insert(i, {"role": "system", "content": ephemeral})
+                break
+        else:
+            # No user turn (degenerate): still deliver the mandatory injections.
+            for message in reversed(skills):
+                rendered.insert(0, dict(message))
+            if ephemeral:
+                rendered.insert(0, {"role": "system", "content": ephemeral})
+        return rendered
 
     def _with_ephemeral_context(self, messages: list[dict]) -> list[dict]:
         """Re-attach this turn's per-request messages to a projected view.
@@ -675,24 +773,109 @@ class DeepInfraAgentClient:
                     **kwargs, **cache_kwargs
                 )
             except Exception as exc:
+                if _is_context_limit_error(exc):
+                    raise  # handled below, with recovery
                 # A server that rejects the cache key must not cost the turn.
                 if not cache_kwargs or not retry_without_cache_key(exc):
                     raise
                 completion = await self._client.chat.completions.create(**kwargs)
         except Exception as exc:
-            state = self._reasoning_state()
-            if state.level != "off":
-                # Classify once; a rejection disables reasoning for this thread.
-                state.state, state.detail = classify_outcome(
-                    request_failed=True, error_message=str(exc), reasoning_text="",
+            if _is_context_limit_error(exc):
+                # The provider says the request is too large even though our
+                # own estimate permitted it. Our estimator is approximate, and
+                # the provider's tokenizer is authoritative, so trust the
+                # provider and recover by escalating reduction — never by
+                # raising the configured limit, which would be inventing
+                # capacity we do not have.
+                completion = await self._recover_from_context_limit(
+                    exc, kwargs, cache_kwargs
                 )
-                if state.state == "rejected":
-                    state.level = "off"
-            raise
+            else:
+                state = self._reasoning_state()
+                if state.level != "off":
+                    # Classify once; a rejection disables reasoning for this thread.
+                    state.state, state.detail = classify_outcome(
+                        request_failed=True, error_message=str(exc), reasoning_text="",
+                    )
+                    if state.state == "rejected":
+                        state.level = "off"
+                raise
         data = completion.model_dump(exclude_none=True)
         self._record_reasoning(data)
         self._emit_usage(data)
         return data
+
+    async def _recover_from_context_limit(self, exc, kwargs: dict, cache_kwargs: dict):
+        """Recover from a provider context-limit rejection, or fail explicitly.
+
+        Recovery escalates to a *stronger* approved reduction level and
+        re-sends. It never raises the configured limit: the provider rejected a
+        request our estimator passed, so the honest response is to send less,
+        not to claim more capacity.
+
+        Bounded by ``CLM_RECOVERY_ATTEMPTS``. Each attempt is re-rendered from
+        the archive and re-measured by the same gate before transport, so a
+        recovery attempt cannot itself ship an unmeasured request.
+        """
+        from core.context.projection import ReductionLevel
+
+        budget = self._context_budget()
+        if budget is None:
+            raise exc
+
+        injections = self._request_injections()
+        last_level = int(getattr(self._last_budget_report, "reduction_level", 0)) \
+            if self._last_budget_report else 0
+
+        for attempt in range(1, CLM_RECOVERY_ATTEMPTS + 1):
+            stronger = [lvl for lvl in self._projection_policy.allowed_levels
+                        if int(lvl) > last_level]
+            if not stronger:
+                break
+            for level in stronger:
+                candidate = project(
+                    self.messages, level=level,
+                    policy=self._projection_policy,
+                    session_id=self.session_id,
+                    workspace_id=self._workspace_id,
+                )
+                rendered = self._render_request(candidate.messages, injections)
+                schema_list = [t.schema for t in self.tools.values()] if self.tools else []
+                report = budget.measure(rendered, tool_schemas=schema_list,
+                                        reduction_level=int(level),
+                                        reduction_passes=attempt)
+                if not report.permitted:
+                    continue
+                # Re-measured and permitted: this is safe to send.
+                self._last_budget_report = report
+                self._emit_budget_event(report, event="permitted", auxiliary=True)
+                retry_kwargs = dict(kwargs)
+                retry_kwargs["messages"] = rendered
+                try:
+                    return await self._client.chat.completions.create(
+                        **retry_kwargs, **cache_kwargs
+                    )
+                except Exception as retry_exc:
+                    if not _is_context_limit_error(retry_exc):
+                        raise
+                    last_level = int(level)
+                    break
+            else:
+                last_level = int(stronger[-1])
+
+        # No stronger permitted representation exists.
+        report = self._last_budget_report
+        diagnostic = (
+            "The provider rejected this request as too large even though the "
+            "local estimate permitted it, and no stronger approved reduction "
+            "could fit while preserving mandatory content. "
+            f"Recovery attempts: {CLM_RECOVERY_ATTEMPTS}. "
+            "Options: raise the model's context limit explicitly, lower the "
+            "output reservation, or shorten the mandatory content."
+        )
+        if report is not None:
+            self._emit_budget_event(report, event="rejected", auxiliary=True)
+        raise RuntimeError(f"Context-limit recovery failed. {diagnostic}") from exc
 
     def _record_reasoning(self, data: dict) -> None:
         state = self._reasoning_state()
@@ -823,6 +1006,22 @@ class DeepInfraAgentClient:
         except Exception as e:
             print(f"[clm] tool result not archived ({tool_name}): {e}")
             return ""
+
+    @staticmethod
+    def _unarchived_notice(text: str, tool_name: str, cap: int) -> str:
+        """Preserve an unarchived oversized result verbatim, with a banner.
+
+        The text is returned UNCHANGED apart from a leading marker, because
+        discarding any of it would destroy the only copy. The marker tells the
+        model (and any later reader) that this result is oversized because
+        archival was unavailable, so a budget refusal caused by it is explained.
+        """
+        banner = (
+            f"[{tool_name} output, {len(text):,} chars, retained in full: archival "
+            f"storage was unavailable, so no reduced copy could be offered "
+            f"without discarding the original]\n"
+        )
+        return banner + text
 
     async def _summarize_tool_result(
         self, result: str, tool_name: str, *, archive_ref_id: str = ""
@@ -1032,11 +1231,28 @@ class DeepInfraAgentClient:
                         result_text, tool_name=name)
                 cap = self._max_tool_result_chars
                 if not _is_skill_read and len(result_text) > cap:
-                    print(f"[deepinfra] tool '{name}' returned {len(result_text):,} chars "
-                          f"(cap {cap:,}) — chunk-summarizing")
-                    result_text = await self._summarize_tool_result(
-                        result_text, name, archive_ref_id=archive_ref_id
-                    )
+                    if archive_ref_id:
+                        print(f"[deepinfra] tool '{name}' returned {len(result_text):,} chars "
+                              f"(cap {cap:,}) — chunk-summarizing")
+                        result_text = await self._summarize_tool_result(
+                            result_text, name, archive_ref_id=archive_ref_id
+                        )
+                    else:
+                        # No durable copy exists, so reduction would replace the
+                        # ONLY surviving original with a summary. Keep the raw
+                        # text instead; the budget gate will refuse the request
+                        # if it does not fit, which is the correct trade.
+                        #
+                        # This used to summarise anyway with a warning. A
+                        # warning is not a recovery path: once the reduction had
+                        # run, the original was gone and no later reader could
+                        # tell that the model had been shown a lossy view.
+                        print(f"[clm] tool '{name}' result NOT archived "
+                              f"({len(result_text):,} chars); retaining the "
+                              f"original in history rather than reducing it")
+                        result_text = self._unarchived_notice(
+                            result_text, name, cap
+                        )
                 self.messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],

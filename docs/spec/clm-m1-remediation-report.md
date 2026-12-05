@@ -192,3 +192,36 @@ agent's assessment of its own remediation is self-review.
 Recommended next action: obtain genuine independent review of `944bf1e`, then run
 the capped evaluation ($0 spent so far, ≤ $5.00 ceiling) and calibrate the
 estimator from its first real responses.
+
+## Known limitations (final M1 statement)
+
+These are documented rather than solved, and M1 should be reviewed with them in view.
+
+**Mandatory content may grow with archive size.** Every consolidated user message
+is carried complete, so the projection's mandate block scales with the number of
+distinct user turns. It is not constant-sized. Bounded context means *bounded
+permitted requests*: the budget gate refuses any request whose mandatory set
+cannot fit, and some sufficiently long histories must eventually be rejected
+rather than silently narrowed. That refusal is the designed outcome.
+
+**The estimator is approximate.** `max(chars/2.2, piece_count)` is conservative
+against the fixture set and never claimed as an upper bound. Provider tokenizers
+vary; the provider remains authoritative, which is why a provider-reported
+context-limit rejection triggers bounded re-reduction (EXT-09) rather than being
+treated as impossible.
+
+**Behavioural continuity is not established by deterministic tests.** The suite
+proves that mandatory content is *present in the outgoing request* and that
+failures are *discoverable*. Whether a model acts on either is a model-level
+question the deterministic suite does not answer; the costed evaluation is the
+instrument for that and has not been run.
+
+**Historical failures are bounded, mandate content is not.** The failure digest
+is fixed at 12 inline entries with the remainder indexed; the mandate block has
+no such cap. The asymmetry is deliberate and reflects the invariant: constraints
+must be actively present, failures need only be discoverable.
+
+**Deferred deliberately:** projection caching and performance optimisation,
+intelligent constraint lifecycle management, the handoff coordinator,
+Fireworks/local runner integration, advanced task-state management, and M2 tool
+argument validation.
