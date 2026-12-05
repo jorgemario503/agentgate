@@ -146,6 +146,35 @@ specified only against such evidence, with duplicate-episode, intact-history,
 missing-history, unrelated-summary and reused-thread-id cases, plus a rollback flag and
 separate verification of Claude's tool and native resume behaviour.
 
+## Neutral asset API — prerequisite for adoption
+
+AgentDB now exposes a neutral, mechanism-only asset API as `db.assets` (agentdb
+branch `feat/neutral-asset-api`): `put`, `get`, `find`, `relate`, `related`,
+`expire`, `rank_by`. It adds no schema and delegates to the same store and
+permission router the richer client uses.
+
+**The governing principle is unchanged: AgentDB enforces access to memory, and
+AgentGate decides what authorized context to send to the model.** The neutral API
+supplies the mechanism; it must not become a path around access control.
+
+**Prerequisite — read authorization on bulk reads (agentdb PR #25).** The reviewed
+revision had a gap: `find()` filtered by author and never applied the read policy, so
+under a deny-by-default policy an agent could write a record it was forbidden to read
+and read it back through `find()`, while `get()` denied the same key. The same root
+cause let `related()` fail on an unreadable endpoint and let relation rows disclose
+endpoint keys. PR #25 applies the existing read rule before returning records or
+applying `limit`, and `select_unique()` is unchanged.
+
+**Adoption requires PR #25 merged.** Until then `db.assets.find()` is not a safe read
+path for a policy-scoped deployment, and AgentGate must not use it to assemble
+authorized context. After it lands, adopting the neutral API is a separate decision
+that still needs the milestone work below to have a consumer.
+
+**Known limit carried forward.** `find()`'s `agent_id` is both the caller identity and
+the author filter, so a permitted caller cannot *list* another author's records though
+it can `get()` them by key. A future consumer that needs cross-author listing needs a
+distinct caller-identity argument — an API change, not a documentation fix.
+
 ## AgentGate decision record
 
 | Decision | Direction |
