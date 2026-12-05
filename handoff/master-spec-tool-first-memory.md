@@ -59,9 +59,11 @@ but inactive.
   belongs to the session that wrote it, and this namespace carries no guidance policy,
   so every runner that injects generic recall excludes it;
 * a withdrawn guidance record stops resolving on the next request;
-* a compaction summary is persisted and survives in the compacted transcript (#51);
-* a handoff already retained in the transcript reaches the provider exactly once on
-  resume (#52);
+* the legacy compaction callbacks persist the summary and retain it in the
+  compacted transcript (#51). DeepInfra’s normal budgeted path now projects
+  a bounded provider request from an append-only transcript (CLM M1, #56);
+* if the transcript already contains a legacy handoff, the resume digest
+  omits its duplicate (#52);
 * the repo map injects at session start or resume, unchanged.
 
 Maintainer-managed guidance remains **available but inactive** until a host supplies a
@@ -106,16 +108,19 @@ Bound how long full tool results are replayed. Preserve valid assistant/tool mes
 
 **Delivered** — [`continuity-slice-spec.md`](continuity-slice-spec.md) is the design of record:
 
-* **Compaction persistence** (#51). The `checkpoint()` call is gone from all three
-  open-model runners, and the shared `try` that turned a removed method into a silent
-  persistence failure is split. Verified through actual compaction that the compacted
-  transcript keeps its summary and AgentDB persists it.
+* **Legacy compaction persistence** (#51). Removing the obsolete `checkpoint()`
+  call restored summary writes on DeepInfra, Fireworks, and Local. Tests verified
+  that compaction kept the summary in the transcript and persisted it in AgentDB.
+  Under CLM M1 (#56), DeepInfra’s normal budgeted path projects a bounded request
+  from an append-only transcript and skips the legacy compaction callback.
 * **Summary exclusion from generic recall** (#51) on all four runners.
-* **Exactly-once delivery of a retained handoff on resume** (#52).
-* **Episodic-recall audit** (#53). Closed with no runtime change: response capture is
-  disabled in the audited deployment, and where it is enabled the episode cannot be
-  safely dropped — history is trimmed after recall is assembled, and AgentDB 0.10.0
-  response records carry no stable link to the transcript entry they represent.
+* **Retained-handoff deduplication** (#52). The resume digest avoids replaying
+  a legacy handoff that is already in the transcript.
+* **Episodic-recall audit** (#53, pre-CLM baseline). Response capture was disabled
+  in the audited deployment. The capture-enabled fixture showed duplication,
+  but AgentDB 0.10.0 response records carry no stable link to their transcript
+  entries. Any future audit must measure coverage in the actual provider request
+  after projection.
 
 **Still deferred**, each with its reopening condition in the continuity slice:
 

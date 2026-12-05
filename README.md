@@ -642,11 +642,9 @@ configured. This is active today and does not depend on the activation seam abov
 
 Two caveats worth stating plainly:
 
-* **DeepInfra only.** `runners/deepinfra.py` passes
-  `exclude_key_prefixes=["memory/guidance/"]` when it builds its middleware. Local,
-  Fireworks and Claude pass `include_guidance=False`, so on those runners a guidance
-  record is still eligible for generic recall — though none of them delivers selected
-  guidance either, so nothing reads it there today.
+* **DeepInfra only.** DeepInfra configures the `memory/guidance/` prefix
+  exclusion when it builds its middleware. Guidance records can still appear
+  in generic recall on Local, Fireworks, and Claude.
 * If the installed agentdatabase cannot exclude records by key, the DeepInfra runner
   skips AgentDB recall entirely rather than risk a second delivery path, and lets the
   turn complete.
