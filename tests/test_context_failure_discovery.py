@@ -593,3 +593,72 @@ class TestResolutionUsesOperationIdentity:
         assert records
         assert records[0].objective == "file_path=a.py"
         assert len(records[0].objective) <= 60
+
+
+class TestPairingIsBatchLocal:
+    """A result may only claim a call from its own preceding assistant batch.
+
+    A transcript-wide queue let a call announced and never answered in an older
+    turn stay pending, then claim the result of a newer call that reused the id
+    — so the newer operation was reported under the older call's arguments.
+    """
+
+    def test_an_unanswered_call_cannot_claim_a_later_result(self):
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "turn one"},
+            # Announced, never answered — interrupted turn.
+            _call("c1", "Bash", {"command": "migrate --step 1"}),
+            {"role": "user", "content": "turn two"},
+            # A new call reuses the id and IS answered.
+            _call("c1", "Bash", {"command": "migrate --step 9"}),
+            _result("c1", "Traceback: boom"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert records, "the answered call's failure must be recorded"
+        assert records[0].objective == "command=migrate --step 9", (
+            f"attributed to the wrong turn: {records[0].objective!r}"
+        )
+
+    def test_a_result_with_no_call_in_its_batch_is_unattributed(self):
+        """Left unattributed rather than reaching back into an older batch."""
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "turn one"},
+            _call("c9", "Bash", {"command": "unrelated"}),
+            {"role": "user", "content": "turn two"},
+            # No assistant batch announces c1 in this turn.
+            _result("c1", "Traceback: boom"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert records, "the failure itself is still recorded"
+        assert records[0].tool == ""
+        assert records[0].objective == ""
+
+    def test_results_pair_within_one_batch(self):
+        """Two results in one batch pair with their own calls, in order."""
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "a1", "type": "function",
+                 "function": {"name": "Bash",
+                              "arguments": json.dumps({"command": "first"})}},
+                {"id": "a2", "type": "function",
+                 "function": {"name": "Bash",
+                              "arguments": json.dumps({"command": "second"})}},
+            ]},
+            _result("a2", "Traceback: two"),
+            _result("a1", "Traceback: one"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        objectives = sorted(r.objective for r in records)
+        assert objectives == ["command=first", "command=second"]
+
+    def test_ambiguous_structured_records_still_decline(self):
+        """The existing ambiguity check is unchanged by batch-local pairing."""
+        log = _log(ExecutionRecord("c1", "Bash", "ok"))
+        assert log.outcome_kind("c1", transcript_occurrences=2) is None

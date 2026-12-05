@@ -477,3 +477,91 @@ pre-existing plus 2 runner-scoped skips for the DeepInfra-only marker).
 *mentions* (§3); both feed `record_turn_context`, whose consumer is the deferred
 AgentDB integration. `ExecutionLog` is still not persisted — after a restart
 `failure_index` degrades to text classification, unchanged from §7.
+
+---
+
+## 10. Review follow-up at `cc5278d` — provenance vs. the guard, and batch-local pairing
+
+Two regressions introduced by §9. Both reproduced on `cc5278d` before being
+fixed; one regression each.
+
+### 10.1 Outcome provenance was shared with the repeat guard
+
+**Defect.** §9.1 stopped a text-only handler being recorded as `ok` by writing
+`TEXT_ONLY_STATUS`. But the F3 repeat guard read the same field
+(`if status == "ok": record_success() else: record_failure(...)`), so every
+text-only call became a *failure* to the guard. Three successful
+`lookup_directory` calls — a text-only handler that normally returns a path —
+were recorded as three identical failures and the turn was stopped:
+
+```
+Stopped: tool 'lookup_directory' failed the same way 3 times in a row (execution)
+```
+
+**Fix.** The two questions are now separated at the source:
+
+| question | field | values |
+|---|---|---|
+| provenance — did a handler supply a structured outcome? | `ExecutionRecord.status` | `ok` / `failed` / `skipped` / `text_only` |
+| verdict for the repeat guard | derived at dispatch | `ok` / `failed` |
+
+The record keeps the provenance `failure_index` needs. The guard takes
+`status` directly for every path that already set it from structured facts
+(a `ToolResult`, a refusal, a denial, a skip), and consults the text classifier
+**only** for `text_only`. Deriving the guard's verdict textually for *every*
+call would have lost the other paths' kinds — a refusal's `missing_required`
+collapses to `handler_error`, and a `"SKIPPED: …"` notice reads as a success
+(verified, then avoided).
+
+Both directions are covered: three identical successful text-only calls
+complete, and an `"ERROR: …"` from the text-only `tool_result_read` still
+reaches `failure_index` through the text fallback.
+
+### 10.2 Pairing was transcript-wide, not batch-local
+
+**Defect.** §9.4 paired results with calls using a transcript-wide queue per
+call id. A call announced and never answered in an older turn stayed in the
+queue and claimed the result of a newer call that reused the id — so the newer
+operation was reported under the older call's arguments:
+
+```
+turn 1: call c1 "migrate --step 1"   (never answered)
+turn 2: call c1 "migrate --step 9"   -> result "Traceback: boom"
+reported objective: command=migrate --step 1      (wrong turn)
+```
+
+**Fix.** Pairing is **batch-local**. The pending set is the calls of the single
+assistant message that precedes the result group; a new assistant message
+replaces it, so an unanswered call from an earlier turn is dropped rather than
+carried forward. A result the current batch cannot account for is left
+**unattributed** (empty tool and objective, and a neutral key that cannot
+participate in resolution) instead of reaching back into an older turn.
+
+The ambiguity check for structured records (`outcome_kind(...,
+transcript_occurrences=…)`) is unchanged and still applies.
+
+### 10.3 Verification
+
+Fail-first against `cc5278d`, then pass with the fixes.
+
+| Case | `cc5278d` | With fixes |
+|---|---|---|
+| 3 identical successful `lookup_directory` calls | guard **stops the turn** | all 3 complete |
+| text-only `tool_result_read` error | reported | reported (unchanged) |
+| unanswered older call + reused id | newer result claimed by **older** call | **newer** call |
+| result with no call in its batch | attached to older turn | **unattributed** |
+
+> The first regression test was initially **vacuous**: it used three *different*
+> `name` arguments, which are different operations, so the guard never tripped
+> on `cc5278d` either. It now repeats the identical call. Worth noting because
+> the test passed on the broken head until that was corrected.
+
+Rerun of the three original review cases — text-only fallback, reused ids with
+results in both turns, distinct edits to the same file — all pass. The
+skipped-call and chronological-resolution checks are unchanged and pass.
+
+Suite: **1572 passed, 5 skipped** (was 1566; +6 regressions).
+
+**Unchanged:** `protected_indices`, the checkpoint digest and
+`PreparedArchive.failure_flags` (context reduction), the provider message
+shape, the history format, and the AgentDB integration.

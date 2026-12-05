@@ -1100,3 +1100,92 @@ class TestFailureIndexUsesDispatchRecords:
         assert "recorded failure" in out, (
             f"marker-free real failure not reported through the wiring: {out!r}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Review follow-up: repeat guard vs. outcome provenance; batch-local pairing
+# ---------------------------------------------------------------------------
+
+class TestRepeatGuardSurvivesTextOnlyHandlers:
+    """Provenance and the guard's verdict are different questions.
+
+    Recording a text-only handler as ``text_only`` (so ``failure_index`` falls
+    back to the text) must not make the F3 repeat guard treat a *successful*
+    text-only call as a failure. ``lookup_directory`` is text-only and normally
+    succeeds, so three of them in one turn looked like a spiral and the turn
+    was stopped.
+    """
+
+    def test_three_successful_text_only_calls_complete(self, monkeypatch, tmp_path):
+        from core.tools.registry import Tool, _tool_schema
+
+        # The SAME lookup three times: identical operations, so the guard's
+        # equivalence rule applies and any wrong verdict trips it. Different
+        # arguments would be a different operation and would never trip — that
+        # would make this test vacuous.
+        same = json.dumps({"name": "a"})
+        client, _ = _make(di, monkeypatch, tmp_path, [
+            tool_reply("c1", "lookup_directory", same),
+            tool_reply("c2", "lookup_directory", same),
+            tool_reply("c3", "lookup_directory", same),
+            text_reply("done"),
+        ])
+        calls: list[dict] = []
+
+        def handler(args):
+            calls.append(args)
+            return "/resolved/path"      # a plain string: no structured outcome
+
+        client.tools = {"lookup_directory": Tool(
+            schema=_tool_schema("lookup_directory", "dir lookup",
+                                {"name": {"type": "string"}}, ["name"]),
+            handler=handler,
+        )}
+        client.messages = [{"role": "system", "content": "S"}]
+        client.max_tool_iterations = 10
+
+        messages = drain(client.receive_response())
+
+        assert len(calls) == 3, "all three successful calls must run"
+        stopped = [
+            m for m in messages
+            if type(m).__name__ == "ResultMessage"
+            and "failed the same way" in str(m.result or "")
+        ]
+        assert not stopped, f"the guard stopped healthy calls: {stopped[0].result}"
+        # Provenance is still recorded for failure_index's benefit.
+        from core.tools.arguments import TEXT_ONLY_STATUS
+        assert all(r.status == TEXT_ONLY_STATUS for r in client._executions._records)
+
+    def test_an_error_from_a_text_only_handler_still_reaches_failure_index(
+        self, monkeypatch, tmp_path
+    ):
+        """The guard's ok/not-ok split must not hide a real text-reported error."""
+        from core.tools.registry import Tool, _tool_schema
+
+        client, _ = _make(di, monkeypatch, tmp_path, [
+            tool_reply("c1", "tool_result_read",
+                       json.dumps({"artifact_id": "clm:deadbeef"})),
+            text_reply("done"),
+        ])
+        client.tools = {"tool_result_read": Tool(
+            schema=_tool_schema("tool_result_read", "retrieve",
+                                {"artifact_id": {"type": "string"}},
+                                ["artifact_id"]),
+            handler=lambda a: "ERROR: artifact not accessible for this session.",
+        )}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        from core.context.projection import FailureIndex, build_failure_records
+        from core.tools.registry import _make_failure_index
+        records = build_failure_records(
+            client.messages, session_id="s1", workspace_id="w",
+            executions=client._executions,
+        )
+        out = _make_failure_index(lambda: FailureIndex(records))(
+            {"query": "", "limit": 5})
+        assert "recorded failure" in out, (
+            f"a text-reported error was not surfaced: {out!r}"
+        )

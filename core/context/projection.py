@@ -1055,7 +1055,6 @@ def build_failure_records(
     markers, exactly as before — so an archive with no records, a handler that
     only returns text, or an ambiguous match all behave identically to today.
     """
-    objectives: dict[str, tuple[str, str, str, int]] = {}
     occurrences: dict[str, int] = {}
 
     def _operation_key(tool: str, args) -> str:
@@ -1074,42 +1073,42 @@ def build_failure_records(
     # many, so a retained older result can share an id with a newer one. Keying
     # on the id alone let the *newer* call's arguments overwrite the older
     # call's, which attributed an old failure to a different operation and let a
-    # newer success resolve it. The transcript already encodes the correct
-    # pairing positionally: a tool result answers the call that most recently
-    # preceded it. Walking in order and consuming the pending call preserves it.
-    pending_by_id: dict[str, list[tuple[str, str, str]]] = {}
+    # newer success resolve it.
+    #
+    # Pairing is therefore **batch-local**: a result may only claim a call from
+    # the assistant message that immediately precedes its own result group.
+    # A transcript-wide queue got this wrong in the other direction — a call
+    # announced and never answered in an older turn stayed in the queue and
+    # claimed the result of a newer call that reused the id, so the newer
+    # operation was attributed to the older call. A result the current batch
+    # cannot account for is left **unattributed**: no tool, no objective, and
+    # therefore no participation in resolution (it inherits a neutral key).
+    resolved_by_call: dict[int, tuple[str, str, str]] = {}
+    batch: list[dict] = []
     for index, message in enumerate(messages):
         role = message.get("role")
         if role == "assistant":
-            for call in message.get("tool_calls") or []:
-                call_id = call.get("id")
-                if not call_id:
-                    continue
-                tool, preview, op_key = _descriptor(call.get("function"))
-                pending_by_id.setdefault(str(call_id), []).append(
-                    (tool, preview, op_key))
-                objectives[str(call_id)] = (tool, preview, op_key, index)
-        elif role == "tool":
-            key = str(message.get("tool_call_id") or "")
-            if not key:
-                continue
-            occurrences[key] = occurrences.get(key, 0) + 1
-
-    # Second pass: resolve each result to its own call, in archive order.
-    resolved_by_call: dict[int, tuple[str, str, str]] = {}
-    queues = {k: list(v) for k, v in pending_by_id.items()}
-    for index, message in enumerate(messages):
-        if message.get("role") != "tool":
+            # A new assistant message starts a new batch. Any call left
+            # unanswered in the previous one is simply dropped: it produced no
+            # result, so there is nothing to pair and nothing to attribute.
+            batch = list(message.get("tool_calls") or [])
+            continue
+        if role != "tool":
             continue
         key = str(message.get("tool_call_id") or "")
-        queue = queues.get(key)
-        if queue:
-            resolved_by_call[index] = queue.pop(0)
+        occurrences[key] = occurrences.get(key, 0) + 1
+        claimed = None
+        for position, call in enumerate(batch):
+            if str((call or {}).get("id") or "") == key:
+                claimed = batch.pop(position)
+                break
+        if claimed is not None:
+            resolved_by_call[index] = _descriptor(claimed.get("function"))
         else:
-            # A result with no preceding call: fall back to the last known
-            # descriptor for that id, or a neutral one.
-            tool, preview, op_key, _ = objectives.get(key, ("tool", "", "tool\x00", -1))
-            resolved_by_call[index] = (tool, preview, op_key)
+            # Unmatched: no call in this batch announced this id. Do not reach
+            # back into an older turn — that is exactly the mis-attribution
+            # this pairing exists to prevent. Leave it unattributed.
+            resolved_by_call[index] = ("", "", "\x00unattributed")
 
     # Position of each success, per operation key. A success resolves only
     # failures that appeared BEFORE it; an earlier success says nothing about a

@@ -47,6 +47,7 @@ from core.tools.arguments import (
     RepeatTracker,
     FailureSignature,
     TEXT_ONLY_STATUS,
+    classify_outcome,
     error_text,
     operation_identity,
     parse_arguments,
@@ -1461,14 +1462,31 @@ class DeepInfraAgentClient:
                 # record, never on the provider-facing message. The message
                 # keeps the exact shape the API expects, so nothing has to be
                 # stripped later.
+                #
+                # The record's status and the repeat guard's verdict are two
+                # different questions and must not share one value. The record
+                # carries *provenance*: ``text_only`` says no structured outcome
+                # was supplied, so a consumer falls back to the text. The guard
+                # needs a plain ok/not-ok.
+                #
+                # Only the text-only case needs the fallback. Every other path
+                # (a real ToolResult, a refusal, a denial, a skipped call) has
+                # already set ``status`` from structured facts, and re-deriving
+                # it from ``result_text`` would lose them — a refusal's
+                # ``missing_required`` would collapse to ``handler_error``, and a
+                # "SKIPPED: …" notice would read as a success.
                 self._record_execution(tc["id"], name, status, failure_kind,
                                        executed=_executed)
+                if status == TEXT_ONLY_STATUS:
+                    _guard_status, _guard_kind = classify_outcome(None, result_text)
+                else:
+                    _guard_status, _guard_kind = status, failure_kind
                 # F3: bound repeated equivalent failures. Success resets the
                 # streak; a different failure is debugging, not a spiral.
-                if status == "ok":
+                if _guard_status == "ok":
                     self._repeat_tracker.record_success()
                 elif self._repeat_tracker.record_failure(FailureSignature.build(
-                    name, failure_kind or "execution", args,
+                    name, failure_kind or _guard_kind or "execution", args,
                     refused=not _executed,
                     parse_failure=(preparsed[tc["id"]].failure
                                    if not preparsed[tc["id"]].ok else None),
