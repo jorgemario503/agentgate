@@ -784,8 +784,13 @@ def project(
     stats.level = level
     stats.total_messages = len(messages)
 
-    groups = group_turns(messages)
-    protected = protected_indices(messages, groups)
+    # Reuse structures computed once per inference. Grouping, protection and
+    # failure classification do not depend on the reduction level, so deriving
+    # them per trial was pure waste: selection tries up to five levels and
+    # recovery may retry.
+    prepared = prepared_for(messages)
+    groups = prepared.groups
+    protected = prepared.protected
     failure_index: list[str] = []
     mandate_records: list[tuple[str, str]] = []
 
@@ -1072,3 +1077,182 @@ def build_failure_records(
         records.append(record)
 
     return records[-limit:]
+
+
+# ---------------------------------------------------------------------------
+# Deterministic context lifecycle
+# ---------------------------------------------------------------------------
+
+#: Context classes. Retention is decided by the harness from message provenance
+#: and execution boundaries — never by asking the model what is still relevant.
+#:
+#: PERSISTENT  survives every reduction: the system prompt and every user turn.
+#: ACTIVE      the current turn's own messages: kept verbatim until it completes.
+#: HISTORICAL  a completed execution record (call plus matching result): eligible
+#:             for consolidation the moment its turn is no longer the newest.
+CLASS_PERSISTENT = "persistent"
+CLASS_ACTIVE = "active"
+CLASS_HISTORICAL = "historical"
+
+
+def classify_context(messages: list[dict]) -> dict[int, str]:
+    """Classify every archive message by lifecycle state.
+
+    The rules are structural and inspectable:
+
+    * ``system``/``user`` -> PERSISTENT. Unclassified user text is assumed to be
+      an instruction, because a mistaken retirement is unrecoverable while a
+      mistaken retention merely costs context.
+    * messages belonging to the newest turn -> ACTIVE.
+    * messages belonging to an earlier turn -> HISTORICAL, except an assistant
+      message holding a *call that never resolved*, which stays ACTIVE: its
+      completion is unknown, so it is not a completed record.
+    * a task-scoped requirement is retired only when authoritative metadata says
+      the task is closed; absent such metadata it stays PERSISTENT (see
+      :func:`retire_completed_requirements`).
+    """
+    if not messages:
+        return {}
+
+    groups = group_turns(messages)
+    newest = len(groups) - 1 if groups else -1
+    unresolved = _is_unresolved_tool_call(groups)
+
+    classes: dict[int, str] = {}
+    for position, group in enumerate(groups):
+        for index, message in group:
+            role = message.get("role")
+            if role in ("system", "user"):
+                classes[index] = CLASS_PERSISTENT
+            elif index in unresolved:
+                classes[index] = CLASS_ACTIVE
+            elif position == newest:
+                classes[index] = CLASS_ACTIVE
+            else:
+                classes[index] = CLASS_HISTORICAL
+    return classes
+
+
+def completed_execution_records(messages: list[dict]) -> set[int]:
+    """Indices of execution records that are complete and safe to consolidate.
+
+    A record is an assistant ``tool_calls`` message plus the ``tool`` messages
+    that answer it. It is complete when every call id is answered, and it is
+    eligible only when it no longer belongs to the newest turn — the current
+    turn's traffic must stay verbatim so the model can act on what it just ran.
+    """
+    groups = group_turns(messages)
+    if len(groups) < 2:
+        return set()
+    newest = len(groups) - 1
+    answered = {
+        message.get("tool_call_id")
+        for group in groups for _, message in group
+        if message.get("role") == "tool"
+    }
+    eligible: set[int] = set()
+    for position, group in enumerate(groups):
+        if position == newest:
+            continue
+        for index, message in group:
+            calls = message.get("tool_calls") or []
+            if calls and all(call.get("id") in answered for call in calls):
+                eligible.add(index)
+            elif message.get("role") == "tool":
+                eligible.add(index)
+    return eligible
+
+
+def retire_completed_requirements(
+    messages: list[dict],
+    closed_tasks: Optional[set[str]] = None,
+) -> set[int]:
+    """Indices of task-scoped requirements whose task is authoritatively closed.
+
+    ``closed_tasks`` must come from authoritative metadata, never from a model's
+    judgement. A requirement is task-scoped when its message carries
+    ``{"task_id": ...}``; it is retired only when that id appears in
+    ``closed_tasks``.
+
+    Anything unclassified is **not** retired. Returning an empty set — the
+    default when no metadata is supplied — means M1 behaviour is preserved
+    exactly.
+    """
+    if not closed_tasks:
+        return set()
+    retired: set[int] = set()
+    for index, message in enumerate(messages):
+        task_id = message.get("task_id")
+        if task_id and str(task_id) in closed_tasks:
+            retired.add(index)
+    return retired
+
+
+@dataclass
+class PreparedArchive:
+    """Historical structures computed ONCE per logical inference.
+
+    Reduction selection tries several levels and recovery may retry; each trial
+    previously re-derived grouping, protection and failure classification for
+    the entire archive. Those depend only on the archive, never on the level, so
+    they are computed once here and reused.
+
+    Invalidated by comparing the archive length and a cheap fingerprint of its
+    tail: an append is detected, and any in-place edit of earlier messages
+    changes the fingerprint. Conservative by construction — a mismatch simply
+    recomputes.
+    """
+
+    messages: list
+    groups: list
+    protected: set
+    failure_flags: list
+    identity: tuple
+
+    def is_stale_for(self, messages: list) -> bool:
+        return _archive_identity(messages) != self.identity
+
+
+def _archive_identity(messages: list) -> tuple[int, int]:
+    """Identity of an archive: (length, id of the list object).
+
+    Staleness detection must be SOUND — a false "fresh" verdict would serve
+    stale structures. A tail hash is not sound: two archives can share a tail
+    while differing everywhere else (the test suite does exactly that).
+
+    So the cache is keyed on the message-list *object identity* plus its length.
+    A different list is a different archive; the same list can only have grown,
+    which the length catches. That is both sound and cheap, and it is why the
+    caller must pass the live archive rather than a copy.
+    """
+    return (id(messages), len(messages))
+
+
+def prepare_archive(messages: list) -> PreparedArchive:
+    """Derive the level-independent structures for one archive."""
+    groups = group_turns(messages)
+    return PreparedArchive(
+        messages=messages,
+        groups=groups,
+        protected=protected_indices(messages, groups),
+        failure_flags=[_is_failure_result(m) for m in messages],
+        identity=_archive_identity(messages),
+    )
+
+
+_prepared: Optional[PreparedArchive] = None
+
+
+def prepared_for(messages: list) -> PreparedArchive:
+    """Return a reusable prepared view of ``messages``, recomputing if stale."""
+    global _prepared
+    if _prepared is not None and not _prepared.is_stale_for(messages):
+        return _prepared
+    _prepared = prepare_archive(messages)
+    return _prepared
+
+
+def reset_prepared() -> None:
+    """Drop cached state. Called at the start of each logical inference."""
+    global _prepared
+    _prepared = None

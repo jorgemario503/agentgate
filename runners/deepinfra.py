@@ -786,6 +786,11 @@ class DeepInfraAgentClient:
         # The snapshot is taken first and threaded through rendering, budget
         # enforcement and context-limit recovery, so every stage sees the same
         # bytes and the stateful lookup runs exactly once.
+        # One prepared view of the archive per logical inference: grouping,
+        # protection and failure classification are level-independent, so
+        # deriving them per reduction trial (and again on recovery) was waste.
+        from core.context.projection import reset_prepared
+        reset_prepared()
         snapshot = self._take_injection_snapshot()
         outgoing = self._render_request(self.messages, snapshot)
         # CLM: the request must satisfy the model's resolved budget before it is
