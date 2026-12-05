@@ -140,8 +140,8 @@ class TestGateRunsOnEveryCall:
         reports = []
         original = c._enforce_context_budget
 
-        def spying(outgoing):
-            spied = original(outgoing)
+        def spying(outgoing, *, snapshot=None):
+            spied = original(outgoing, snapshot=snapshot)
             reports.append(c._last_budget_report)
             return spied
 

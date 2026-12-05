@@ -731,16 +731,32 @@ def _failure_digest(
 #: Markers that make a tool result a failure. Shared with the protection set so
 #: the two cannot disagree.
 def _failure_reason(message: dict, limit: int = 80) -> str:
-    """The most informative line of a failure result, bounded."""
+    """The most informative line of a failure result, bounded.
+
+    A bare ``Traceback (most recent call last):`` header carries no information
+    about WHAT failed, so returning the first marker line makes every Python
+    traceback look identical and undiscriminatable by the index. Prefer a
+    substantive line: the exception message when there is one, otherwise the
+    first line that is not merely a marker.
+    """
     body = message.get("content")
     if not isinstance(body, str):
         return "failure"
     lines = [line.strip() for line in body.splitlines() if line.strip()]
+    if not lines:
+        return "failure"
+
+    # Prefer the line that states the actual error: the exception, or the
+    # longest substantive line when no exception is present.
     for line in lines:
         lowered = line.lower()
-        if any(marker in lowered for marker in FAILURE_MARKERS):
+        if any(tag in lowered for tag in ("error", "exception", "failed", "fatal")):
             return line[:limit]
-    return (lines[-1][:limit] if lines else "failure")
+    substantive = [line for line in lines
+                   if not line.lower().startswith("traceback")]
+    if substantive:
+        return substantive[-1][:limit]
+    return lines[-1][:limit]
 
 
 # ---------------------------------------------------------------------------

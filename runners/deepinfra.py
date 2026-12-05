@@ -468,7 +468,7 @@ class DeepInfraAgentClient:
                     break
         return messages
 
-    def _enforce_context_budget(self, outgoing: list[dict]) -> list[dict]:
+    def _enforce_context_budget(self, outgoing: list[dict], *, snapshot=None) -> list[dict]:
         """Project + gate the outgoing request; never send an over-budget one.
 
         The projection is derived from ``self.messages`` (the archive) and is
@@ -487,7 +487,8 @@ class DeepInfraAgentClient:
 
         schema_list = [t.schema for t in self.tools.values()] if self.tools else []
 
-        # Capture the per-request injections ONCE, before selection.
+        # Use the caller's snapshot when provided: re-taking it here would
+        # consume stateful skill restoration a second time.
         #
         # Reduction selection must measure what will actually be sent. An
         # earlier version fitted the archive-derived projection alone and only
@@ -496,7 +497,7 @@ class DeepInfraAgentClient:
         # outright instead of escalating to a stronger level that would have
         # fitted. Capturing here also avoids re-running the stateful skill
         # reactivation lookup once per candidate level.
-        injections = self._request_injections()
+        injections = snapshot if snapshot is not None else self._request_injections()
 
         def render(messages: list[dict]) -> list[dict]:
             """The complete outgoing request for a candidate projection."""
@@ -553,17 +554,28 @@ class DeepInfraAgentClient:
         self._emit_budget_event(report, event="permitted")
         return projected
 
-    def _request_injections(self) -> dict:
-        """Capture this request's out-of-archive messages exactly once.
+    def _take_injection_snapshot(self) -> dict:
+        """Take the ONE injection snapshot for this logical inference.
 
-        Skill reactivation is stateful (it records what it restored), so it must
-        not be re-evaluated once per candidate reduction level. Capturing the
-        result here keeps selection pure and repeatable.
+        Must be called exactly once per request. Skill reactivation is stateful:
+        the second call returns an empty block because the first recorded the
+        skill as already restored. Every downstream stage therefore consumes
+        this snapshot rather than re-asking.
         """
         return {
             "ephemeral": self._ephemeral_context,
-            "skills": list(self._skill_reactivation_messages()),
+            "skills": [dict(m) for m in self._skill_reactivation_messages()],
         }
+
+    def _request_injections(self) -> dict:
+        """Compatibility shim: take a snapshot if none was threaded through.
+
+        Existing call sites that cannot pass a snapshot (tests, older paths)
+        still get a coherent value. It is NOT free — it consumes restoration
+        state — so production paths always pass an explicit snapshot.
+        """
+        snapshot = getattr(self, "_active_injection_snapshot", None)
+        return snapshot if snapshot is not None else self._take_injection_snapshot()
 
     def _render_request(self, messages: list[dict], injections: dict) -> list[dict]:
         """Insert captured injections into a candidate projection.
@@ -624,6 +636,17 @@ class DeepInfraAgentClient:
                     )
                 break
         return projected
+
+    def _effective_output_limit(self):
+        """The output capacity actually requested AND reserved, or None.
+
+        ``DEFAULT_RESERVED_OUTPUT`` is used when nothing is configured, so the
+        request carries an explicit cap that matches what the budget subtracted.
+        """
+        if self.max_tokens is not None:
+            return self.max_tokens
+        from core.context.budget import DEFAULT_RESERVED_OUTPUT
+        return DEFAULT_RESERVED_OUTPUT
 
     def _context_budget(self):
         """The budget for this client, or None when unresolved.
@@ -750,17 +773,36 @@ class DeepInfraAgentClient:
         # is the sole remaining bound.
         if self._context_budget() is None:
             self._trim_history()
-        outgoing = self._build_outgoing_messages()
+
+        # ONE immutable injection snapshot per logical inference.
+        #
+        # Skill reactivation is stateful: asking for the restore block a second
+        # time returns nothing, because the first call records the skill as
+        # reactivated. This path previously asked twice — once in
+        # ``_build_outgoing_messages`` and again during budget enforcement —
+        # so whichever ran second silently saw an empty block. Whichever
+        # request lost the race went to the provider without the instructions.
+        #
+        # The snapshot is taken first and threaded through rendering, budget
+        # enforcement and context-limit recovery, so every stage sees the same
+        # bytes and the stateful lookup runs exactly once.
+        snapshot = self._take_injection_snapshot()
+        outgoing = self._render_request(self.messages, snapshot)
         # CLM: the request must satisfy the model's resolved budget before it is
         # sent. This runs on every call, including the calls inside one tool
         # turn, because a single turn can generate hundreds of them.
-        outgoing = self._enforce_context_budget(outgoing)
+        outgoing = self._enforce_context_budget(outgoing, snapshot=snapshot)
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": outgoing,
         }
-        if self.max_tokens is not None:
-            kwargs["max_tokens"] = self.max_tokens
+        # Send the SAME effective output limit the budget reserved. Leaving
+        # ``max_tokens`` unset lets the provider choose its own default, which
+        # is not necessarily <= the reservation: the budget would then under-
+        # state the true worst case. An explicit limit makes the two agree.
+        effective_output = self._effective_output_limit()
+        if effective_output is not None:
+            kwargs["max_tokens"] = effective_output
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
         if self.tools:
@@ -788,7 +830,7 @@ class DeepInfraAgentClient:
                 # raising the configured limit, which would be inventing
                 # capacity we do not have.
                 completion = await self._recover_from_context_limit(
-                    exc, kwargs, cache_kwargs
+                    exc, kwargs, cache_kwargs, snapshot=snapshot
                 )
             else:
                 state = self._reasoning_state()
@@ -805,7 +847,8 @@ class DeepInfraAgentClient:
         self._emit_usage(data)
         return data
 
-    async def _recover_from_context_limit(self, exc, kwargs: dict, cache_kwargs: dict):
+    async def _recover_from_context_limit(self, exc, kwargs: dict, cache_kwargs: dict,
+                                          snapshot=None):
         """Recover from a provider context-limit rejection, or fail explicitly.
 
         Recovery escalates to a *stronger* approved reduction level and
@@ -823,7 +866,7 @@ class DeepInfraAgentClient:
         if budget is None:
             raise exc
 
-        injections = self._request_injections()
+        injections = snapshot if snapshot is not None else self._request_injections()
         last_level = int(getattr(self._last_budget_report, "reduction_level", 0)) \
             if self._last_budget_report else 0
 
@@ -1222,37 +1265,44 @@ class DeepInfraAgentClient:
                 # the raw handler output is stored unconditionally and the
                 # reference travels with every reduced form.
                 archive_ref_id = self._preserve_tool_result(result_text, name)
+                # Keep the untouched handler output. Compression below rewrites
+                # ``result_text`` in place, so this is the only surviving copy
+                # when archiving failed.
+                original_text = result_text
 
                 # Skill instructions must be returned exactly: bypass lossy
                 # compression and cap-based summarisation for skill_read.
                 _is_skill_read = self._skill_session is not None and is_skill_read_tool(name)
-                if self._tool_pipeline is not None and not _is_skill_read:
+
+                # Do not apply a LOSSY transformation while the only original
+                # has not been durably preserved. The compression pipeline runs
+                # before this check used to sit, so an unarchived result could be
+                # rewritten and the "retained original" was already a reduced
+                # copy — a false preservation claim with no recovery path.
+                if not archive_ref_id and not _is_skill_read:
+                    cap = self._max_tool_result_chars
+                    if len(original_text) > cap:
+                        print(f"[clm] tool '{name}' result NOT archived "
+                              f"({len(original_text):,} chars); retaining the "
+                              f"original in history rather than reducing it")
+                        result_text = self._unarchived_notice(original_text, name, cap)
+                        _skip_compression = True
+                    else:
+                        _skip_compression = False
+                else:
+                    _skip_compression = False
+
+                if not _skip_compression and self._tool_pipeline is not None \
+                        and not _is_skill_read:
                     result_text = self._tool_pipeline.process(
                         result_text, tool_name=name)
                 cap = self._max_tool_result_chars
-                if not _is_skill_read and len(result_text) > cap:
-                    if archive_ref_id:
-                        print(f"[deepinfra] tool '{name}' returned {len(result_text):,} chars "
-                              f"(cap {cap:,}) — chunk-summarizing")
-                        result_text = await self._summarize_tool_result(
-                            result_text, name, archive_ref_id=archive_ref_id
-                        )
-                    else:
-                        # No durable copy exists, so reduction would replace the
-                        # ONLY surviving original with a summary. Keep the raw
-                        # text instead; the budget gate will refuse the request
-                        # if it does not fit, which is the correct trade.
-                        #
-                        # This used to summarise anyway with a warning. A
-                        # warning is not a recovery path: once the reduction had
-                        # run, the original was gone and no later reader could
-                        # tell that the model had been shown a lossy view.
-                        print(f"[clm] tool '{name}' result NOT archived "
-                              f"({len(result_text):,} chars); retaining the "
-                              f"original in history rather than reducing it")
-                        result_text = self._unarchived_notice(
-                            result_text, name, cap
-                        )
+                if not _skip_compression and not _is_skill_read and len(result_text) > cap:
+                    print(f"[deepinfra] tool '{name}' returned {len(result_text):,} chars "
+                          f"(cap {cap:,}) — chunk-summarizing")
+                    result_text = await self._summarize_tool_result(
+                        result_text, name, archive_ref_id=archive_ref_id
+                    )
                 self.messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
