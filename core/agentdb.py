@@ -43,7 +43,7 @@ def init_agentdb_for(runner: Any, platform: Any, *, config: Any) -> None:
     except ImportError as e:  # package not installed
         raise AgentDBInitError(
             "AgentDB is enabled but the 'agentdb' package is not installed. "
-            "Install it with: pip install 'agentdatabase>=0.5.0' "
+            "Install it with: pip install 'agentdatabase>=0.11.0' "
             "or set AGENTDB_ENABLED=false to run without governed memory."
         ) from e
 
