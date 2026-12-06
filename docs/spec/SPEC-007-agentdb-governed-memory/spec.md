@@ -587,3 +587,25 @@ thresholds, per-occurrence relations, and any change to `core/injection.py`.
 |---|---|---|
 | Q-10 | Should the turn experience be written at `finalize_turn_async` or at session close? | **finalize_turn_async** — one per turn keeps it bounded and crash-tolerant |
 | Q-11 | Is `memory/experience/` the right namespace, or should turn records live with session data? | **`memory/experience/`** — discoverable via `assets.find`, excluded from recall until M04 |
+
+---
+
+# Amendment 4 — upstream MCP metadata issue tracked for 0.11.1
+
+**Recorded 2026-12-07. Not fixed here; not an M02 dependency.**
+
+`agentdatabase` 0.11.0 ships the MCP 2.x compatibility **fix in code** but keeps
+`mcp = ["mcp>=1.0,<2.0"]` in `pyproject.toml:35`. Consequence, measured during release
+verification:
+
+| Scenario | Result |
+|---|---|
+| `pip install 'agentdatabase[mcp]==0.11.0'` with `mcp>=2` requested | **`ResolutionImpossible`** |
+| `pip install agentdatabase==0.11.0` + `mcp>=2` installed directly | **works** — imports via the `MCPServer` fallback |
+| `pip install 'agentdatabase[mcp]==0.11.0'` (mcp 1.x) | works — `FastMCP` |
+
+So the code is 2.x-ready but the optional-dependency metadata makes that path unreachable through
+the extra. Fix is one line (`mcp = ["mcp>=1.0"]`), pending a **0.11.1** patch release.
+
+**M02 does not depend on MCP.** The AgentGate runners import `agentdb`, not the MCP server. This
+is recorded so it is not rediscovered as a surprise, and so the patch release has a tracked owner.
