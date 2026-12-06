@@ -239,7 +239,10 @@ Consequences worth knowing when reading the code (`core/context/projection.py`):
   record is marked as producing none rather than defaulting to success;
 - a call id is unique only within one assistant message, so ambiguity across the transcript
   declines to the text fallback instead of guessing;
-- absent, ambiguous or unmatched evidence all degrade to exactly the pre-existing behaviour.
+- absent, ambiguous or unmatched evidence changes only *which classifier decides failure*. The text
+  marker classifier decides; batch pairing and the resolution rules still apply exactly as above.
+  So an unmatched error is still reported as a failure, but as **unresolved and unattributed**,
+  and it cannot be resolved by an unmatched success.
 
 This changes no context-reduction decision: `protected_indices`, the checkpoint digest and
 `PreparedArchive.failure_flags` still use the text classifier. DeepInfra is the only runner that
