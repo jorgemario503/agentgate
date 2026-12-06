@@ -350,6 +350,7 @@ class DeepInfraAgentClient:
         skills_context=None,
         skill_session=None,
         usage_sink=None,
+        capture_store=None,
     ):
         self.model = model
         self.context_window = context_window
@@ -381,6 +382,13 @@ class DeepInfraAgentClient:
         self._repeat_tracker = RepeatTracker()
         # F4: structured execution records, separate from messages.
         self._executions = ExecutionLog()
+        # SPEC-007 M02: the runner's per-session capture buffers, injected at
+        # construction so observation and turn persistence share one object.
+        # Shared by reference: the runner owns the store and flushes it at
+        # finalize; a copy here would silently split observation from persistence.
+        self._capture: dict[str, object] = (
+            capture_store if capture_store is not None else {}
+        )
         # Archival store for raw tool results, independent of the optional
         # compression pipeline. Set by the runner at construction; None here so
         # a directly-constructed client degrades to "no archival claim" rather
@@ -1093,6 +1101,44 @@ class DeepInfraAgentClient:
             failure_kind=failure_kind, executed=executed,
         ))
 
+    # --- SPEC-007 M02: passive structured observation -------------------
+    def _capture_buffer(self, session_id: str):
+        """The session's capture buffer, created on first use."""
+        buf = self._capture.get(session_id)
+        if buf is None:
+            from core.memory.observe import CaptureBuffer
+
+            buf = CaptureBuffer(session_id=session_id)
+            self._capture[session_id] = buf
+        return buf
+
+    def _observe_occurrence(
+        self, tool_call_id: str, tool: str, status: str, failure_kind: str,
+        executed: bool, *, message_index: int, artifact_id: str = "",
+        text_bytes: int = 0, outcome: dict | None = None,
+    ) -> None:
+        """Record one operation at its execution boundary. Never raises.
+
+        Structured facts only: the status came from the ToolResult (or from the
+        refusal/denial branch that produced no ToolResult), never from the text.
+        """
+        try:
+            from core.memory.observe import Occurrence
+
+            self._capture_buffer(self.session_id).record(Occurrence(
+                tool_call_id=tool_call_id,
+                tool=tool,
+                status=status or "failed",
+                failure_kind=failure_kind or "",
+                executed=bool(executed),
+                message_index=message_index,
+                artifact_id=artifact_id or "",
+                text_bytes=int(text_bytes or 0),
+                outcome=dict(outcome or {}),
+            ))
+        except Exception as e:  # observation must never break a turn
+            print(f"[memory] observation error: {e}")
+
     def _skip_remaining_calls(self, tool_calls, *, already_answered: str,
                               name: str, count: int, kind: str) -> None:
         """Answer the calls in this batch that will not run.
@@ -1458,6 +1504,16 @@ class DeepInfraAgentClient:
                     "tool_call_id": tc["id"],
                     "content": result_text,
                 })
+                # SPEC-007 M02: observe at the execution boundary. The message
+                # index is exact because the tool message was just appended, and
+                # every status is recorded — ok, failed, denied, invalid, skipped.
+                self._observe_occurrence(
+                    tc["id"], name, status, failure_kind, _executed,
+                    message_index=len(self.messages) - 1,
+                    artifact_id=archive_ref_id,
+                    text_bytes=len(original_text or ""),
+                    outcome=(_res.outcome if _res is not None else None),
+                )
                 # F4: execution metadata is recorded in a SEPARATE execution
                 # record, never on the provider-facing message. The message
                 # keeps the exact shape the API expects, so nothing has to be
@@ -1663,6 +1719,10 @@ class DeepInfraRunner:
         self._agentdb = None
         self._agentdb_api = AgentDBSurface()
         self._agent_id: str = "agent"
+        # SPEC-007 M02: passive structured observation. The buffer store lives on
+        # the runner so observation (in the client) and persistence (at finalize,
+        # on the runner) share one object. Empty = feature inert.
+        self._capture: dict[str, object] = {}
         self._turn_counters: dict[str, int] = {}
         self._session_workspace_paths: dict[str, str] = {}
         # Optional telemetry sink; None keeps default behaviour byte-identical.
@@ -1764,6 +1824,38 @@ class DeepInfraRunner:
     # --- AgentDB shared surfaces (see core/agentdb.py) -------------------
     def list_pending_conflicts(self) -> list:
         return self._agentdb_api.list_pending_conflicts()
+
+    def _persist_turn_experience(self, session_id: str, turn_num: int, outcome: str) -> None:
+        """Flush this turn's observations as one bounded turn record. Never raises.
+
+        Production activation is gated on the upstream atomic-replace contract:
+        without it a repeat write for the same turn would leave duplicate rows,
+        and the append fallback is refused rather than taken (SPEC-007 M02).
+        """
+        try:
+            from core.memory.observe import can_write_durably, persist_turn_experience
+
+            buf = self._capture.get(session_id)
+            if buf is None or not getattr(buf, "occurrences", None):
+                return
+            body = buf.take_turn(turn_num=turn_num, outcome=outcome)
+            db = self._agentdb
+            if db is None or not can_write_durably(db):
+                buf.report(
+                    f"turn experience not persisted (turn {turn_num}): "
+                    "agentdb lacks atomic replace; append fallback refused"
+                )
+                return
+            persist_turn_experience(
+                db, body,
+                session_id=session_id,
+                agent_id=getattr(self, "_agent_id", "unknown"),
+                repository_id=str(getattr(self, "_repository_id", "") or ""),
+                environment=str(getattr(self, "_environment", "") or ""),
+                buffer=buf,
+            )
+        except Exception as e:
+            print(f"[memory] turn experience error: {e}")
 
     async def cancel(self, thread_id: str) -> bool:
         task = self._current_tasks.get(thread_id)
@@ -1890,6 +1982,7 @@ class DeepInfraRunner:
             return FailureIndex(records)
 
         client = DeepInfraAgentClient(
+            capture_store=self._capture,
             model=self._model.model_id,
             context_window=self._model.context_window,
             tools=build_tools(
@@ -2125,6 +2218,22 @@ class DeepInfraRunner:
                 )
             except Exception as e:
                 print(f"[agentdb] finalize_turn_async error: {e}")
+            finally:
+                # SPEC-007 M02 (Q-10): flush this turn's observation after the
+                # evidence it references is durable. Finalization is not success
+                # — the turn's own outcome is recorded on the experience, and an
+                # interrupted turn is labelled as such.
+                from core.memory.observe import (
+                    STATUS_COMPLETED, STATUS_FAILED, STATUS_INTERRUPTED,
+                )
+
+                _outcome = {
+                    "task_complete": STATUS_COMPLETED,
+                    "task_failed": STATUS_FAILED,
+                    "task_cancelled": STATUS_INTERRUPTED,
+                }.get(outcome_type, STATUS_COMPLETED)
+                _turn = self._turn_counters.get(thread_id, 0)
+                self._persist_turn_experience(thread_id, _turn, _outcome)
         async with self._lock_for(thread_id):
             self._current_tasks[thread_id] = asyncio.current_task()
             try:

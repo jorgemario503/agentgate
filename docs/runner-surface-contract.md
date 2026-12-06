@@ -91,14 +91,19 @@ These change freely and the orchestrator must not import them:
 Shipping `runners/` requires their `core/` dependencies. Measured from the source (not assumed):
 
 `config`, `providers`, `sessions`, `history`, `agentdb`, `prompts`, `approvals`, `commands`,
-`tools`, `skills`, `reasoning`, `context`, `injection`, `tool_policy`
+`tools`, `skills`, `reasoning`, `context`, `injection`, `tool_policy`, `memory`
 
-Fourteen modules, plus `core.handoff` — which is a **separate** published contract (DEC-108) and may
+Fifteen modules, plus `core.handoff` — which is a **separate** published contract (DEC-108) and may
 be imported directly.
 
 Note `context` covers what used to be four flat modules; the M1 grouping moved `artifacts`,
 `cache_key`, `tool_pipeline` and `tool_compression` inside it. The orchestrator does not name
 either shape — it gets them transitively.
+
+`memory` was added when passive structured observation (SPEC-007 M02) began recording turn
+experiences from `ToolResult` facts. It is standard-library only — no model call, no inference —
+and it is a *write-side* dependency: it never contributes to a provider request. A runner that
+omits it loses observation, not functionality.
 
 `injection` was added when turn-context assembly moved out of the three open-model runners into one
 module. It declares which producer contributes which context, and at what scope (session boundary
