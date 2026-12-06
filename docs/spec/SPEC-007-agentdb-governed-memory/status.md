@@ -7,7 +7,7 @@
 | ID | State | Candidate |
 |---|---|---|
 | M01 contracts + writer + dry-run | **ACCEPTED as failure-extraction / asset-contract prototype** | `ef3270d` (code `84731dd`, unchanged) |
-| M02 passive structured observation | **prepared, not started** (Amendment 2 §B5) | — |
+| M02 passive structured observation | **implemented, awaiting review** (production write gated off) | `0090abb` |
 | M03 subtraction | not started | — |
 | M04 discovery + overhead | not started | — |
 
@@ -55,3 +55,14 @@
 
 No runner edit, no `core/injection.py` change, no live-store write, no model call, no merge,
 no deployment, no migration.
+
+## M02 state
+
+- Code: `core/memory/observe.py`; `runners/deepinfra.py` (+109); contract doc 14 → 15 modules.
+- Checks: `19 passed, 1 skipped` new; full suite **1617 passed, 6 skipped** (baseline 1597/6).
+- Sizes: 815 real turns → p50 955 B, max 1 024 B, **0 over ceiling**; ~20 KB/session.
+- **Production writes: 0.** `can_write_durably()` is False on agentdb 0.10.0, so the writer
+  refuses rather than appending duplicates (owner requirement). Activation awaits the
+  upstream `replace=` contract.
+- AC-05 unchanged: 3 reproducible / 10 deferred / 5 out-of-scope.
+- Report: `milestones/M02-passive-observation/attempts/attempt-001/implementation-report.md`.
