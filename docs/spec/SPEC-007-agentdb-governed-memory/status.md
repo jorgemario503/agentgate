@@ -1,36 +1,41 @@
 # SPEC-007 · Status
 
-**Spec version:** 1.0 · **State:** `approval-required` · **Base:** `b59cb3f`
+**Spec version:** 1.0 · **Approved decisions:** Q-01…Q-04 (recorded) · **Base:** `f050000`
 
-## Current position
+## Milestones
 
-| Stage | State |
-|---|---|
-| Phase 1 requirements | **done** — decisions DEC-901..911 supplied by the owner; problem and reconciliation written |
-| Phase 1 design baseline | **awaiting human approval** |
-| Phase 2 master spec + plan | **written** (`spec.md`, `plan.md`) — awaiting approval of the same baseline |
-| Phase 3 implementation | **not started** |
-
-## Blocking decisions
-
-| ID | Blocks | Question |
+| ID | State | Candidate |
 |---|---|---|
-| Q-01 | M02 | source of `turn_num` for a tool call |
-| Q-02 | M02 | dedupe scope for environment facts |
-| Q-03 | M03 | `/conflicts` compatibility |
-| Q-04 | M01 | compactness bound (1 KB assumed) |
+| M01 contracts + writer + dry-run | **implemented, awaiting independent review** | `3d33660` (code as of `84731dd`) |
+| M02 passive hook | not started — blocked on M01 gate | — |
+| M03 subtraction | not started | — |
+| M04 discovery + overhead | not started | — |
 
-Q-04 is written into M01 with the recommended default (1 KB); if it is not confirmed, M01's
-acceptance bound changes but no code does.
+## M01 state
 
-## Not started, and deliberately so
+- Implementation: `core/memory/{__init__,assets,derive}.py`, `tests/test_memory_assets.py`.
+- Checks: `17 passed` (new); full suite `1597 passed, 5 skipped`; baseline was 1580 passed,
+  5 skipped — no existing test changed status.
+- Report: `milestones/M01-contracts-and-writer/attempts/attempt-001/implementation-report.md`.
+- **Not accepted.** No `gate-decision.json` exists; a reviewer must inspect the candidate first.
 
-- No runner edited.
-- No file under `runners/`, `core/` or `agentdb-workspace/` modified.
-- No write to any database, live or copy.
-- No model interaction.
+## Two spec corrections found during M01
 
-## Next action
+1. `AgentDB.write` **appends**; it does not replace. Two writes to one key yield 2 live rows
+   and 1 `temporal` conflict (measured). `put_parent_asset` now archives the previous row
+   first, so one live record remains and the neutral path creates no conflict.
+2. `db.assets` is not conflict-free *by construction* — it delegates to `write`, which runs
+   `ConflictDetector.check`. Q-03 holds in effect because only the same-origin `temporal`
+   rule is reachable here, not because the check is absent.
 
-Human approval of the `spec.md` baseline (§2 decisions restated as contracts, §9 open questions
-answered or defaulted). Then M01 only.
+## Open questions
+
+| ID | Question | Recommendation |
+|---|---|---|
+| Q-05 | 25 distinct keys over 614 observations — intended shape, or split `failure_recovery` further? | keep 25; measure at M04 |
+| Q-06 | Should the archive-previous upsert be an agentdb change? | host-side now; propose `assets.put(replace=True)` upstream |
+
+## Not done, deliberately
+
+No runner edit, no `core/injection.py` change, no live-store write, no model call, no merge,
+no deployment, no migration.
