@@ -1329,3 +1329,221 @@ Failure modes in the current cohort **[M]**: `nonzero_exit` 67 · `python_traceb
 2. **`Read` fails at 7–11%** because the model guesses paths (`Read` on a Python module that
    returned a docstring, not the file it wanted, in `1796504720`). `Glob` exists and is used
    **4 times in 19 075 tool calls**.
+
+### 13.3 Reconstructed parent memory assets
+
+18 assets reconstructed deterministically from the archives: each is what a *parent record*
+would contain, with the evidence that justifies it. "Reconstructed from" names the exact
+session/message/tool-call so every claim is checkable. Personal paths abbreviated.
+
+| # | Kind | Reconstructed asset (condensed) | Reconstructed from | Value |
+|---|---|---|---|---|
+| A1 | **tool-selection lesson** | "In this workspace use `Read`/`Grep`/`Glob`, not `Bash cat`/`Bash grep`: 55% of Bash calls are file display, 100 `Read` vs 3 025 Bash" | all 35 archives; §13.1 counts | high |
+| A2 | **tool-selection lesson** | "`Edit` fails with `old_string not found` unless the current file is read first — recurred in `core/context/…`, `runners/deepinfra.py`, `handoff/…`" | `1796395828` tool msgs after Edit calls; `1795213454` | high |
+| A3 | **capability fact** | "`Glob` is effectively unused (4 calls / 19 075); path guesses cause 7–11% `Read` failure" | §13.1, §13.2 | high |
+| A4 | **environment fact** | "`timeout` is not installed in the Telegram container; `/bin/sh` has no `timeout`" | `telegram/7173262513` tool msg 21 | medium |
+| A5 | **test-tooling fact** | "`vitest` is not on PATH in this repo; use `pnpm --filter … test`" | `telegram/7173262513` tool msg 439 | medium |
+| A6 | **build/CI lesson** | "`pnpm recursive run` aborts the whole pipeline on the first failing package; scope with `--filter`" | `telegram/7173262513` msg 486 | medium |
+| A7 | **failure-detection lesson** | "`failure_index` misses real failures whose output has no marker; a `no_match` failure is invisible" | `1796504720` tool msgs 557, 631 | high |
+| A8 | **harness defect** | "A `Write` with valid JSON but missing `content` writes a 0-byte file and reports success" | `1796395828` (model finding, verified in same session) | high |
+| A9 | **architecture fact** | "`agentdb` is imported lazily inside `core/agentdb.py`, not at module import" | `1795282796` turn 16 (`last_work_context`) | low |
+| A10 | **architecture fact** | "`## Relevant memory for this turn` is produced by the runner, not by the harness" | `telegram/7173262513` turn (resume summary) | medium |
+| A11 | **process lesson** | "Injected 'Session directories' and checkpoints are path-fragment noise; the real repo is `~/…/komper`" | `1795379948` t10/t11 | high |
+| A12 | **scope lesson** | "A Komper session is shown an `agentgate` repo map — repo evidence must be derived, not defaulted" | `1795379948` t10 | high |
+| A13 | **docker/ops fact** | "Containers started with no env file and no mount fail all four preflight checks" | `1795645597` t2 | medium |
+| A14 | **publishing fact** | "Published name is `agentgatedb`, not `agentgate`" | `1795282796` t7 | medium |
+| A15 | **capability fact** | "Tools announce schema-incomplete calls that still execute (M2 pre-fix): `Write` without `content` = 0 bytes" | `1796395828` (M2 finding) | high |
+| A16 | **retrieval lesson** | "`prepare_turn_async` returns workspace/work-context blocks that the host discards — do not pay for them" | §1.2 of this report | medium |
+| A17 | **failure-recovery** | "Chained `&&` commands hide which step failed; 29% of Bash calls chain, median 3 steps" | §13.1 | medium |
+| A18 | **env fact** | "`.venv` exists at repo root; `pip show agentdatabase` is the authoritative installed version" | `1795282705` audit log tool call | low |
+
+### 13.4 What these assets demonstrate
+
+Each row above exercises a mechanism the current build has no path to produce:
+
+**Metadata filtering [R].** A1/A2/A3 carry `kind=tool_selection`, `repository_id=agentgate`,
+`task_type=coding`, `evidence=[<artifact sha>, <session>:<msg>]`. A query for "how do I inspect
+this repo" filters on `repository_id` + `kind` and returns A1/A3; a query about the datasurf-web
+session must not receive A1. Today **no column can express this**: `entities` is empty on all
+26 rows, `repository_id` is null on all but the newest summary lines, and `scope=` is never
+passed by any runner (§4.4).
+
+**Relationship discovery [R].** A7 and A8 both point at *the same defective component*
+(`failure_index` / tool dispatch) from two sessions a day apart. A parent record with
+`source_record_ids` would make that convergence visible; with `source_record_ids` empty on every
+row (§5.5), the second observation is invisible to the first.
+
+**Capability selection [R].** A1–A3 are exactly what a "which tool for which task" index needs:
+observed frequency + observed failure rate per tool, per repository, with evidence. The data to
+compute it exists in every archive; **nothing computes it**, because the observation hooks look
+at the assistant's prose instead of the tool stream (§5.4).
+
+**Failure recovery [R].** A2, A7, A17 are prescriptions a resuming agent can act on before it
+repeats the failure. Present-day memory offers instead a 57-byte checkpoint stub (§4.2).
+
+### 13.5 Parent records vs per-operation records — measured
+
+| | Parent record (archive + artifact) | Per-operation record (AgentDB today) |
+|---|---|---|
+| Content of an `Edit` failure | full command, full error, exit code, order | `key_fact` = first 120 chars of the *reply* |
+| Size per operation | ~0.4–4 KB (artifact p50 380 B, p90 4.5 KB) | 3 667 B for a directory listing, 57 B for a checkpoint |
+| Retrievable by evidence | yes (`tool_result_read(<sha256>)`) | no (no pointer back) |
+| Duplicated | dedup by content hash (2 399 files, 2 390 unique) | 11 rows for one key (§4.2) |
+| Covers tool results | yes | **no — never observed** |
+| Cross-session | only if queried | attempted, returned stubs |
+
+**Per 1 000 tool calls, the archive stores ~400 KB of authoritative record; AgentDB stores
+0 bytes of it.** The comparison is not close, and it is not a matter of tuning.
+
+---
+
+## 14. Current integration gaps — why reusable facts are still not written
+
+Part I said "nothing in production writes a fact". That is true, but it conflates four different
+causes. Separating them decides what to retain, simplify and remove.
+
+### 14.1 The four causes, each traced to a commit
+
+| # | Cause | Mechanism | Class | Evidence |
+|---|---|---|---|---|
+| **G1** | **No producer of knowledge was ever written** | No AgentGate code calls `db.write()`, `write_compaction_summary` is the only write path, and AgentDB's own capture (`auto_persist_response`, `conversation_jsonl`) is off in `budget_optimized` | **missing wiring** | `grep '\.db\.write(' → 0`; §1.6 **[M]** |
+| **G2** | **The one durable write is structurally unreachable** | `write_compaction_summary` is called only from `on_compact`, which is invoked only from `_maybe_compact_history`; that function **returns immediately when a context budget is resolved** (`runners/deepinfra.py:706-707`), and a budget is **always** resolved for serverless runners (`runners/deepinfra.py:1922`, `client._budget = self._build_context_budget(...)`) | **current defect** | `memories` has **0** `memory/compaction/summary/` rows; the 3 audit hits for that prefix are *user queries*, not writes **[M]** |
+| **G3** | **The recall path can only return bookkeeping** | Even if a summary were written, `recall_exclusion.py` excludes `memory/compaction/summary/` from generic recall by exact prefix (2026-12-01, `6dc3f4f`), so it can never reach a prompt | **deliberate configuration** | `EXCLUDED_RECALL_PREFIXES` **[M]** |
+| **G4** | **What used to be written was bookkeeping, not knowledge** | `directory_tracking` (removed 2026-11-21, `5ca265e`) and the checkpoint tombstone (removed by agentdb 0.8.0, `f4f5b27`, 2026-11-25) | **historical defect, now removed** | 0 writes since 2026-11-25 23:13 **[M]** |
+
+### 14.2 The consequence, stated precisely
+
+**As of 2026-11-25 23:13 AgentDB receives no writes at all, and could not inject one if it did.**
+Every one of the four write/capture paths is closed:
+
+1. explicit `write()` — never called (G1)
+2. auto-capture — `auto_persist_response: false` (G1)
+3. compaction summary — unreachable (G2) **and** excluded from recall (G3)
+4. directory/checkpoint — removed from both sides (G4)
+
+This is not a regression introduced by this assessment; it is the cumulative result of four
+separate correct-looking decisions (turn off noisy capture; delete the unused tombstone; exclude
+session-scoped assets from cross-session recall; stop registering the directory tracker) that
+together left **nothing**. It is also the clearest evidence for the boundary recommendation in
+Part I §5.8: the writers that were removed were all *AgentGate-side observation*, and the
+writer that remains is *inside a compaction path AgentGate no longer uses*.
+
+### 14.3 Which gaps are historical, current, config-disabled or unwired
+
+| Label | Gaps |
+|---|---|
+| **Historical defect (fixed)** | `directory_tracking` noise (`5ca265e`); checkpoint tombstones (`f4f5b27`); `files_written` never populated from directory capture |
+| **Current defect (live, wrong)** | G2 unreachable summary write; `files_written=[]` hard-coded; `key_fact` 120-char truncation; `turn_count` cap 20; `task_cancelled` never persisted; `workspace`/`work_context` blocks built and discarded; `_guidance_filtered` coupling |
+| **Disabled configuration (deliberate)** | `auto_persist_response: false`; `conversation_jsonl: false`; decay 0.0; `semantic`/`workspace` weights 0.0; `AGENTDB_CONSOLIDATION_ENABLED` unset; summary exclusion from recall |
+| **Missing wiring (never built)** | No tool-stream observation; no `db.write()` producer; no `scope=` passed on retrieve; no `working_dirs=` passed to `end_session`; no consumer of `pending_conflicts()` in the prompt path (only `/conflicts` command, `core/commands.py:90`) |
+
+---
+
+## 15. Retain / simplify / remove matrix
+
+Scored on **the latest implementation (E3/E4)** and on what AgentGate actually depends on.
+"Dependency" = a live call site, not an intention.
+
+| Capability | AgentGate dependency | Evidence it works | Verdict | Why |
+|---|---|---|---|---|
+| `prepare_turn_async` / `retrieve()` | 4 runners, every model call | returns rows, 22% empty | **RETAIN** | the one surface that is genuinely wired *and* cheap to keep |
+| `finalize_turn_async` (outcome only) | 4 runners | 1 153 outcome rows, always paired | **RETAIN (narrow)** | keep outcome; drop the write/capture branches it also carries |
+| `end_session` + session JSONL | 4 runners | 17 files / 66 lines, **never read back** | **SIMPLIFY** | still useful as a session record, but nothing consumes it; make it or delete it |
+| `write_compaction_summary` | 3 runners, unreachable | 0 rows | **REMOVE or FIX** | G2: dead code path that looks alive |
+| `report_directories` | 3 runners (claude none) | 85% fragments | **REMOVE** | inputs come from prose regex; upstream source already replaced by `dir_evidence` |
+| `record_turn_context` | 3 runners | 4 of 6 fields wrong | **REMOVE** | serves a block no runner injects |
+| `_build_workspace_block` (agentdb) | **none** | 0 uses; 50 LOC + `git` subprocesses | **REMOVE** | every runner discards it; AgentGate owns orientation |
+| `_build_work_context_block` (agentdb) | **none** for serverless | 0 uses | **REMOVE** | same |
+| Compaction checkpoint record | **none** (deleted in 0.8.0) | 0 since 11-25 | **REMOVE** | done; keep only reader compatibility |
+| Conflict detection + `pending_conflicts` | 1 CLI command | 0 conflicts since 11-25 | **SIMPLIFY / make optional** | no prompt-path dependency; only `/conflicts` reads it |
+| Lifecycle decay / thresholds | startup sweep | archived 0 rows ever | **REMOVE from default** | keeps 3 knobs that cannot fire at decay 0 |
+| Semantic / workspace ranking | none (`scope=` never passed) | 0 records where they could matter | **MAKE OPTIONAL** | keep code, stop shipping as active weights |
+| Reinforce (confidence) | automatic | no-op at confidence 1.0 | **SIMPLIFY** | count-only reinforcement is enough |
+| Consolidation (auto + synthesis) | flag off | never ran | **REMOVE from default / re-spec** | see Part I §5.7; it is a second, weaker archive index |
+| `exclude_key_prefixes` | `recall_exclusion.py` | active, exact | **RETAIN** | the only correct-scoping mechanism in the dependency set |
+| `select_unique` | `managed_guidance.py` | wired, no selections configured | **RETAIN** | needed the moment duplicates exist (and they did) |
+| `db.assets` (0.10.0 HEAD) | none | unreleased | **RETAIN (unbuilt)** | the neutral asset API matches the recommended boundary and has no consumers yet |
+| `ingest.py` / `ingest_turns` | none | never called | **REMOVE (or ignore)** | a full ingestion path with no caller |
+
+**Rows: 6 retain, 4 simplify/optional, 7 remove.** The removals are, in every case, things
+AgentGate either never calls or calls and discards.
+
+---
+
+## 16. Revised recommendations for the final AgentDB specification
+
+These **replace** Part I §6 where they differ; Part I §6 is preserved above for comparison.
+
+### R1 — Write nothing the host cannot consume (highest priority, new)
+The four write paths are all closed (§14.2). A specification that lists capture, compaction
+summary, and consolidation as features describes **capability, not behaviour**. The spec must
+state, per write path, the consumer that reads it and the call site that invokes it — or delete
+the path. `write_compaction_summary` is the concrete case: it is called from three runners, is
+unreachable, and produces zero rows (G2).
+
+### R2 — Make observation the host's job, and give memory a tool-stream source (new)
+Part I recommended "memory sourced from tool results" (P2-8). The cohort data sharpens it: the
+host **already** has the record (§13.5), and the one writer that survived is a tombstone.
+The spec should define a **single observation contract**: host emits tool-call/result/outcome
+events with a stable reference; AgentDB decides what is durable and how it is recalled. Every
+item in the retain/remove matrix resolves cleanly under that boundary.
+
+### R3 — Treat the empty store as the primary signal, not a data-quality note (new)
+22% of retrievals return nothing and 78% return only bookkeeping; **0 writes for 11 days**.
+Evaluation of any ranking or consolidation change is impossible until a writer exists. The spec
+must require an **acceptance dataset** before it requires weights: N sessions × M tool events,
+with the outcome link that §12.1 shows is missing.
+
+### R4 — Era-relative correctness (new)
+Two Part I claims were era-dependent and are corrected:
+- "zero records reached a prompt" — true from `2777452` (2026-11-25) onward only; before that,
+  `2424416`'s verbatim path injected everything (§12.6).
+- "97.6% false-positive conflicts" — was true only while checkpoint rows existed; conflict
+  creation has been **0 since 2026-11-25** (§12.7).
+Spec statements about memory behaviour must name the commit/version they describe.
+
+### R5 — Carried forward from Part I, still valid
+P0-1 define what a memory is · P0-2 archive as system of record · P1-4 one write per key ·
+P1-5 fix or remove the prose-regex metadata fields · P1-6 task-level, linked outcomes ·
+P1-7 audit retention · P2-9 tool-selection memory (now quantified in §13.1) · P2-10 scoped
+recall (`scope=` never passed) · P3-12 free "nothing to recall" path.
+
+---
+
+## 17. Reproducing this analysis
+
+All figures regenerate from artifacts already on disk, read-only:
+
+```bash
+# store copy (never the live file)
+cp agentdb-workspace/database/agentdb.sqlite /tmp/adb_ro/agentdb_copy.sqlite
+sqlite3 'file:/tmp/adb_ro/agentdb_copy.sqlite?mode=ro' ".tables"
+
+# cohort boundaries
+cd /Users/jm/Documents/github/agentgate
+git log --date=short --format='%h|%ad|%s' -- core/injection.py runners/deepinfra.py
+cd /Users/jm/Documents/github/agentdb && git log --date=short --format='%h|%ad|%s'
+
+# era of a session (Slack ids are message timestamps)
+python3 -c "import datetime;print(datetime.datetime.fromtimestamp(1796150511))"
+```
+
+Deterministic extraction rules used for §13: tool-call operations matched by regex on the
+`arguments.command` string; failures paired by `tool_call_id`, never by text proximity; era
+assigned by first `memory_retrieve` in `audit_log`, with the last-retrieve grouping reported
+alongside so the reader can see the sensitivity (§12.4).
+
+## 18. Addendum limitations
+
+- **Era boundaries are commit-dated, not deploy-dated.** A commit on 2026-11-25 may have been
+  deployed hours later; sessions that straddle a boundary are assigned per audit event, which is
+  the finest granularity available **[U]** for exact process start times.
+- **Boundary-asset presence cannot be verified** (§11.5): `## Your starting directory` /
+  `## Repository map` appear in 0 recorded system prompts even in sessions after they shipped,
+  because boundary assets live in `ephemeral_context`, which is not archived. Their effect is
+  **[U]**, not "absent".
+- **Only DeepInfra and Fireworks archives exist.** Local and Claude runners have no archive, so
+  their cohort could not be measured at all.
+- **The reconstructed assets §13.3 are reconstructions**, not stored memories: they are what a
+  parent record *would* contain, derived by deterministic extraction. Each row names its source
+  so a reviewer can check the derivation; none of them has ever existed in any store.
