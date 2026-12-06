@@ -7,7 +7,7 @@
 | ID | State | Candidate |
 |---|---|---|
 | M01 contracts + writer + dry-run | **ACCEPTED as failure-extraction / asset-contract prototype** | `ef3270d` (code `84731dd`, unchanged) |
-| M02 passive structured observation | **implemented, awaiting review** (production write gated off) | `0090abb` |
+| M02 passive structured observation | **implemented + integration gaps closed, awaiting review** (write gate closed) | `0090abb` → `9b6b3c6` |
 | M03 subtraction | not started | — |
 | M04 discovery + overhead | not started | — |
 
@@ -66,3 +66,14 @@ no deployment, no migration.
   upstream `replace=` contract.
 - AC-05 unchanged: 3 reproducible / 10 deferred / 5 out-of-scope.
 - Report: `milestones/M02-passive-observation/attempts/attempt-001/implementation-report.md`.
+
+## M02 integration increment (`9b6b3c6`)
+
+- Scope metadata from authoritative context (`unknown` when unresolvable); Fireworks/Local wired
+  to observe (not persist); history flushed before asset commit, including interrupted turns.
+- Tests: **1637 passed, 6 skipped** (was 1617/6; +20).
+- Real temp-store persistence/idempotency/restart verified behind a `replace`-capable shim;
+  the shipped 0.10.0 gate is separately asserted to remain **closed**.
+- Live cost: 0.92 µs/occurrence, 1.57 ms/turn. **Live records written: 0** (gate).
+- AC-05 unchanged: 3 / 10 / 5.
+- Report: `milestones/M02-passive-observation/attempts/attempt-001/integration-gaps-report.md`.
