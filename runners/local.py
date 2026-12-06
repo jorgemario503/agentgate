@@ -348,6 +348,8 @@ class LocalAgentClient:
         self._repeat_tracker = RepeatTracker()
         # F4: structured execution records, separate from messages.
         self._executions = ExecutionLog()
+        # SPEC-007 M02: per-session capture buffers (empty = inert).
+        self._capture: dict[str, object] = {}
         # Open-model skills (OFF by default). When skills_context is None or
         # disabled, no skill state is consulted and outbound requests are
         # byte-for-byte unchanged.
@@ -712,6 +714,31 @@ class LocalAgentClient:
                 executed=False,
             )
 
+    # --- SPEC-007 M02: passive structured observation -------------------
+    def _observe_occurrence(
+        self, tool_call_id: str, tool: str, status: str, failure_kind: str,
+        executed: bool, *, message_index: int, outcome=None,
+    ) -> None:
+        """Record one operation at its execution boundary. Never raises.
+
+        Delegates to :mod:`core.memory.observe`; the buffer is created once per
+        session and stored on the runner. No per-runner logic beyond wiring.
+        """
+        try:
+            from core.memory.observe import Occurrence, buffer_for
+
+            buffer_for(self._capture, self.session_id).record(Occurrence(
+                tool_call_id=tool_call_id,
+                tool=tool,
+                status=status or "failed",
+                failure_kind=failure_kind or "",
+                executed=bool(executed),
+                message_index=message_index,
+                outcome=dict(outcome or {}),
+            ))
+        except Exception as e:
+            print(f"[memory] observation error: {e}")
+
     async def receive_response(self):
         for _ in range(self.max_tool_iterations):
             try:
@@ -856,6 +883,13 @@ class LocalAgentClient:
                     "tool_call_id": tc["id"],
                     "content": result_text,
                 })
+                # SPEC-007 M02: observe at the execution boundary; the index is
+                # exact because the tool message was just appended.
+                self._observe_occurrence(
+                    tc["id"], name, status, failure_kind, _executed,
+                    message_index=len(self.messages) - 1,
+                    outcome=(_res.outcome if _res is not None else None),
+                )
                 # F4: execution metadata is recorded in a SEPARATE execution
                 # record, never on the provider-facing message. The message
                 # keeps the exact shape the API expects, so nothing has to be

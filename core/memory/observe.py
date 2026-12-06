@@ -354,3 +354,67 @@ def persist_turn_experience(
 def experience_size(body: dict) -> int:
     """Serialized size in bytes — the overhead measurement."""
     return len(json.dumps(body, sort_keys=True).encode("utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Scope metadata (owner requirement: populate from authoritative context)
+# ---------------------------------------------------------------------------
+
+#: Used when no authoritative source can name the value. Never guessed from
+#: conversation text, a process-wide setting, or the operator's reach registry.
+UNKNOWN = "unknown"
+
+
+def resolve_scope_metadata(
+    *,
+    workspace_path: str = "",
+    candidates: Optional[list] = None,
+    environment: str = "",
+) -> dict:
+    """Repository and environment for a turn record, or ``unknown``.
+
+    ``candidates`` are paths *this session* has evidence for — the same input
+    ``find_repo_root`` already uses for the repo map, so memory metadata and
+    injected context cannot disagree about which repository a session is in.
+
+    Deliberately no fallbacks that could be wrong:
+    * not the workspace's enclosing checkout (it is a scratch dir inside
+      AgentGate, not the user's project — the bug ``find_repo_root`` exists to
+      prevent);
+    * not ``ADDITIONAL_DIRS`` (the operator's reach registry, not the task);
+    * not a process-wide configured value (a shared bot serves several threads).
+
+    An unresolvable value is recorded as :data:`UNKNOWN` rather than omitted, so
+    a consumer can distinguish "not known" from "not recorded".
+    """
+    repository_id = UNKNOWN
+    try:
+        if workspace_path:
+            from core.context.repo_map import find_repo_root, _is_git_root
+
+            root = find_repo_root(workspace_path, candidates=list(candidates or []))
+            # ``find_repo_root`` also returns a bare, non-repository working
+            # directory — correct for a repo *map*, wrong as a memory scope: it
+            # would label /tmp as a project named "tmp". A memory scope requires
+            # an actual repository root.
+            if root is not None and _is_git_root(root):
+                repository_id = root.name or UNKNOWN
+    except Exception:
+        repository_id = UNKNOWN
+    return {
+        "repository_id": repository_id,
+        "environment": (environment or "").strip() or UNKNOWN,
+    }
+
+
+def buffer_for(store: dict, session_id: str) -> "CaptureBuffer":
+    """Return (creating if needed) the session's buffer from ``store``.
+
+    One accessor so every runner wires capture identically instead of each
+    growing its own get-or-create copy.
+    """
+    buf = store.get(session_id)
+    if buf is None:
+        buf = CaptureBuffer(session_id=session_id)
+        store[session_id] = buf
+    return buf

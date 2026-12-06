@@ -1825,6 +1825,23 @@ class DeepInfraRunner:
     def list_pending_conflicts(self) -> list:
         return self._agentdb_api.list_pending_conflicts()
 
+    def _flush_history(self, session_id: str) -> bool:
+        """Persist this session's message archive before any asset references it.
+
+        Returns whether the history is on disk. A failed flush is reported and
+        the caller must not write an asset whose evidence would not be durable —
+        but it also must not fail the turn.
+        """
+        client = self._clients.get(session_id)
+        if client is None:
+            return False
+        try:
+            client.session_store.save(client.session_id, client.messages)
+            return True
+        except Exception as e:
+            print(f"[memory] history flush failed for {session_id}: {e}")
+            return False
+
     def _persist_turn_experience(self, session_id: str, turn_num: int, outcome: str) -> None:
         """Flush this turn's observations as one bounded turn record. Never raises.
 
@@ -1833,12 +1850,25 @@ class DeepInfraRunner:
         and the append fallback is refused rather than taken (SPEC-007 M02).
         """
         try:
-            from core.memory.observe import can_write_durably, persist_turn_experience
+            from core.memory.observe import (
+                can_write_durably, persist_turn_experience, resolve_scope_metadata,
+            )
 
             buf = self._capture.get(session_id)
             if buf is None or not getattr(buf, "occurrences", None):
                 return
+            # Durability order (owner requirement): the parent asset references
+            # archive positions, so the history holding those positions must be
+            # on disk first — including for an interrupted turn, whose messages
+            # the normal success path never saves.
+            history_durable = self._flush_history(session_id)
             body = buf.take_turn(turn_num=turn_num, outcome=outcome)
+            if not history_durable:
+                buf.report(
+                    f"turn experience not persisted (turn {turn_num}): history "
+                    "not durably saved, so its evidence references would dangle"
+                )
+                return
             db = self._agentdb
             if db is None or not can_write_durably(db):
                 buf.report(
@@ -1846,12 +1876,26 @@ class DeepInfraRunner:
                     "agentdb lacks atomic replace; append fallback refused"
                 )
                 return
+            # Scope from authoritative execution context only; `unknown` when it
+            # cannot be established. Uses the same evidence the repo map uses, so
+            # memory metadata and injected context cannot disagree.
+            workspace = self._session_workspace_paths.get(session_id, "")
+            store_base = getattr(getattr(self, "_platform", None), "session_store", None)
+            store_base = getattr(store_base, "base", "")
+            scope = resolve_scope_metadata(
+                workspace_path=workspace,
+                candidates=(
+                    self._repo_candidates(session_id, workspace, store_base)
+                    if workspace else None
+                ),
+                environment=str(getattr(self, "_environment", "") or ""),
+            )
             persist_turn_experience(
                 db, body,
                 session_id=session_id,
                 agent_id=getattr(self, "_agent_id", "unknown"),
-                repository_id=str(getattr(self, "_repository_id", "") or ""),
-                environment=str(getattr(self, "_environment", "") or ""),
+                repository_id=scope["repository_id"],
+                environment=scope["environment"],
                 buffer=buf,
             )
         except Exception as e:

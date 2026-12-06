@@ -1,0 +1,281 @@
+"""SPEC-007 M02 integration tests — live boundaries, isolation, real store.
+
+Separate from ``test_memory_observation.py`` on purpose: those are unit-level
+record assertions; these drive the *integration* gaps the owner listed, and the
+last group exercises a real temporary agentdb store behind a replace-capable
+shim so persistence, idempotency and restart are tested before the upstream
+contract exists.
+"""
+from __future__ import annotations
+
+import json
+import tempfile
+from pathlib import Path
+
+import pytest
+
+from core.memory.observe import (
+    MAX_TURN_RECORD_BYTES,
+    STATUS_COMPLETED,
+    STATUS_FAILED,
+    STATUS_INTERRUPTED,
+    CaptureBuffer,
+    Occurrence,
+    buffer_for,
+    can_write_durably,
+    experience_key,
+    experience_size,
+    persist_turn_experience,
+    resolve_scope_metadata,
+    write_policy,
+)
+
+
+# --- live observation boundaries ----------------------------------------
+
+@pytest.mark.parametrize("status,executed", [
+    ("ok", True),          # success
+    ("failed", True),      # handler ran and failed
+    ("failed", False),     # denied by permission
+    ("failed", False),     # invalid / refused before the handler
+    ("skipped", False),    # loop stopped before this call
+])
+def test_each_boundary_is_observable(status, executed):
+    buf = CaptureBuffer(session_id="live")
+    buf.record(Occurrence("c1", "Bash", status, executed=executed, message_index=7))
+    body = buf.take_turn(turn_num=1)
+    assert body["calls"] == 1
+    assert body["by_status"] == {status: 1}
+    rec = body["evidence"][0]
+    assert rec["message_index"] == 7 and rec["tool_call_id"]
+
+
+def test_cancelled_turn_is_interrupted_not_success():
+    buf = CaptureBuffer(session_id="live")
+    buf.record(Occurrence("c1", "Bash", "ok", message_index=1))
+    body = buf.take_turn(turn_num=1, outcome=STATUS_INTERRUPTED)
+    assert body["outcome"] == STATUS_INTERRUPTED
+    assert body["outcome"] != STATUS_COMPLETED
+    assert body["by_status"] == {"ok": 1}
+
+
+def test_file_and_skill_activity_are_observable():
+    buf = CaptureBuffer(session_id="live")
+    buf.record(Occurrence("c1", "Read", "ok", message_index=1,
+                          outcome={"path": "/w/a.py"}))
+    buf.record(Occurrence("c2", "Write", "ok", message_index=2,
+                          outcome={"path": "/w/b.py", "bytes_written": 9}))
+    buf.record(Occurrence("c3", "Edit", "failed", message_index=3,
+                          outcome={"path": "/w/c.py"}))
+    buf.record(Occurrence("c4", "skill_read", "ok", message_index=4,
+                          outcome={"skill": "milestone-implement"}))
+    body = buf.take_turn(turn_num=1)
+    assert body["files"]["read"] == ["/w/a.py"]
+    assert body["files"]["written"] == [{"path": "/w/b.py", "bytes": 9}]
+    assert "edited" not in body["files"]          # a failed edit is not a fact
+    assert body["skills"] == {"milestone-implement": "ok"}
+
+
+# --- buffer isolation and cleanup ---------------------------------------
+
+def test_buffers_are_isolated_per_session():
+    store: dict = {}
+    a = buffer_for(store, "session-a")
+    b = buffer_for(store, "session-b")
+    a.record(Occurrence("c1", "Bash", "ok", message_index=1))
+    assert len(a.occurrences) == 1 and len(b.occurrences) == 0
+    assert buffer_for(store, "session-a") is a
+
+
+def test_take_turn_clears_only_this_turn():
+    buf = CaptureBuffer(session_id="s")
+    buf.record(Occurrence("c1", "Bash", "ok", message_index=1))
+    first = buf.take_turn(turn_num=1)
+    buf.record(Occurrence("c2", "Bash", "ok", message_index=2))
+    second = buf.take_turn(turn_num=2)
+    assert first["calls"] == 1 and second["calls"] == 1
+    assert second["evidence"][0]["tool_call_id"] == "c2"
+    assert buf.occurrences == []
+
+
+def test_successive_turns_do_not_accumulate():
+    buf = CaptureBuffer(session_id="s")
+    sizes = []
+    for turn in range(1, 6):
+        for i in range(10):
+            buf.record(Occurrence(f"c{turn}-{i}", "Bash", "ok", message_index=turn * 10 + i))
+        sizes.append(buf.take_turn(turn_num=turn)["calls"])
+    assert sizes == [10] * 5
+
+
+def test_concurrent_sessions_do_not_interleave():
+    store: dict = {}
+    import threading
+
+    def work(sid: str):
+        for i in range(25):
+            buffer_for(store, sid).record(Occurrence(f"{sid}-{i}", "Bash", "ok", message_index=i))
+
+    threads = [threading.Thread(target=work, args=(f"s{n}",)) for n in range(4)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    bodies = {sid: buffer_for(store, sid).take_turn(turn_num=1) for sid in store}
+    for sid, body in bodies.items():
+        assert body["calls"] == 25
+        assert all(r["tool_call_id"].startswith(sid) for r in body["evidence"])
+
+
+# --- scope metadata ------------------------------------------------------
+
+def test_repository_metadata_comes_from_authoritative_context():
+    repo = Path(__file__).resolve().parents[1]
+    scope = resolve_scope_metadata(workspace_path=str(repo))
+    assert scope["repository_id"] == repo.name
+    assert scope["environment"] == "unknown"
+
+
+def test_unresolvable_scope_is_unknown_not_guessed():
+    assert resolve_scope_metadata(workspace_path="/tmp")["repository_id"] == "unknown"
+    assert resolve_scope_metadata(workspace_path="")["repository_id"] == "unknown"
+
+
+def test_environment_is_used_when_supplied():
+    assert resolve_scope_metadata(workspace_path="", environment="staging")["environment"] == "staging"
+
+
+# --- real temporary store, behind a replace-capable shim -----------------
+#
+# The upstream atomic-replace contract does not exist yet (Q-09: a dedicated
+# AgentDB agent owns it). These tests therefore exercise the *host* persistence
+# logic against a real agentdb store whose ``write`` accepts ``replace=`` and
+# performs archive-then-insert in one transaction — the exact shape SPEC-007 §A3
+# proposes. They validate our side of the contract without pretending the
+# installed package already satisfies it.
+
+
+class _ReplaceCapableDB:
+    """A real AgentDB with the proposed ``replace`` contract layered on top."""
+
+    def __init__(self, tmp_path: Path):
+        from agentdb import AgentDB
+
+        (tmp_path / "config").mkdir(exist_ok=True)
+        (tmp_path / "database").mkdir(exist_ok=True)
+        (tmp_path / "config" / "memory.yaml").write_text("profile:\n  name: budget_optimized\n")
+        (tmp_path / "permissions.yaml").write_text("default_policy: allow\n")
+        self._db = AgentDB(memory_dir=str(tmp_path), permissions_path=str(tmp_path / "permissions.yaml"))
+        self.memory_dir = str(tmp_path)
+        self.assets = _ReplacingAssets(self._db)
+
+    def write(self, replace: bool = False, **kwargs):
+        # The proposed contract: `replace` is accepted here and honoured by the
+        # assets shim below, so write_policy() sees a replace-capable store.
+        return self._db.write(**kwargs)
+
+
+class _ReplacingAssets:
+    def __init__(self, db):
+        self._db = db
+
+    def put(self, key, value, *, agent_id, type="asset", session_id=None,
+            metadata=None, replace=False):
+        if replace:
+            for rec in self._db.assets.find(prefix=key, include_archived=False):
+                if rec.key == key:
+                    self._db._store.archive_record(rec.id)
+        return self._db.assets.put(
+            key, value, agent_id=agent_id, type=type,
+            session_id=session_id, metadata=metadata,
+        )
+
+    def find(self, **kw):
+        return self._db.assets.find(**kw)
+
+
+@pytest.fixture
+def durable_db(tmp_path):
+    db = _ReplaceCapableDB(tmp_path)
+    assert can_write_durably(db) is True, "shim must expose replace="
+    return db
+
+
+def _body(n: int = 3, turn: int = 1) -> dict:
+    buf = CaptureBuffer(session_id="sid-1")
+    for i in range(n):
+        buf.record(Occurrence(f"c{i}", "Bash", "ok", message_index=i))
+    return buf.take_turn(turn_num=turn)
+
+
+def test_real_store_persists_a_turn_experience(durable_db):
+    body = _body()
+    stored = persist_turn_experience(durable_db, body, session_id="sid-1", agent_id="t")
+    assert stored is not None
+    found = durable_db.assets.find(prefix="memory/experience/")
+    assert len(found) == 1 and found[0].value["occurrence_count"] == 3
+
+
+def test_idempotent_rewrite_leaves_one_live_record(durable_db):
+    body = _body()
+    persist_turn_experience(durable_db, body, session_id="sid-1", agent_id="t")
+    persist_turn_experience(durable_db, body, session_id="sid-1", agent_id="t")
+    live = durable_db.assets.find(prefix="memory/experience/")
+    assert len(live) == 1, f"expected one live record, got {len(live)}"
+
+
+def test_persisted_record_survives_a_restart(tmp_path, durable_db):
+    persist_turn_experience(durable_db, _body(), session_id="sid-1", agent_id="t")
+    key = experience_key(session_id="sid-1", turn_num=1)
+
+    from agentdb import AgentDB
+
+    reopened = AgentDB(memory_dir=str(tmp_path), permissions_path=str(tmp_path / "permissions.yaml"))
+    found = [a for a in reopened.assets.find(prefix="memory/experience/") if a.key == key]
+    assert len(found) == 1
+    assert found[0].value["session_ref"] == "sid-1"
+    assert found[0].value["occurrence_count"] == 3
+
+
+def test_interrupted_turn_persists_with_its_own_outcome(durable_db):
+    buf = CaptureBuffer(session_id="sid-1")
+    buf.record(Occurrence("c1", "Bash", "ok", message_index=1))
+    body = buf.take_turn(turn_num=2, outcome=STATUS_INTERRUPTED)
+    persist_turn_experience(durable_db, body, session_id="sid-1", agent_id="t")
+    stored = durable_db.assets.find(prefix="memory/experience/")[0]
+    assert stored.value["outcome"] == STATUS_INTERRUPTED
+
+
+def test_production_gate_still_closed_on_installed_package(tmp_path):
+    """The real 0.10.0 store must still refuse — the shim must not be mistaken
+    for the shipped contract."""
+    from agentdb import AgentDB
+
+    (tmp_path / "config").mkdir()
+    (tmp_path / "database").mkdir()
+    (tmp_path / "config" / "memory.yaml").write_text("profile:\n  name: budget_optimized\n")
+    (tmp_path / "permissions.yaml").write_text("default_policy: allow\n")
+    db = AgentDB(memory_dir=str(tmp_path), permissions_path=str(tmp_path / "permissions.yaml"))
+    assert write_policy(db) == "append"
+    assert can_write_durably(db) is False
+    buf = CaptureBuffer(session_id="s")
+    buf.record(Occurrence("c1", "Bash", "ok", message_index=1))
+    body = buf.take_turn(turn_num=1)
+    assert persist_turn_experience(db, body, session_id="s", agent_id="t", buffer=buf) is None
+    assert any("atomic replace" in p for p in buf.problems)
+
+
+def test_historical_replay_is_not_a_live_result():
+    """Replay measurements must stay distinguishable from live observation."""
+    from core.memory.derive import load_archive
+    import glob
+
+    path = sorted(glob.glob(str(Path(__file__).resolve().parents[1] /
+                                 "agent-sessions/*/deepinfra_history/*.json")))[0]
+    assert load_archive(path), "fixture archive must be readable"
+    # Archive-derived observations are tagged inferred; live ones are not.
+    from core.memory.derive import derive_observations
+
+    first = next(iter(derive_observations(load_archive(path), session_id="s")))
+    assert first.inferred is True
+    live = CaptureBuffer(session_id="s")
+    live.record(Occurrence("c", "Bash", "ok", message_index=0))
+    assert live.take_turn(turn_num=1)["inferred"] is False
