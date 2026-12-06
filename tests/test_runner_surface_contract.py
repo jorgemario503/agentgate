@@ -71,7 +71,8 @@ def test_contract_count_matches_the_list():
     """The stated number must match the enumerable list — the error I made twice."""
     text = _contract_text()
     actual = _core_modules_imported_by_runners()
-    words = {10: "Ten", 11: "Eleven", 12: "Twelve", 13: "Thirteen", 14: "Fourteen"}
+    words = {10: "Ten", 11: "Eleven", 12: "Twelve", 13: "Thirteen", 14: "Fourteen",
+             15: "Fifteen"}  # 15 = +`memory` (SPEC-007 M02)
     expected_word = words.get(len(actual))
     assert expected_word, f"add {len(actual)} to the word map"
     assert f"{expected_word} modules" in text, (

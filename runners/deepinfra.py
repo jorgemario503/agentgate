@@ -350,6 +350,7 @@ class DeepInfraAgentClient:
         skills_context=None,
         skill_session=None,
         usage_sink=None,
+        capture_store=None,
     ):
         self.model = model
         self.context_window = context_window
@@ -381,6 +382,13 @@ class DeepInfraAgentClient:
         self._repeat_tracker = RepeatTracker()
         # F4: structured execution records, separate from messages.
         self._executions = ExecutionLog()
+        # SPEC-007 M02: the runner's per-session capture buffers, injected at
+        # construction so observation and turn persistence share one object.
+        # Shared by reference: the runner owns the store and flushes it at
+        # finalize; a copy here would silently split observation from persistence.
+        self._capture: dict[str, object] = (
+            capture_store if capture_store is not None else {}
+        )
         # Archival store for raw tool results, independent of the optional
         # compression pipeline. Set by the runner at construction; None here so
         # a directly-constructed client degrades to "no archival claim" rather
@@ -1458,6 +1466,20 @@ class DeepInfraAgentClient:
                     "tool_call_id": tc["id"],
                     "content": result_text,
                 })
+                # SPEC-007 M02: observe at the execution boundary. The message
+                # index is exact because the tool message was just appended, and
+                # every status is recorded — ok, failed, denied, invalid, skipped.
+                from core.memory.observe import observe_tool_call
+
+                observe_tool_call(
+                    self._capture, self.session_id,
+                    tool_call_id=tc["id"], tool=name, status=status,
+                    failure_kind=failure_kind, executed=_executed,
+                    message_index=len(self.messages) - 1,
+                    artifact_id=archive_ref_id,
+                    text_bytes=len(original_text or ""),
+                    outcome=(_res.outcome if _res is not None else None),
+                )
                 # F4: execution metadata is recorded in a SEPARATE execution
                 # record, never on the provider-facing message. The message
                 # keeps the exact shape the API expects, so nothing has to be
@@ -1663,6 +1685,10 @@ class DeepInfraRunner:
         self._agentdb = None
         self._agentdb_api = AgentDBSurface()
         self._agent_id: str = "agent"
+        # SPEC-007 M02: passive structured observation. The buffer store lives on
+        # the runner so observation (in the client) and persistence (at finalize,
+        # on the runner) share one object. Empty = feature inert.
+        self._capture: dict[str, object] = {}
         self._turn_counters: dict[str, int] = {}
         self._session_workspace_paths: dict[str, str] = {}
         # Optional telemetry sink; None keeps default behaviour byte-identical.
@@ -1765,6 +1791,47 @@ class DeepInfraRunner:
     def list_pending_conflicts(self) -> list:
         return self._agentdb_api.list_pending_conflicts()
 
+    def _persist_turn_experience(
+        self, session_id: str, task_outcome_type: str,
+    ) -> None:
+        """Flush this turn via the shared finalization path. Never raises.
+
+        Order, the write gate, scope resolution and buffer cleanup all live in
+        :func:`core.memory.observe.flush_turn_experience`; this method supplies
+        only what is DeepInfra-specific: its history-save and its scope evidence.
+        """
+        from core.memory.observe import (
+            flush_session_history,
+            flush_turn_experience,
+            resolve_scope_metadata,
+        )
+
+        workspace = self._session_workspace_paths.get(session_id, "")
+        store_base = getattr(getattr(self, "_platform", None), "session_store", None)
+        store_base = getattr(store_base, "base", "")
+        scope = resolve_scope_metadata(
+            workspace_path=workspace,
+            candidates=(
+                self._repo_candidates(session_id, workspace, store_base)
+                if workspace else None
+            ),
+            # No runner holds environment state; the label resolves from
+            # AGENTGATE_ENV or the single-deployment default (see
+            # ``core.memory.observe.environment_label``). Nothing invented here.
+            environment="",
+        )
+        flush_turn_experience(
+            self._capture, session_id,
+            turn_num=self._turn_counters.get(session_id, 0),
+            task_outcome_type=task_outcome_type,
+            db=self._agentdb,
+            agent_id=getattr(self, "_agent_id", "unknown"),
+            persist_history=lambda: flush_session_history(
+                self._clients, session_id
+            ),
+            scope=scope,
+        )
+
     async def cancel(self, thread_id: str) -> bool:
         task = self._current_tasks.get(thread_id)
         if task is None or task.done():
@@ -1774,6 +1841,12 @@ class DeepInfraRunner:
         return True
 
     async def close_client(self, thread_id: str) -> None:
+        # SPEC-007 M02: flush any buffered turn BEFORE the client is dropped —
+        # the write is refused without a durable archive, and the archive can
+        # only be saved through the client still registered here.
+        if thread_id in getattr(self, "_capture", {}):
+            self._persist_turn_experience(thread_id, "task_cancelled")
+            self._capture.pop(thread_id, None)
         client = self._clients.pop(thread_id, None)
         if client:
             try:
@@ -1890,6 +1963,7 @@ class DeepInfraRunner:
             return FailureIndex(records)
 
         client = DeepInfraAgentClient(
+            capture_store=self._capture,
             model=self._model.model_id,
             context_window=self._model.context_window,
             tools=build_tools(
@@ -2125,6 +2199,12 @@ class DeepInfraRunner:
                 )
             except Exception as e:
                 print(f"[agentdb] finalize_turn_async error: {e}")
+            finally:
+                # SPEC-007 M02 (Q-10): flush this turn's observation after the
+                # evidence it references is durable. Finalization is not success
+                # — the turn's own outcome is recorded on the experience, and an
+                # interrupted turn is labelled as such.
+                self._persist_turn_experience(thread_id, outcome_type)
         async with self._lock_for(thread_id):
             self._current_tasks[thread_id] = asyncio.current_task()
             try:

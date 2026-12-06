@@ -9,6 +9,8 @@ needed — this runner works from the base requirements.
 from __future__ import annotations
 
 import asyncio
+
+from core.memory.observe import observe_tool_call
 import fnmatch
 import json
 import re
@@ -326,6 +328,7 @@ class FireworksAgentClient:
         skills_context=None,
         skill_session=None,
         usage_sink=None,
+        capture_store=None,
     ):
         self.model = model
         self._usage_sink = usage_sink
@@ -354,6 +357,12 @@ class FireworksAgentClient:
         self._repeat_tracker = RepeatTracker()
         # F4: structured execution records, separate from messages.
         self._executions = ExecutionLog()
+        # SPEC-007 M02: per-session capture buffers (empty = inert).
+        # Shared by reference with the runner: a copy would split
+        # observation from finalization.
+        self._capture: dict[str, object] = (
+            capture_store if capture_store is not None else {}
+        )
         # Open-model skills (OFF by default); see runners/local.py.
         self._skills_context = skills_context
         self._skill_session = skill_session
@@ -724,6 +733,7 @@ class FireworksAgentClient:
                 executed=False,
             )
 
+    # --- SPEC-007 M02: passive structured observation -------------------
     async def receive_response(self):
         for _ in range(self.max_tool_iterations):
             try:
@@ -869,6 +879,15 @@ class FireworksAgentClient:
                     "tool_call_id": tc["id"],
                     "content": result_text,
                 })
+                # SPEC-007 M02: observe at the execution boundary; the index is
+                # exact because the tool message was just appended.
+                observe_tool_call(
+                    self._capture, self.session_id,
+                    tool_call_id=tc["id"], tool=name, status=status,
+                    failure_kind=failure_kind, executed=_executed,
+                    message_index=len(self.messages) - 1,
+                    outcome=(_res.outcome if _res is not None else None),
+                )
                 # F4: execution metadata is recorded in a SEPARATE execution
                 # record, never on the provider-facing message. The message
                 # keeps the exact shape the API expects, so nothing has to be
@@ -1052,6 +1071,9 @@ class FireworksRunner:
     name = "fireworks"
 
     def __init__(self, model: str | None = None):
+        # SPEC-007 M02: per-session capture buffers, shared by reference
+        # with the client so observation and finalization use one object.
+        self._capture: dict[str, object] = {}
         self._model: ModelSpec = resolve_model(
             model or settings_for("fireworks").model
         )
@@ -1165,6 +1187,12 @@ class FireworksRunner:
         return True
 
     async def close_client(self, thread_id: str) -> None:
+        # SPEC-007 M02: flush any buffered turn BEFORE the client is dropped —
+        # the write is refused without a durable archive, and the archive can
+        # only be saved through the client still registered here.
+        if thread_id in getattr(self, "_capture", {}):
+            self._persist_turn_experience(thread_id, "task_cancelled")
+            self._capture.pop(thread_id, None)
         client = self._clients.pop(thread_id, None)
         if client:
             try:
@@ -1250,6 +1278,7 @@ class FireworksRunner:
                 store.base, session_id=thread_id, workspace_id=workspace_path,
             )
         client = FireworksAgentClient(
+            capture_store=self._capture,
             model=self._model.model_id,
             context_window=self._model.context_window,
             tools=build_tools(
@@ -1344,6 +1373,41 @@ class FireworksRunner:
                     seen.append(path)
         return seen[:limit]
 
+    def _persist_turn_experience(self, session_id: str, task_outcome_type: str) -> None:
+        """Flush this turn through the shared finalization path. Never raises.
+
+        Order, write gate, scope and buffer cleanup live in
+        ``core.memory.observe.flush_turn_experience``; only this runner's
+        history-save and scope evidence are supplied here.
+        """
+        from core.memory.observe import (
+            flush_session_history, flush_turn_experience, resolve_scope_metadata,
+        )
+
+        workspace = self._session_workspace_paths.get(session_id, "")
+        store_base = getattr(getattr(self, "_platform", None), "session_store", None)
+        store_base = getattr(store_base, "base", "")
+        scope = resolve_scope_metadata(
+            workspace_path=workspace,
+            candidates=(
+                self._repo_candidates(session_id, workspace, store_base)
+                if workspace else None
+            ),
+            # No runner holds environment state; the label resolves from
+            # AGENTGATE_ENV or the single-deployment default (see
+            # ``core.memory.observe.environment_label``). Nothing invented here.
+            environment="",
+        )
+        flush_turn_experience(
+            self._capture, session_id,
+            turn_num=self._turn_counters.get(session_id, 0),
+            task_outcome_type=task_outcome_type,
+            db=self._agentdb,
+            agent_id=getattr(self, "_agent_id", "unknown"),
+            persist_history=lambda: flush_session_history(self._clients, session_id),
+            scope=scope,
+        )
+
     async def run_prompt(
         self, thread_id: str, workspace_path: str, prompt: str,
         resume_session_id, post_fn, message_id=None, platform: PlatformConfig = None,
@@ -1352,18 +1416,20 @@ class FireworksRunner:
             raise ValueError("platform is required")
 
         async def _record_outcome(response_text: str, outcome_type: str, outcome_value: float) -> None:
-            if self._agentdb_middleware is None:
-                return
-            try:
-                await self._agentdb_middleware.finalize_turn_async(
-                    session_id=thread_id,
-                    model_response=response_text,
-                    message_id=message_id or thread_id,
-                    outcome_type=outcome_type,
-                    outcome_value=outcome_value,
-                )
-            except Exception as e:
-                print(f"[agentdb] finalize_turn_async error: {e}")
+            if self._agentdb_middleware is not None:
+                try:
+                    await self._agentdb_middleware.finalize_turn_async(
+                        session_id=thread_id,
+                        model_response=response_text,
+                        message_id=message_id or thread_id,
+                        outcome_type=outcome_type,
+                        outcome_value=outcome_value,
+                    )
+                except Exception as e:
+                    print(f"[agentdb] finalize_turn_async error: {e}")
+            # SPEC-007 M02 (Q-10): flush after the evidence is durable; the
+            # shared path clears the buffer on every terminal outcome.
+            self._persist_turn_experience(thread_id, outcome_type)
 
         async with self._lock_for(thread_id):
             self._current_tasks[thread_id] = asyncio.current_task()
