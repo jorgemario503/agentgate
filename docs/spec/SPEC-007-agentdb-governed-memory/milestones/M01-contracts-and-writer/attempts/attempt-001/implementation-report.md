@@ -173,3 +173,22 @@ M01's code is unchanged; these correct the *report*. See SPEC-007 Amendment 1.
 Reference stability after restart is now **verified** rather than asserted:
 `JsonFileHistoryStore` round-trip is byte-identical, and CLM projection does not mutate the
 archive (1 096 → 1 096, contiguous `archive_indices`).
+
+---
+
+## Acceptance (recorded 2026-12-06)
+
+**M01 is accepted as a failure-extraction and asset-contract prototype only.**
+
+Accepted: record classes, repository-scoped keys, neutral write path with upsert probe,
+archive derivation and narrow classifiers, reference stability across restart and compaction.
+
+Not accepted, and still tracked: the broader memory model (instructions, reflections,
+inference outcomes) and the original 18-asset reproduction objective
+(**3 reproducible / 10 deferred / 5 out-of-scope**). AC-05 continues to apply to M02–M04.
+
+Decisions resolved after review: Q-05 (three levels), Q-06 (upstream owner assigned, host
+workaround frozen), Q-07 (no recurrence threshold), Q-08 (bounded refs + recoverability),
+Q-09 (dedicated AgentDB agent). See SPEC-007 Amendment 2.
+
+The review candidate is unchanged: **`ef3270d`**; implementation **`84731dd`**.
