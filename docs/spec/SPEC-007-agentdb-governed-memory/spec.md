@@ -191,3 +191,201 @@ AgentGate per DEC-911); deployment, merge or paid inference.
 - No embeddings, no semantic scoring on the pass path (DEC-903).
 - No changes to the Open question answers in `agentdb-scoped-learned-knowledge.md`; that spec's
   deferred milestones are not resumed here except where explicitly restated above.
+
+---
+
+# Amendment 1 — M01 findings resolved (2026-12-06)
+
+**Status:** incorporated into the approved baseline. M01 code is preserved unchanged at `84731dd`
+(see §A6). M02 does not start until §A3 is accepted upstream and §A2 is implemented.
+
+## A1. Q-05 resolved — three levels, not one key set
+
+**Decision (owner):** do not target 25 keys. Distinguish three levels and keep them separate.
+
+| Level | Identity | Cardinality | Bounded by |
+|---|---|---|---|
+| **Occurrence** | one tool execution | 1 per executed call | the archive (already) |
+| **Experience** | one task/turn | 1 per `(session_id, turn)` | the archive (already) |
+| **Reusable knowledge** | one recurring condition in scope | small, discovered | *not* evidence count |
+
+**Consequences, binding on M02:**
+
+1. An **occurrence** is never a stored asset. It stays the `E` record in the archive; a
+   knowledge asset *references* it (§4.1 unchanged).
+2. A **turn-level parent experience** is the storeable unit: one record per
+   `(session_id, turn_num)` summarizing what that turn's tool calls actually did (counts by
+   status, the distinct failure kinds, the evidence span). It is bounded by construction —
+   one per turn.
+3. **Reusable knowledge is derived from repetition, not asserted per occurrence.** The
+   M01 builders emit one asset *per failed call*, which is wrong: 577 observations collapsed
+   into 237 copies of a single key (measured, §A5). M02 must emit a knowledge asset only
+   when the same `(kind, scope, tool, failure_kind)` is observed at least
+   `RECURRENCE_THRESHOLD = 2` times, and must record the **distinct** occurrences it saw.
+4. **Evidence lists are bounded.** `MAX_EVIDENCE_REFS = 8` per knowledge asset, plus
+   `occurrence_count`. Beyond the cap, older refs are dropped from the *list* while the
+   count and the relationship records (§A1.5) preserve discoverability. A refused reference
+   is not a silent truncation: the asset records `evidence_omitted: true`.
+5. **Recurrence is discovered through relationships, not by scanning evidence arrays.**
+   Each occurrence is linked to its knowledge asset with
+   `db.assets.relate(occurrence_key, asset_key, "instance_of")` — the existing relation
+   mechanism (0.10.0), no schema change. Discovery of "which turns hit this" then reads
+   relations rather than parsing a growing list.
+
+**Supersedes:** §4.2's implicit "one asset per observation" and M01's builder output shape.
+
+## A2. Q-06 resolved — atomic replacement belongs in AgentDB
+
+**Decision (owner):** atomic upsert/replacement belongs in AgentDB; no permanent host-side
+retirement workaround.
+
+Current behaviour (measured, §A4): `AgentDB.write` **appends**. Two writes to one key leave
+two live rows *and* create a `temporal` conflict, because `ConflictDetector.check` fires
+before insert. `assets.put` inherits this; `_retire_previous` in `core/memory/assets.py`
+compensates from the host, which the owner rejects as permanent.
+
+**Minimal upstream change — see §A3.** AgentGate's `_retire_previous` becomes temporary and
+is removed when the upstream change lands.
+
+## A3. Proposed minimal upstream change (agentdatabase)
+
+**One optional keyword on `write`, one store method, no schema change.**
+
+```
+AgentDB.write(..., replace: bool = False)
+```
+- `replace=False` (default): unchanged in every respect — same conflict detection, same
+  append semantics, same audit. Legacy compatibility is the default.
+- `replace=True`: **skips conflict detection entirely** (this is the "no implicit conflict
+  detection on the neutral path" requirement), then calls a new store method
+  `MemoryStore.write_replacing(record)` which performs, in one `BEGIN IMMEDIATE`
+  transaction:
+  1. `UPDATE memories SET archived = 1 WHERE key = ? AND archived = 0`
+  2. `INSERT OR REPLACE` the new record (reusing `_INSERT_SQL` and `_record_params`)
+  3. preserve the prior row(s) — archiving, never deleting
+
+**Why this is minimal rather than a design change:**
+- The transactional shape already exists: `MemoryStore.write_canonical_atomic`
+  (`store.py:276-330`) is a `BEGIN IMMEDIATE` block that inserts one row and archives others.
+  The new method is that shape with a `WHERE key =` instead of a source-id list.
+- The partial unique index `ux_memories_canonical_fp` is scoped to
+  `kind='derived_canonical'` (verified on the installed schema), so replacement of ordinary
+  keys cannot collide with it.
+- Authorization, provenance, trust derivation and the `EVENT_MEMORY_WRITE` audit row stay in
+  `write` **before** the new branch — unchanged.
+- `assets.put(..., replace=True)` simply forwards the flag. No new public module.
+
+**Estimated size:** ~35 LOC in `client.py` (branch + audit unchanged) and ~25 LOC in
+`store.py` (`write_replacing`), plus tests. **Deferred:** idempotency by content digest
+(needs a column or index — explicitly out of scope for the minimal change).
+
+**Acceptance for the upstream change** (proposed, for the agentdb spec owner):
+the repeat-write probe must yield one live row, zero conflict rows, and one audit row per
+write, on both `write(replace=True)` and `assets.put(..., replace=True)`.
+
+## A4. Failure-rate reconciliation (corrects M01 §Dry-run)
+
+Recomputed from the same archives; the earlier `614 / 19,319` was a stale run of an early
+classifier and **must not be cited**.
+
+| Measure | Value |
+|---|---|
+| History files read | 36 |
+| `tool` messages on disk | **19 368** |
+| Observations derived | 19 368 (0 unpaired) |
+| Strict failures (narrow classifier) | **617** |
+| **Failure rate** | **617 / 19 368 = 3.19%** |
+| Loose marker grep | 641 |
+| Loose hits rejected by the classifier | 24 |
+| Successful results merely containing "error" | 2 119 |
+
+**Reconciliation with the assessment's 3.4–4.7%:** the assessment counted by tool, giving
+Bash 4.7% (current cohort) / 3.4% (earlier) and Read 7–11%. The 3.19% here is the *all-tool*
+rate, which is lower because Edit (1.4%) and Write (0%) make up a large share. Both numbers
+are correct for their denominators; **3.19% is the one this spec may cite**, and only for
+"all tools, strict markers, archive-derived".
+
+The 24 rejections are the classifier working: source files, `.venv` paths, docs, and pytest
+output that quotes "Traceback". This is the measured justification for keeping historical
+marker extraction subordinate to live structured observation (§A7).
+
+## A5. Complete parent record size, including evidence
+
+Measured on the real archives:
+
+| Shape | Bytes |
+|---|---|
+| One occurrence, one evidence ref | p50 **459**, max 466 |
+| One evidence ref, alone | ~118 |
+| Worst key (237 occurrences) **keeping every ref** | **28 498** |
+
+So the M01 report's "max 501 B" was true only because each asset carried exactly one ref.
+Carrying all evidence unboundedly breaches the 1 KB target by ~28×. §A1.4's cap of 8 refs
+bounds it at ≈459 + 7×118 ≈ **1 285 B** if all eight are present; the accepted target is
+therefore stated as **≤1 KB of summary + ≤8 evidence refs**, and the 1 KB figure applies to
+the summary fields exactly as Q-04 intended.
+
+## A6. Reference stability after restart — verified
+
+| Property | Result |
+|---|---|
+| History round-trip (`JsonFileHistoryStore.save` → `load`) | **byte-identical**; sampled `(index, tool_call_id)` pairs all resolve |
+| Compaction projection mutates the archive | **no** — 1 096 messages in, 1 096 out, `archive_indices` 0…1095 contiguous |
+| `tool_call_id` present on `tool` messages | 245/245 in the largest archive, 19 368/19 368 overall |
+
+`message_index` is therefore stable across restart **and** across compaction. This satisfies
+the owner's Q-01 condition.
+
+## A7. Historical extraction stays separate from live observation
+
+Two distinct code paths, two distinct trust levels, never merged:
+
+| | Historical (M01) | Live (M02) |
+|---|---|---|
+| Module | `core/memory/derive.py` | new `on_tool_outcome` hook |
+| Input | archived `tool` message text | `ToolResult.status` / `failure_kind` / `outcome` |
+| Provenance | `inferred: true`, `producer: agentgate.passive.v1/archive` | `inferred: false`, `producer: agentgate.passive.v1/live` |
+| Purpose | offline coverage measurement, fixture validation | production capture |
+
+A knowledge asset records which producer observed it, so an archive-derived inference can
+never be mistaken for a measured execution outcome.
+
+## A8. Was the 18-asset criterion satisfied? — **No. Corrected.**
+
+The original AC-05 read "≥14/18 exact trigger+scope match". **It was not met and must not be
+claimed.** What M01 actually delivered:
+
+| Claim | Status |
+|---|---|
+| 18 fixtures are parseable and readable | **satisfied** (test) |
+| ≥8 of 18 fall inside a *category* this milestone models | **satisfied** (weak, category-level only) |
+| Exact trigger+scope reproduction of ≥14/18 | **NOT satisfied** |
+| Broader memory model (instructions, reflections, inference outcomes) validated | **NOT satisfied** |
+
+Reason: 13 of the 18 fixtures are lessons requiring *why* something failed (A7 failure-index
+mechanism, A8 harness defect, A11 noise judgement). M01's builders emit condition-shaped
+text from `failure_kind` alone and cannot reproduce them. This is a modelling gap, not a
+test-tuning problem.
+
+**Revised AC-05:** exact reproduction is replaced by a **three-way classification** of each
+fixture — `reproducible` (an occurrence/parent asset can carry it), `deferred` (a builder
+this milestone does not implement: instructions, reflections, inference outcomes), or
+`out-of-scope` (agent claims, architecture notes) — with the counts recorded. The M01 result
+is recorded below as the baseline. M01 remains a valid *failure-extraction* milestone; it
+never validated the whole memory model, and this amendment says so.
+
+## A9. Milestone changes
+
+| ID | Change |
+|---|---|
+| M02 | Adds turn-level parent experience records; recurrence threshold; relation-based instance links; evidence cap; live/live-vs-archive provenance tag |
+| M03 | Removes `_retire_previous` once the upstream `replace=` flag is available; keeps a compatibility shim only if the installed agentdb predates it |
+| M04 | Measures recurrence discovery via relations (not evidence arrays) |
+
+## A10. Open questions
+
+| ID | Question | Recommendation |
+|---|---|---|
+| Q-07 | Is `RECURRENCE_THRESHOLD = 2` right, or should it be configurable per kind? | 2, configurable, default 2 |
+| Q-08 | Should `evidence_omitted` refuse the write instead of recording a flag? | record the flag; refusing loses the count |
+| Q-09 | Who owns the agentdatabase PR for §A3? | human decision — out of scope for this spec's implementation |
