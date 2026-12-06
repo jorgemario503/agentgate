@@ -78,6 +78,7 @@ packages = [
     "core.orchestration",
     "core.context",
     "core.reasoning",
+    "core.memory",
     "core.skills",
     "core.tools",
     "runners",

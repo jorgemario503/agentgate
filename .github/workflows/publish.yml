@@ -104,6 +104,37 @@ jobs:
           print(f"wheel OK: {len(schemas)} schemas present")
           PY
 
+      # The content check above proves files are IN the wheel; it cannot prove they
+      # IMPORT. A package missing from `packages = [...]` passes that check and then
+      # fails for every consumer -- which is exactly what shipped in 0.3.0/0.3.1
+      # (core.memory absent, runners/fireworks.py unimportable). Install the built
+      # wheel into a throwaway venv OUTSIDE the checkout and import the public surface.
+      - name: Smoke-test the installed wheel
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/smoke"
+          WHEEL=$(ls dist/*.whl)
+          "$RUNNER_TEMP/smoke/bin/pip" install -q --no-cache-dir "$WHEEL"
+          # Run from a directory that is NOT the checkout, so nothing resolves from source.
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/smoke/bin/python" - <<'PY'
+          import sys
+          checks = [
+              ("runners.base", "Runner"),
+              ("runners.base", "PlatformConfig"),
+              ("core.handoff.usage", "UsageContext"),
+              ("runners.deepinfra", "DeepInfraRunner"),
+              ("runners.fireworks", "FireworksRunner"),
+              ("runners.local", "LocalRunner"),
+          ]
+          import importlib
+          for module, name in checks:
+              mod = importlib.import_module(module)
+              getattr(mod, name)
+              print(f"  ok  {module}.{name}")
+          print(f"smoke OK: {len(checks)} public names import from the installed wheel")
+          PY
+
       - name: Check metadata renders
         run: python -m twine check dist/*
 

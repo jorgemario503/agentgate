@@ -24,13 +24,37 @@ def _packages() -> set[str]:
     return set(_pyproject()["tool"]["setuptools"]["packages"])
 
 
-#: Subpackages the runners import. Shipping runners/ without these is a broken wheel.
-REQUIRED_WITH_RUNNERS = {
-    "core.context",
-    "core.reasoning",
-    "core.skills",
-    "core.tools",
-}
+def _core_subpackages_imported_by_runners() -> set[str]:
+    """Derive the `core.X` subpackages runners import, instead of listing them.
+
+    A hard-coded list drifts: `core.memory` was added to the runners and the list was
+    not updated, so 0.3.1 shipped a wheel whose `runners/fireworks.py` could not
+    import. Deriving from source makes the next addition fail loudly at PR time
+    rather than at install time.
+
+    Only true subpackages (``core.X.Y``) count. A top-level module like
+    ``core/injection.py`` is covered by ``"core"`` itself.
+    """
+    import ast
+
+    found: set[str] = set()
+    for path in sorted((REPO / "runners").glob("*.py")):
+        if path.name == "__init__.py":
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            modules: list[str] = []
+            if isinstance(node, ast.ImportFrom) and node.module:
+                modules = [node.module]
+            elif isinstance(node, ast.Import):
+                modules = [a.name for a in node.names]
+            for mod in modules:
+                parts = mod.split(".")
+                if len(parts) >= 3 and parts[0] == "core":
+                    found.add(".".join(parts[:2]))
+    return found
+
+
+REQUIRED_WITH_RUNNERS = _core_subpackages_imported_by_runners()
 
 
 def test_runners_are_shipped():
