@@ -662,3 +662,99 @@ class TestPairingIsBatchLocal:
         """The existing ambiguity check is unchanged by batch-local pairing."""
         log = _log(ExecutionRecord("c1", "Bash", "ok"))
         assert log.outcome_kind("c1", transcript_occurrences=2) is None
+
+
+class TestOnePairingRuleForEverything:
+    """A result may use structured evidence, or join resolution, only if it
+    pairs with a call in its own assistant batch.
+
+    Three consequences, each reproduced on `41ccb3c`:
+
+    1. unmatched results all shared one neutral key, so an unmatched success
+       resolved an unrelated unmatched failure;
+    2. an unmatched result still consulted the execution log, so a same-id
+       record marked ``ok`` suppressed a real error in its own text;
+    3. a user message did not close the batch, so a result after a new user
+       turn claimed the previous turn's unanswered call.
+    """
+
+    def test_an_unmatched_success_cannot_resolve_an_unmatched_failure(self):
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "go"},
+            # Neither result has an announcing call in the batch.
+            _result("c1", "Traceback: failed"),
+            _result("c2", "all good"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert len(records) == 1
+        assert records[0].resolved is False, (
+            "two unmatched results share no operation; one cannot resolve the other"
+        )
+        assert records[0].tool == "" and records[0].objective == ""
+
+    def test_a_same_id_log_record_cannot_suppress_an_unmatched_error(self):
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "retrieve"},
+            _result("c1", "ERROR: artifact not accessible for this session."),
+        ]
+        # A record for the same id says ok — but the archive never pairs this
+        # result with a call, so the log cannot say which occurrence it is.
+        log = _log(ExecutionRecord("c1", "tool_result_read", "ok"))
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=log)
+        assert records, "an unmatched result must fall back to its own text"
+        assert records[0].resolved is False
+        assert "artifact not accessible" in records[0].reason
+
+    def test_a_result_after_a_user_message_cannot_claim_the_old_batch(self):
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "turn one"},
+            _call("c1", "Bash", {"command": "old --x"}),
+            # The user speaks again: turn one is over, its call unanswered.
+            {"role": "user", "content": "turn two"},
+            _result("c1", "Traceback: boom"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert records, "the failure is still reported"
+        assert records[0].tool == "", (
+            f"claimed the closed turn's call: tool={records[0].tool!r}"
+        )
+        assert records[0].objective == ""
+        assert records[0].resolved is False
+
+    def test_a_matched_result_still_pairs_normally(self):
+        """The rule must not disable ordinary pairing."""
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "go"},
+            _call("c1", "Bash", {"command": "run"}),
+            _result("c1", "Traceback: boom"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert records and records[0].tool == "Bash"
+        assert records[0].objective == "command=run"
+
+    def test_a_matched_success_still_resolves_a_matched_failure(self):
+        archive = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "Bash",
+                              "arguments": json.dumps({"command": "run"})}}]},
+            _result("c1", "Traceback: boom"),
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c2", "type": "function",
+                 "function": {"name": "Bash",
+                              "arguments": json.dumps({"command": "run"})}}]},
+            _result("c2", "ok, clean"),
+        ]
+        records = build_failure_records(
+            archive, session_id="s", workspace_id="w", executions=None)
+        assert records and records[0].resolved is True

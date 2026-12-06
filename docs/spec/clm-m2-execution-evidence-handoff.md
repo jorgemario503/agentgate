@@ -565,3 +565,58 @@ Suite: **1572 passed, 5 skipped** (was 1566; +6 regressions).
 **Unchanged:** `protected_indices`, the checkpoint digest and
 `PreparedArchive.failure_flags` (context reduction), the provider message
 shape, the history format, and the AgentDB integration.
+
+---
+
+## 11. Review follow-up at `41ccb3c` — one pairing rule, applied everywhere
+
+§10 fixed two regressions by making pairing batch-local, but left the rule
+applied inconsistently. Three cases reproduced on `41ccb3c`:
+
+| # | Case | On `41ccb3c` |
+|---|---|---|
+| 1 | An unmatched **success** resolved an unrelated unmatched **failure** | `resolved=True` |
+| 2 | A same-id log record marked `ok` **suppressed** an unmatched error | 0 records |
+| 3 | A result after a new **user message** claimed the previous turn's call | `tool='Bash'`, `objective='command=old --x'` |
+
+### The rule
+
+**A tool result may use structured execution evidence, or participate in
+failure resolution, only if it pairs with a call in its own assistant batch.**
+
+Three consequences, each closing one case:
+
+* **A user message closes the batch.** A user turn bounds a logical exchange;
+  a call left unanswered when the user speaks again belongs to a finished turn,
+  and a later result must not reach back across that boundary. (§10 only
+  replaced the batch on the next *assistant* message, so a result arriving
+  after a user turn still found the old calls — case 3.)
+* **An unmatched result uses the text classifier.** The log answers by call id,
+  and the archive has not established that a given record describes *this*
+  occurrence, so the log is not consulted. (§10 consulted it regardless — case
+  2.) The rule is now applied at the point of use, not only at attribution.
+* **An unmatched result never joins a resolution group**, and unattributed
+  results each get a **unique** key. §10 gave them all one shared
+  `\x00unattributed` key, so two unrelated unmatched results looked like the
+  same operation and one resolved the other — case 1.
+
+An unmatched result whose text indicates failure is still reported, as
+**unresolved and unattributed**.
+
+### Verification
+
+Fail-first against `41ccb3c`, then pass with the fix. The two control cases
+(matched pairing, and a matched success resolving a matched failure) pass on
+both heads, so the rule does not disable ordinary resolution.
+
+Earlier probes rerun unchanged: text-only fallback (2), repeat guard (2),
+reused IDs and batch-local pairing (8), distinct edits (3), skipped-call and
+chronological resolution (3).
+
+Suite: **1577 passed, 5 skipped** (was 1572; +5 regressions).
+
+**Patch confined to `build_failure_records`** — every hunk is inside it.
+`protected_indices`, `prepare_archive`, `failure_flags`, `classify_context`
+and `completed_execution_records` are untouched, so context reduction is
+unchanged. Provider message shape, history format and the AgentDB integration
+are unchanged.

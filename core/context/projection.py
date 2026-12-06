@@ -1080,35 +1080,53 @@ def build_failure_records(
     # A transcript-wide queue got this wrong in the other direction — a call
     # announced and never answered in an older turn stayed in the queue and
     # claimed the result of a newer call that reused the id, so the newer
-    # operation was attributed to the older call. A result the current batch
-    # cannot account for is left **unattributed**: no tool, no objective, and
-    # therefore no participation in resolution (it inherits a neutral key).
+    # operation was attributed to the older call.
+    #
+    # A **user message closes the batch**. A user turn bounds a logical exchange:
+    # a call left unanswered when the user speaks again belongs to a finished
+    # turn, and a later result must not reach back across that boundary.
+    #
+    # One rule governs both consumers below. A result may use structured
+    # execution evidence, or participate in failure resolution, **only if it
+    # pairs with a call in its own batch**. An unmatched result:
+    #   * uses the text classifier (the log cannot say which occurrence it is);
+    #   * is reported as unresolved and unattributed if the text says failure;
+    #   * never joins a resolution group, so it can neither resolve another
+    #     unmatched failure nor be resolved by an unmatched success.
+    # Unmatched results share no operation, so they must not share a key.
     resolved_by_call: dict[int, tuple[str, str, str]] = {}
     batch: list[dict] = []
+    matched_index: set[int] = set()
+    open_batch = False
     for index, message in enumerate(messages):
         role = message.get("role")
+        if role in ("user", "system"):
+            # A user turn ends the previous batch: nothing it announced can be
+            # answered now.
+            batch = []
+            open_batch = False
+            continue
         if role == "assistant":
-            # A new assistant message starts a new batch. Any call left
-            # unanswered in the previous one is simply dropped: it produced no
-            # result, so there is nothing to pair and nothing to attribute.
             batch = list(message.get("tool_calls") or [])
+            open_batch = bool(batch)
             continue
         if role != "tool":
             continue
         key = str(message.get("tool_call_id") or "")
         occurrences[key] = occurrences.get(key, 0) + 1
         claimed = None
-        for position, call in enumerate(batch):
-            if str((call or {}).get("id") or "") == key:
-                claimed = batch.pop(position)
-                break
+        if open_batch:
+            for position, call in enumerate(batch):
+                if str((call or {}).get("id") or "") == key:
+                    claimed = batch.pop(position)
+                    break
         if claimed is not None:
             resolved_by_call[index] = _descriptor(claimed.get("function"))
+            matched_index.add(index)
         else:
-            # Unmatched: no call in this batch announced this id. Do not reach
-            # back into an older turn — that is exactly the mis-attribution
-            # this pairing exists to prevent. Leave it unattributed.
-            resolved_by_call[index] = ("", "", "\x00unattributed")
+            # Unmatched: leave it unattributed, with a key that is unique to
+            # this result so it cannot participate in any resolution group.
+            resolved_by_call[index] = ("", "", f"\x00unattributed:{index}")
 
     # Position of each success, per operation key. A success resolves only
     # failures that appeared BEFORE it; an earlier success says nothing about a
@@ -1122,9 +1140,16 @@ def build_failure_records(
             continue
         call_id = str(message.get("tool_call_id") or "")
         tool, objective, op_key = resolved_by_call.get(
-            index, ("tool", "", "tool\x00"))
-        failed = _result_failed(message, executions,
-                               occurrences=occurrences.get(call_id, 0))
+            index, ("", "", f"\x00unattributed:{index}"))
+        matched = index in matched_index
+        # The same pairing rule gates structured evidence: an unmatched result
+        # cannot use the log, because the log answers by call id and the archive
+        # does not establish that this record describes this occurrence. It
+        # falls back to the text classifier, which reads the message itself.
+        failed = _result_failed(
+            message, executions if matched else None,
+            occurrences=occurrences.get(call_id, 0),
+        )
         if failed:
             pending.append((index, op_key, FailureRecord(
                 reference=archive_ref(session_id, workspace_id, index),
@@ -1133,7 +1158,9 @@ def build_failure_records(
                 reason=_failure_reason(message),
                 resolved=False,
             )))
-        elif failed is False:
+        elif failed is False and matched:
+            # Only a *matched* success may resolve: an unmatched one has no
+            # operation to be the same as, so it can only belong to itself.
             successes.setdefault(op_key, []).append(index)
 
     records: list[FailureRecord] = []
