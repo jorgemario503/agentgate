@@ -6,8 +6,8 @@
 
 | ID | State | Candidate |
 |---|---|---|
-| M01 contracts + writer + dry-run | **implemented, awaiting independent review** | `3d33660` (code as of `84731dd`) |
-| M02 passive hook | not started — blocked on M01 gate | — |
+| M01 contracts + writer + dry-run | **ACCEPTED as failure-extraction / asset-contract prototype** | `ef3270d` (code `84731dd`, unchanged) |
+| M02 passive structured observation | **prepared, not started** (Amendment 2 §B5) | — |
 | M03 subtraction | not started | — |
 | M04 discovery + overhead | not started | — |
 
@@ -18,6 +18,22 @@
   5 skipped — no existing test changed status.
 - Report: `milestones/M01-contracts-and-writer/attempts/attempt-001/implementation-report.md`.
 - **Not accepted.** No `gate-decision.json` exists; a reviewer must inspect the candidate first.
+
+## Decisions resolved after M01 review
+
+| ID | Resolution |
+|---|---|
+| Q-05 | Three levels (occurrence / experience / knowledge); no target key count |
+| Q-06 | Atomic replace is AgentDB's; dedicated upstream agent assigned |
+| Q-07 | No automatic recurrence threshold; recurrence is metadata |
+| Q-08 | ≤8 evidence refs + explicit omitted count; recoverable from the archive |
+| Q-09 | Host-side `_retire_previous` frozen, not expanded |
+
+## Corrections applied to the M01 report
+
+- Failure rate is **617 / 19 368 = 3.19%** (the earlier 614/19 319 and "9.4%" were wrong).
+- Parent record size including evidence: p50 459 B; worst key **28 498 B** if unbounded.
+- 18-asset criterion: **not satisfied** — 3 reproducible / 10 deferred / 5 out-of-scope.
 
 ## Two spec corrections found during M01
 
