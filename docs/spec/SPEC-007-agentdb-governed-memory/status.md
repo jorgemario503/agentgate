@@ -7,7 +7,7 @@
 | ID | State | Candidate |
 |---|---|---|
 | M01 contracts + writer + dry-run | **ACCEPTED as failure-extraction / asset-contract prototype** | `ef3270d` (code `84731dd`, unchanged) |
-| M02 passive structured observation | **implemented + integration gaps closed, awaiting review** (write gate closed) | `0090abb` → `9b6b3c6` |
+| M02 passive structured observation | **implemented, consolidated; awaiting upstream `replace=` for end-to-end validation** (write gate closed) | `0090abb` → `9b6b3c6` → `3b021f2` |
 | M03 subtraction | not started | — |
 | M04 discovery + overhead | not started | — |
 
@@ -77,3 +77,15 @@ no deployment, no migration.
 - Live cost: 0.92 µs/occurrence, 1.57 ms/turn. **Live records written: 0** (gate).
 - AC-05 unchanged: 3 / 10 / 5.
 - Report: `milestones/M02-passive-observation/attempts/attempt-001/integration-gaps-report.md`.
+
+## M02 consolidation (`3b021f2`)
+
+- One finalization path for all three open-model runners; **0 duplicated helpers** (was 3+3).
+- Buffers cleared in a `finally` on every terminal path, including a closed write gate.
+- Environment resolves to `AGENTGATE_ENV` / `local`; Claude documented as uncovered.
+- Tests: **1645 passed, 6 skipped** (+8). Cumulative M02 production LOC **+822 / −26**.
+- Gate: `write_policy == "append"`, `can_write_durably() == False`. **0 production writes.**
+- AC-05: 3 / 10 / 5, unchanged.
+
+**Holding for the upstream atomic-replacement candidate** to run end-to-end persistence,
+idempotency, authorization, restart and overhead against the real implementation.
