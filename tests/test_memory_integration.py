@@ -343,8 +343,11 @@ def test_historical_replay_is_not_a_live_result():
     from tools.archive_derivation import load_archive
     import glob
 
-    path = sorted(glob.glob(str(Path(__file__).resolve().parents[1] /
-                                 "agent-sessions/*/deepinfra_history/*.json")))[0]
+    archives = sorted(glob.glob(str(Path(__file__).resolve().parents[1] /
+                                  "agent-sessions/*/deepinfra_history/*.json")))
+    if not archives:
+        pytest.skip("no archived session history available (CI checkout has none)")
+    path = archives[0]
     assert load_archive(path), "fixture archive must be readable"
     # Archive-derived observations are tagged inferred; live ones are not.
     from tools.archive_derivation import derive_observations
