@@ -252,13 +252,61 @@ class TestInvalidCallsNeverExecute:
 
 @pytest.mark.parametrize("module,nick", RUNNERS)
 class TestExecutionStatusIsRecorded:
-    def test_a_successful_call_is_marked_ok(self, module, nick, monkeypatch, tmp_path):
+    def test_a_text_only_handler_records_no_structured_verdict(
+        self, module, nick, monkeypatch, tmp_path
+    ):
+        """A plain handler supplies no outcome, and none may be invented.
+
+        ``SpyTool`` is a bare handler: no ``execute``, so no ``ToolResult`` of
+        its own. The runner wraps its string, and the wrapper must say "no
+        verdict" rather than defaulting to ``"ok"`` — otherwise a consumer
+        reading the status treats "ERROR: …" prose as a success.
+
+        DeepInfra-only: it is the only runner that consumes these records
+        (`failure_index`). Fireworks and Local still default the wrapper to
+        ``"ok"``; nothing reads it there, so the marker is applied where it has
+        a consumer rather than left half-applied across three runners.
+        """
+        from core.tools.arguments import TEXT_ONLY_STATUS
+        if module is not di:
+            pytest.skip("structured status is only consumed on DeepInfra")
         client, _ = _make(
             module, monkeypatch, tmp_path,
             [tool_reply("c1", "Write", '{"file_path": "t.py", "content": "x"}'),
              text_reply("done")],
         )
         client.tools = {"Write": SpyTool().tool}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        rec = client._executions.last()
+        assert rec is not None
+        assert rec.status == TEXT_ONLY_STATUS, (
+            f"{nick}: a text-only handler must not be recorded as a verdict"
+        )
+        assert rec.executed is True, "the handler did run"
+
+    def test_a_successful_call_is_marked_ok(self, module, nick, monkeypatch, tmp_path):
+        """A tool that returns a structured outcome is recorded as a verdict."""
+        from core.tools.registry import Tool, ToolResult, _tool_schema
+
+        def execute(args):
+            return ToolResult(text="ran", status="ok")
+
+        client, _ = _make(
+            module, monkeypatch, tmp_path,
+            [tool_reply("c1", "Write", '{"file_path": "t.py", "content": "x"}'),
+             text_reply("done")],
+        )
+        client.tools = {"Write": Tool(
+            schema=_tool_schema("Write", "write",
+                                {"file_path": {"type": "string"},
+                                 "content": {"type": "string"}},
+                                ["file_path", "content"]),
+            handler=lambda a: execute(a).text,
+            execute=execute,
+        )}
         client.messages = [{"role": "system", "content": "S"}]
 
         drain(client.receive_response())
@@ -900,3 +948,244 @@ class TestExecutedFlagIsRecorded:
         assert rec is not None, nick
         assert rec.failure_kind == "unknown_tool", nick
         assert rec.executed is False, nick
+
+
+# ---------------------------------------------------------------------------
+# The runner's real `failure_index` wiring
+# ---------------------------------------------------------------------------
+
+class TestFailureIndexUsesDispatchRecords:
+    """`failure_index` must read the record that *dispatch* created.
+
+    The other structured-evidence tests build an `ExecutionLog` by hand. This
+    one drives a real DeepInfra turn so the record comes from
+    `_record_execution` at the point the tool message is appended, then calls
+    the tool the model would call and asserts what it reports.
+
+    DeepInfra-only: it is the only runner that builds `failure_index`.
+    """
+
+    def test_a_successful_command_quoting_an_error_is_not_listed(
+        self, monkeypatch, tmp_path
+    ):
+        """Exit code 0 wins over error-shaped output, via dispatch's record."""
+        from core.tools.registry import Tool, ToolResult, _tool_schema
+
+        client, _ = _make(di, monkeypatch, tmp_path, [
+            tool_reply("c1", "Bash", json.dumps({"command": "pytest"})),
+            text_reply("done"),
+        ])
+
+        def execute(args):
+            # A real pass whose output quotes an error from a fixture.
+            return ToolResult(
+                text="1 passed\n[fixture] error: expected 2 got 3",
+                status="ok", outcome={"status": "ok", "exit_code": 0},
+            )
+
+        client.tools = {"Bash": Tool(
+            schema=_tool_schema("Bash", "bash",
+                                {"command": {"type": "string"}}, ["command"]),
+            handler=lambda a: execute(a).text,
+            execute=execute,
+        )}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        # The record dispatch wrote, and nothing hand-built.
+        rec = client._executions.last()
+        assert rec is not None and rec.status == "ok"
+
+        from core.context.projection import FailureIndex, build_failure_records
+        from core.tools.registry import _make_failure_index
+        records = build_failure_records(
+            client.messages, session_id="s1", workspace_id="w",
+            executions=client._executions,
+        )
+        out = _make_failure_index(lambda: FailureIndex(records))(
+            {"query": "", "limit": 5})
+        assert "No consolidated failures" in out
+
+    def test_a_text_only_handler_error_is_listed_through_the_wiring(
+        self, monkeypatch, tmp_path
+    ):
+        """The regression this fix exists for, proven through dispatch.
+
+        A plain handler returning ``"ERROR: ..."`` used to be wrapped with the
+        default ``status="ok"``, so ``failure_index`` reported no failure at
+        all. Hand-built records would not catch that — the defect is in what
+        dispatch *writes*, so this test uses the record dispatch created.
+        """
+        from core.tools.registry import Tool, _tool_schema
+
+        client, _ = _make(di, monkeypatch, tmp_path, [
+            tool_reply("c1", "tool_result_read",
+                       json.dumps({"artifact_id": "clm:deadbeef"})),
+            text_reply("done"),
+        ])
+        client.tools = {"tool_result_read": Tool(
+            schema=_tool_schema("tool_result_read", "retrieve",
+                                {"artifact_id": {"type": "string"}},
+                                ["artifact_id"]),
+            # No `execute`: a text-only handler, like the real one.
+            handler=lambda a: "ERROR: artifact not accessible for this session.",
+        )}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        from core.tools.arguments import TEXT_ONLY_STATUS
+        rec = client._executions.last()
+        assert rec is not None
+        assert rec.status == TEXT_ONLY_STATUS, (
+            f"dispatch recorded {rec.status!r} for a text-only handler; its "
+            f"default 'ok' would suppress a real error"
+        )
+
+        from core.context.projection import FailureIndex, build_failure_records
+        from core.tools.registry import _make_failure_index
+        records = build_failure_records(
+            client.messages, session_id="s1", workspace_id="w",
+            executions=client._executions,
+        )
+        out = _make_failure_index(lambda: FailureIndex(records))(
+            {"query": "", "limit": 5})
+        assert "recorded failure" in out, (
+            f"the handler's ERROR was suppressed by the wiring: {out!r}"
+        )
+
+    def test_a_real_failure_is_listed_through_the_wiring(
+        self, monkeypatch, tmp_path
+    ):
+        from core.tools.registry import Tool, ToolResult, _tool_schema
+
+        client, _ = _make(di, monkeypatch, tmp_path, [
+            tool_reply("c1", "Edit",
+                       json.dumps({"file_path": "a.py",
+                                   "old_string": "x", "new_string": "y"})),
+            text_reply("done"),
+        ])
+
+        def execute(args):
+            return ToolResult(text="Could not apply the change.",
+                              status="failed", failure_kind="no_match")
+
+        client.tools = {"Edit": Tool(
+            schema=_tool_schema("Edit", "edit",
+                                {"file_path": {"type": "string"},
+                                 "old_string": {"type": "string"},
+                                 "new_string": {"type": "string"}},
+                                ["file_path", "old_string", "new_string"]),
+            handler=lambda a: execute(a).text,
+            execute=execute,
+        )}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        rec = client._executions.last()
+        assert rec is not None and rec.status == "failed", (
+            "dispatch must record the handler's structured failure"
+        )
+
+        from core.context.projection import FailureIndex, build_failure_records
+        from core.tools.registry import _make_failure_index
+        records = build_failure_records(
+            client.messages, session_id="s1", workspace_id="w",
+            executions=client._executions,
+        )
+        out = _make_failure_index(lambda: FailureIndex(records))(
+            {"query": "", "limit": 5})
+        assert "recorded failure" in out, (
+            f"marker-free real failure not reported through the wiring: {out!r}"
+        )
+
+
+# ---------------------------------------------------------------------------
+# Review follow-up: repeat guard vs. outcome provenance; batch-local pairing
+# ---------------------------------------------------------------------------
+
+class TestRepeatGuardSurvivesTextOnlyHandlers:
+    """Provenance and the guard's verdict are different questions.
+
+    Recording a text-only handler as ``text_only`` (so ``failure_index`` falls
+    back to the text) must not make the F3 repeat guard treat a *successful*
+    text-only call as a failure. ``lookup_directory`` is text-only and normally
+    succeeds, so three of them in one turn looked like a spiral and the turn
+    was stopped.
+    """
+
+    def test_three_successful_text_only_calls_complete(self, monkeypatch, tmp_path):
+        from core.tools.registry import Tool, _tool_schema
+
+        # The SAME lookup three times: identical operations, so the guard's
+        # equivalence rule applies and any wrong verdict trips it. Different
+        # arguments would be a different operation and would never trip — that
+        # would make this test vacuous.
+        same = json.dumps({"name": "a"})
+        client, _ = _make(di, monkeypatch, tmp_path, [
+            tool_reply("c1", "lookup_directory", same),
+            tool_reply("c2", "lookup_directory", same),
+            tool_reply("c3", "lookup_directory", same),
+            text_reply("done"),
+        ])
+        calls: list[dict] = []
+
+        def handler(args):
+            calls.append(args)
+            return "/resolved/path"      # a plain string: no structured outcome
+
+        client.tools = {"lookup_directory": Tool(
+            schema=_tool_schema("lookup_directory", "dir lookup",
+                                {"name": {"type": "string"}}, ["name"]),
+            handler=handler,
+        )}
+        client.messages = [{"role": "system", "content": "S"}]
+        client.max_tool_iterations = 10
+
+        messages = drain(client.receive_response())
+
+        assert len(calls) == 3, "all three successful calls must run"
+        stopped = [
+            m for m in messages
+            if type(m).__name__ == "ResultMessage"
+            and "failed the same way" in str(m.result or "")
+        ]
+        assert not stopped, f"the guard stopped healthy calls: {stopped[0].result}"
+        # Provenance is still recorded for failure_index's benefit.
+        from core.tools.arguments import TEXT_ONLY_STATUS
+        assert all(r.status == TEXT_ONLY_STATUS for r in client._executions._records)
+
+    def test_an_error_from_a_text_only_handler_still_reaches_failure_index(
+        self, monkeypatch, tmp_path
+    ):
+        """The guard's ok/not-ok split must not hide a real text-reported error."""
+        from core.tools.registry import Tool, _tool_schema
+
+        client, _ = _make(di, monkeypatch, tmp_path, [
+            tool_reply("c1", "tool_result_read",
+                       json.dumps({"artifact_id": "clm:deadbeef"})),
+            text_reply("done"),
+        ])
+        client.tools = {"tool_result_read": Tool(
+            schema=_tool_schema("tool_result_read", "retrieve",
+                                {"artifact_id": {"type": "string"}},
+                                ["artifact_id"]),
+            handler=lambda a: "ERROR: artifact not accessible for this session.",
+        )}
+        client.messages = [{"role": "system", "content": "S"}]
+
+        drain(client.receive_response())
+
+        from core.context.projection import FailureIndex, build_failure_records
+        from core.tools.registry import _make_failure_index
+        records = build_failure_records(
+            client.messages, session_id="s1", workspace_id="w",
+            executions=client._executions,
+        )
+        out = _make_failure_index(lambda: FailureIndex(records))(
+            {"query": "", "limit": 5})
+        assert "recorded failure" in out, (
+            f"a text-reported error was not surfaced: {out!r}"
+        )

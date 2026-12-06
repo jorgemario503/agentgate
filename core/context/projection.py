@@ -38,6 +38,10 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Callable, Iterable, Optional
 
+#: Operation identity is shared with the F3 repeat guard: the same question
+#: ("is this the same attempt?") asked by two consumers, so one answer.
+from core.tools.arguments import operation_identity
+
 #: Prefix that marks an AgentGate projection stub. A model-authored argument
 #: string never starts with this, so a stub can never be read as a live request.
 #:
@@ -1027,56 +1031,169 @@ def build_failure_records(
     session_id: str,
     workspace_id: str,
     limit: int = FailureIndex.MAX_RECORDS,
+    executions=None,
 ) -> list[FailureRecord]:
     """Extract failure records from an archive, resolving their outcomes.
 
     A failure counts as resolved when a *later* tool call on the same tool and
-    objective succeeded. This is a conservative rule: it can only ever mark a
-    failure as resolved when a later identical attempt worked, so it never
-    hides a failure that is still open.
-    """
-    objectives: dict[str, tuple[str, str, int]] = {}
-    for index, message in enumerate(messages):
-        if message.get("role") != "assistant":
-            continue
-        for call in message.get("tool_calls") or []:
-            call_id = call.get("id")
-            if not call_id:
-                continue
-            function = (call or {}).get("function") or {}
-            objectives[call_id] = (
-                str(function.get("name") or "tool"),
-                intent_preview(_parse_arguments(function.get("arguments")), 60),
-                index,
-            )
+    the same **operation** succeeded. This is a conservative rule: it can only
+    ever mark a failure as resolved when a later identical attempt worked, so it
+    never hides a failure that is still open.
 
-    successes: set[tuple[str, str]] = set()
-    pending: list[FailureRecord] = []
+    "Same operation" means the same tool name and the same canonicalised
+    arguments — see :func:`operation_identity`. It deliberately is **not** the
+    short ``objective`` preview shown to the model: that preview names one
+    identifying argument (for ``Edit``, the file path), so two different edits
+    to the same file would otherwise share an identity and a successful one
+    would resolve a failed one that never actually worked. The preview stays as
+    display text on the record.
+
+    ``executions`` is an optional :class:`core.tools.arguments.ExecutionLog`.
+    When it can answer for a tool result unambiguously (see
+    ``ExecutionLog.outcome_kind``), its structured verdict is used instead of
+    reading the result text. Otherwise classification falls back to the text
+    markers, exactly as before — so an archive with no records, a handler that
+    only returns text, or an ambiguous match all behave identically to today.
+    """
+    occurrences: dict[str, int] = {}
+
+    def _operation_key(tool: str, args) -> str:
+        return f"{tool}\x00{operation_identity(args)}"
+
+    def _descriptor(function) -> tuple[str, str, str]:
+        """(tool, display preview, operation key) for one tool_call."""
+        function = function or {}
+        name = str(function.get("name") or "tool")
+        args = _parse_arguments(function.get("arguments"))
+        return name, intent_preview(args, 60), _operation_key(name, args)
+
+    # Pair each archived result with the call it actually answers.
+    #
+    # A call id is only unique within one assistant message; the archive spans
+    # many, so a retained older result can share an id with a newer one. Keying
+    # on the id alone let the *newer* call's arguments overwrite the older
+    # call's, which attributed an old failure to a different operation and let a
+    # newer success resolve it.
+    #
+    # Pairing is therefore **batch-local**: a result may only claim a call from
+    # the assistant message that immediately precedes its own result group.
+    # A transcript-wide queue got this wrong in the other direction — a call
+    # announced and never answered in an older turn stayed in the queue and
+    # claimed the result of a newer call that reused the id, so the newer
+    # operation was attributed to the older call.
+    #
+    # A **user message closes the batch**. A user turn bounds a logical exchange:
+    # a call left unanswered when the user speaks again belongs to a finished
+    # turn, and a later result must not reach back across that boundary.
+    #
+    # One rule governs both consumers below. A result may use structured
+    # execution evidence, or participate in failure resolution, **only if it
+    # pairs with a call in its own batch**. An unmatched result:
+    #   * uses the text classifier (the log cannot say which occurrence it is);
+    #   * is reported as unresolved and unattributed if the text says failure;
+    #   * never joins a resolution group, so it can neither resolve another
+    #     unmatched failure nor be resolved by an unmatched success.
+    # Unmatched results share no operation, so they must not share a key.
+    resolved_by_call: dict[int, tuple[str, str, str]] = {}
+    batch: list[dict] = []
+    matched_index: set[int] = set()
+    open_batch = False
+    for index, message in enumerate(messages):
+        role = message.get("role")
+        if role in ("user", "system"):
+            # A user turn ends the previous batch: nothing it announced can be
+            # answered now.
+            batch = []
+            open_batch = False
+            continue
+        if role == "assistant":
+            batch = list(message.get("tool_calls") or [])
+            open_batch = bool(batch)
+            continue
+        if role != "tool":
+            continue
+        key = str(message.get("tool_call_id") or "")
+        occurrences[key] = occurrences.get(key, 0) + 1
+        claimed = None
+        if open_batch:
+            for position, call in enumerate(batch):
+                if str((call or {}).get("id") or "") == key:
+                    claimed = batch.pop(position)
+                    break
+        if claimed is not None:
+            resolved_by_call[index] = _descriptor(claimed.get("function"))
+            matched_index.add(index)
+        else:
+            # Unmatched: leave it unattributed, with a key that is unique to
+            # this result so it cannot participate in any resolution group.
+            resolved_by_call[index] = ("", "", f"\x00unattributed:{index}")
+
+    # Position of each success, per operation key. A success resolves only
+    # failures that appeared BEFORE it; an earlier success says nothing about a
+    # later failure. This used to be a bare set, so a success at index 3 cleared
+    # a failure at index 9 — marking an open failure resolved, which is the one
+    # thing this rule promises never to do.
+    successes: dict[str, list[int]] = {}
+    pending: list[tuple[int, str, FailureRecord]] = []
     for index, message in enumerate(messages):
         if message.get("role") != "tool":
             continue
         call_id = str(message.get("tool_call_id") or "")
-        tool, objective, _ = objectives.get(call_id, ("tool", "", -1))
-        if _is_failure_result(message):
-            # ``resolved`` is decided AFTER the scan (see below): a later
-            # identical attempt that succeeded clears it. Evaluating it here
-            # would only ever see successes that came *before* the failure.
-            pending.append(FailureRecord(
+        tool, objective, op_key = resolved_by_call.get(
+            index, ("", "", f"\x00unattributed:{index}"))
+        matched = index in matched_index
+        # The same pairing rule gates structured evidence: an unmatched result
+        # cannot use the log, because the log answers by call id and the archive
+        # does not establish that this record describes this occurrence. It
+        # falls back to the text classifier, which reads the message itself.
+        failed = _result_failed(
+            message, executions if matched else None,
+            occurrences=occurrences.get(call_id, 0),
+        )
+        if failed:
+            pending.append((index, op_key, FailureRecord(
                 reference=archive_ref(session_id, workspace_id, index),
                 tool=tool,
                 objective=objective,
                 reason=_failure_reason(message),
                 resolved=False,
-            ))
-        else:
-            successes.add((tool, objective))
+            )))
+        elif failed is False and matched:
+            # Only a *matched* success may resolve: an unmatched one has no
+            # operation to be the same as, so it can only belong to itself.
+            successes.setdefault(op_key, []).append(index)
 
     records: list[FailureRecord] = []
-    for record in pending:
-        record.resolved = (record.tool, record.objective) in successes
+    for index, op_key, record in pending:
+        later = successes.get(op_key, ())
+        record.resolved = any(success_index > index for success_index in later)
         records.append(record)
 
     return records[-limit:]
+
+
+def _result_failed(message: dict, executions=None, *,
+                   occurrences: Optional[int] = None) -> Optional[bool]:
+    """Did this tool result fail? ``None`` when it counts as neither.
+
+    Structured evidence wins when available; the text scan is the fallback. A
+    skipped call yields ``None`` from the log, so it counts as neither a failure
+    nor a success — it must not resolve an earlier failure. The fallback is
+    *not* consulted for a skipped call: the skip text ("SKIPPED: …") contains no
+    failure marker, so the text scan would read it as a success.
+    """
+    if executions is not None:
+        kind = executions.outcome_kind(
+            str(message.get("tool_call_id") or ""),
+            transcript_occurrences=occurrences,
+        )
+        if kind == "failed":
+            return True
+        if kind == "ok":
+            return False
+        if kind == "skipped":
+            return None
+    return _is_failure_result(message)
 
 
 # ---------------------------------------------------------------------------

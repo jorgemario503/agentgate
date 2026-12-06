@@ -333,6 +333,18 @@ class FailureSignature:
         return cls(tool=tool, kind=kind, operation=operation_identity(args))
 
 
+#: Status recorded when a tool supplied no structured outcome at all — a
+#: text-only handler whose result was wrapped in a default ``ToolResult``.
+#:
+#: Distinct from ``"ok"`` on purpose. ``ToolResult.status`` defaults to ``"ok"``,
+#: so a plain-string handler (``tool_result_read`` is one) would otherwise be
+#: recorded as a *success* no matter what its text said, and a consumer reading
+#: that verdict would treat ``"ERROR: artifact not accessible"`` as a pass. This
+#: marker says "no verdict was produced"; consumers must fall back to the text
+#: classifier they used before.
+TEXT_ONLY_STATUS = "text_only"
+
+
 @dataclass(frozen=True)
 class ExecutionRecord:
     """What one tool execution actually was.
@@ -370,6 +382,70 @@ class ExecutionLog:
 
     def last(self) -> Optional[ExecutionRecord]:
         return self._records[-1] if self._records else None
+
+    def outcome_for(self, tool_call_id: str) -> Optional[bool]:
+        """Whether the call with this id failed: ``True``/``False``, or ``None``.
+
+        ``None`` means *no usable structured answer*, and a caller must then fall
+        back to whatever it did before. Cases that produce it:
+
+        * no record for this id at all (a handler that only returned text, an
+          archive from a previous process, or a log that has already evicted it);
+        * **more than one** record for the id — ambiguous, so no single answer is
+          authoritative. The bounded log can in principle hold a duplicate if a
+          caller records the same id twice, and guessing between them is worse
+          than declining;
+        * a record whose status is not a real verdict (``"ok"`` / ``"failed"``).
+
+        A call that did not execute (skipped) is a *deliberate* answer, not a
+        missing one: it is neither a failure nor a success, and must not be
+        treated as a success that clears an earlier failure. Callers that need
+        that distinction must use :meth:`outcome_kind`.
+        """
+        kind = self.outcome_kind(tool_call_id)
+        if kind == "failed":
+            return True
+        if kind == "ok":
+            return False
+        return None
+
+    def outcome_kind(self, tool_call_id: str,
+                     transcript_occurrences: Optional[int] = None) -> Optional[str]:
+        """``"ok"``, ``"failed"``, ``"skipped"``, or ``None`` when unknown.
+
+        ``"skipped"`` is distinct from ``None`` on purpose. A skipped call has no
+        outcome to report, but it is not *unknown* — it is known not to count.
+        Collapsing it into ``None`` sends callers to a text fallback, and the
+        fallback reads "not obviously an error" as success, which silently
+        resolves a real failure.
+
+        ``transcript_occurrences`` is how many times this id appears in the
+        archive being classified. It must be passed when the caller is matching
+        a record to an archived result: a call id is only unique within one
+        assistant message, but the archive spans many, so the same id can recur.
+        If the archive holds the id more than once, this single in-memory record
+        cannot say *which* occurrence it describes, so the match is ambiguous and
+        the result is ``None``. Without this check a newer success whose id
+        collides with a retained older failure would suppress that older failure
+        entirely — the record is matched, but to the wrong occurrence.
+        """
+        key = str(tool_call_id or "")
+        if not key:
+            return None
+        if transcript_occurrences is not None and transcript_occurrences > 1:
+            return None
+        matches = [r for r in self._records if r.tool_call_id == key]
+        if len(matches) != 1:
+            return None
+        record = matches[0]
+        if not record.executed or record.status == "skipped":
+            return "skipped"
+        if record.status in ("ok", "failed"):
+            return record.status
+        # TEXT_ONLY_STATUS (and any other non-verdict) declines, so consumers
+        # fall back to the text classifier rather than trusting a defaulted
+        # "ok" that no handler actually asserted.
+        return None
 
 
 class RepeatTracker:

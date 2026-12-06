@@ -112,8 +112,9 @@ an observer would be recording a per-session guess.
 
 ## 7. Decision — one consumer needs this now: `failure_index`
 
-**Status:** proposed, not implemented. This section is the finding; no runtime
-change accompanies it.
+**Status:** **implemented on DeepInfra** (this section updated from proposal to
+record of what shipped). The proposal below is kept, with a *What shipped*
+section at the end recording the three places the implementation differs from it.
 
 Section 6 named "outcome persistence" as the blocking prerequisite for a
 passive AgentDB observer. This section records a *different* consumer, found by
@@ -132,10 +133,10 @@ The same classification feeds three other decisions:
 
 | Consumer | Site | Decision it changes |
 |---|---|---|
-| `failure_index` tool | `projection.py:1060` | whether a failure is reported to the model at all |
+| `failure_index` tool | `projection.py:1073` | whether a failure is reported to the model at all |
 | Unresolved-failure protection | `projection.py:322` | whether a tool result is protected from reduction |
 | Checkpoint failure digest | `projection.py:699` | which failures survive into the digest |
-| `PreparedArchive.failure_flags` | `projection.py:1235` | per-message failure flag used across reduction levels |
+| `PreparedArchive.failure_flags` | `projection.py:1267` | per-message failure flag used across reduction levels |
 
 **Who consumes it:** the model, within the same turn, through `failure_index`;
 and the reduction machinery, when deciding what it may not discard.
@@ -266,3 +267,356 @@ not change the provider message shape. Managed guidance, learned search,
 automated distillation and same-session recovery keep their existing reopening
 conditions (`handoff/master-spec-tool-first-memory.md`,
 `handoff/continuity-slice-spec.md`).
+
+---
+
+## 8. What shipped — structured evidence for `failure_index`
+
+**Runtime change, DeepInfra only.** Three places where the implementation
+differs from the proposal in §7, each for a reason found while implementing.
+
+### 8.1 A lookup on the bounded log, not a dict
+
+`ExecutionLog.outcome_kind(tool_call_id)` (`core/tools/arguments.py`) returns
+`"ok"`, `"failed"`, `"skipped"`, or `None`. `outcome_for()` is the boolean form.
+
+It answers only when the record can be **matched unambiguously** and **actually
+describes an outcome**. It declines (`None`) when:
+
+* no record exists for the id — a text-only handler, an archive from a previous
+  process, or a record the bounded log has already evicted;
+* **more than one** record shares the id — guessing is worse than declining;
+* the status is not a real verdict (only `"ok"` / `"failed"` answer).
+
+The bound is the log's own: eviction is a decline, not a wrong answer.
+
+### 8.2 Skipped is a third answer, not a missing one
+
+The proposal said a skipped call yields "neither a failure nor a success" and
+let it fall through to `None`. **That was wrong in practice.** `None` means
+"no structured answer", so the caller falls back to the text scan — and the
+skip notice (`"SKIPPED: tool loop stopped"`) contains no failure marker, so the
+text scan reads it as a *success* and clears the real failure behind it.
+Reproduced before the fix: a skipped retry marked an open failure
+`resolved=True`.
+
+`outcome_kind` therefore returns `"skipped"` explicitly, and `_result_failed`
+treats it as neither — **without** consulting the fallback. Skipped is known
+not to count, which is different from unknown.
+
+### 8.3 A success resolves only a *later* failure
+
+The proposal assumed this already held. It did not. `successes` was a
+`set[tuple[str, str]]`, so `resolved` was pure membership: a success at index 3
+cleared a failure at index 9. Only the failure-then-success order was tested.
+
+This is a **pre-existing bug on `origin/main`**, independent of structured
+evidence, and it contradicts the docstring's own promise ("it never hides a
+failure that is still open"). Successes are now recorded with their index and a
+failure is resolved only by a success at a strictly greater index.
+
+### 8.4 What changed, precisely
+
+| File | Change |
+|---|---|
+| `core/tools/arguments.py` | `ExecutionLog.outcome_kind` / `outcome_for` (added) |
+| `core/context/projection.py` | `build_failure_records(..., executions=None)`; `_result_failed` helper; success positions instead of a set |
+| `runners/deepinfra.py` | `_failure_index_source` passes `holder_client._executions` |
+| `tests/test_context_failure_discovery.py` | 13 tests, driven through the real `failure_index` handler |
+
+**Not changed:** `protected_indices` (`projection.py:322`), the checkpoint
+digest (`:699`), and `PreparedArchive.failure_flags` (`:1267`) keep the text
+classifier. The runtime change is confined to the `failure_index` path, so
+context-reduction behaviour is untouched. Provider message shape, history
+format, and the AgentDB integration are also unchanged — an empty or absent log
+behaves exactly like `origin/main`.
+
+### 8.5 Verification
+
+Driven through `_make_failure_index` — the handler the model actually calls:
+
+| Case | Legacy text | With structured records |
+|---|---|---|
+| Bash exit 0, output quotes an error | reported as failure | **omitted** |
+| Edit `no_match`, marker-free text | invisible | **reported** |
+| Skipped retry after a real failure | failure cleared | **failure kept** |
+| Success *before* a failure | failure cleared | **failure kept** |
+| Success *after* a failure | failure resolved | failure resolved |
+| No records / empty log | text scan | **identical to legacy** |
+
+Fail-first confirmed: the 13 new tests fail against unmodified `origin/main`
+(the `executions` parameter does not exist), and the two behavioural gaps were
+reproduced directly against the legacy function — skipped-retry and
+earlier-success both returned `resolved=True` where `False` is correct.
+
+Suite: 1553 passed, 3 skipped (was 1540; +13 are these tests).
+
+### 8.6 Still deferred, unchanged
+
+`files_written=[]` remains missing evidence and prose-extracted paths remain
+*mentions* (§3). Those feed `record_turn_context`, whose consumer is the
+deferred AgentDB integration. `ExecutionLog` is still not persisted; after a
+restart `failure_index` degrades to text classification, which is the accepted
+behaviour in §7. Reopening condition for making it durable: a consumer that
+must answer "did this fail" for a session it did not observe.
+
+Local and Fireworks need the same one-line wiring if `failure_index` is enabled
+there; neither builds a `failure_index` tool today.
+
+---
+
+## 9. Review follow-up — three findings, and the root cause behind two of them
+
+Independent review of PR #63 (`5101536`) raised three defects. All three were
+reproduced before being fixed. Finding 2's investigation uncovered a fourth,
+pre-existing defect that is the actual reason two of the findings existed.
+
+### 9.1 A text-only handler was recorded as a success
+
+**Defect.** `_run_handler` (`runners/deepinfra.py`) falls back to
+`ToolResult(text=await asyncio.to_thread(tool.handler, args))` for a tool with
+no `execute`. `ToolResult.status` defaults to `"ok"`, so **every** call to such
+a tool was recorded as a success regardless of what it returned.
+`tool_result_read` is exactly that shape: on an unavailable artifact it returns
+`"ERROR: artifact not accessible for this session."` — and `failure_index`
+reported nothing.
+
+Reproduced through dispatch: the recorded status was `ok` and `failure_index`
+said "No consolidated failures are recorded for this session."
+
+**Fix.** `TEXT_ONLY_STATUS = "text_only"` (`core/tools/arguments.py`) marks the
+wrap site. `outcome_kind` returns `None` for it, so consumers fall back to the
+text classifier — the behaviour that existed before structured evidence was
+added. DeepInfra only: it is the only runner that consumes these records, and
+applying the marker where nothing reads it would leave three runners
+half-consistent.
+
+**Test.** `test_a_text_only_handler_error_is_listed_through_the_wiring` drives
+a real DeepInfra turn with a handler-only tool and asserts on the record
+**dispatch created**, not a hand-built one — the defect is in what dispatch
+writes, so a hand-built record cannot catch it.
+
+### 9.2 An id collision was not detected
+
+**Defect.** `outcome_kind` checked for duplicates only *within the log*. But a
+call id is unique only within one assistant message, while the archive spans
+many, so a retained older failure can share an id with a newer success. With
+one record in memory the match looked unambiguous and the newer success cleared
+the older failure.
+
+**Fix.** `outcome_kind(..., transcript_occurrences=None)` declines when the
+archive holds the id more than once. The caller passes the count it observed.
+
+### 9.3 — and the root cause both 9.1 and 9.2 exposed: pairing was by id alone
+
+**Defect (pre-existing, on `origin/main` before structured evidence).**
+`build_failure_records` built `objectives[call_id]` from assistant messages, so
+a repeated id **overwrote** the earlier call's arguments. An old failure was
+then attributed to the *newer* call's operation, and a newer success resolved
+it. Reproduced: a `migrate --step 1` failure was reported as
+`objective='command=migrate --step 2'`.
+
+This is why §9.2 could not be fixed by the ambiguity check alone — the older
+failure had already been re-attributed before the check ran.
+
+**Fix.** Pair positionally. A tool result answers the call that most recently
+preceded it, which the transcript already encodes; the pass walks in order and
+consumes each id's pending call. Fallback to the last known descriptor when a
+result has no preceding call.
+
+### 9.4 Resolution now uses operation identity
+
+**Defect.** Resolution matched on `(tool, objective)`, and `objective` is the
+60-char display preview built from `INTENT_KEYS` — for `Edit`, `file_path` only.
+Two different edits to the same file shared an identity, so a successful one
+resolved a failed one that never worked.
+
+**Fix.** Match on the tool name plus canonicalised full arguments
+(`operation_identity`, already used by the F3 repeat guard — the same question
+asked by two consumers, so one answer). `objective` remains the display text
+and is unchanged; the long form is only used for matching.
+
+Verified: a successful edit differing in `new_string`/`old_string` does not
+resolve; a byte-identical retry does.
+
+### 9.5 What changed
+
+| File | Change |
+|---|---|
+| `core/tools/arguments.py` | `TEXT_ONLY_STATUS`; `outcome_kind(..., transcript_occurrences=None)` |
+| `core/context/projection.py` | positional call↔result pairing; operation-identity resolution; `occurrences` threaded to `_result_failed` |
+| `runners/deepinfra.py` | `_run_handler` marks the text-only wrap |
+| `tests/` | 12 new regressions, incl. two driven through DeepInfra dispatch |
+
+**Unchanged:** `protected_indices`, the checkpoint digest and
+`PreparedArchive.failure_flags` keep the text classifier, so context-reduction
+behaviour is untouched. Provider message shape, history format and the AgentDB
+integration are unchanged.
+
+### 9.6 Verification
+
+Fail-first against `5101536`, then pass with the fixes. The import of
+`TEXT_ONLY_STATUS` fails to collect on the old head, so the behavioural proof
+was taken through dispatch directly:
+
+| Case | `5101536` | With fixes |
+|---|---|---|
+| `tool_result_read` error via dispatch | recorded `ok`; **suppressed** | recorded `text_only`; **reported** |
+| older failure sharing an id with a newer success | cleared | preserved, unresolved |
+| older failure keeps its own arguments | re-attributed to newer call | **own** arguments |
+| edit differing only in `new_string` | resolved | **unresolved** |
+| identical retry | resolved | resolved |
+
+Preserved: skipped calls, chronological ordering, and absent-record fallback
+all still pass. Suite: **1566 passed, 5 skipped** (was 1554; the 5 skips are 3
+pre-existing plus 2 runner-scoped skips for the DeepInfra-only marker).
+
+### 9.7 Still deferred
+
+`files_written=[]` remains missing evidence and prose-extracted paths remain
+*mentions* (§3); both feed `record_turn_context`, whose consumer is the deferred
+AgentDB integration. `ExecutionLog` is still not persisted — after a restart
+`failure_index` degrades to text classification, unchanged from §7.
+
+---
+
+## 10. Review follow-up at `cc5278d` — provenance vs. the guard, and batch-local pairing
+
+Two regressions introduced by §9. Both reproduced on `cc5278d` before being
+fixed; one regression each.
+
+### 10.1 Outcome provenance was shared with the repeat guard
+
+**Defect.** §9.1 stopped a text-only handler being recorded as `ok` by writing
+`TEXT_ONLY_STATUS`. But the F3 repeat guard read the same field
+(`if status == "ok": record_success() else: record_failure(...)`), so every
+text-only call became a *failure* to the guard. Three successful
+`lookup_directory` calls — a text-only handler that normally returns a path —
+were recorded as three identical failures and the turn was stopped:
+
+```
+Stopped: tool 'lookup_directory' failed the same way 3 times in a row (execution)
+```
+
+**Fix.** The two questions are now separated at the source:
+
+| question | field | values |
+|---|---|---|
+| provenance — did a handler supply a structured outcome? | `ExecutionRecord.status` | `ok` / `failed` / `skipped` / `text_only` |
+| verdict for the repeat guard | derived at dispatch | `ok` / `failed` |
+
+The record keeps the provenance `failure_index` needs. The guard takes
+`status` directly for every path that already set it from structured facts
+(a `ToolResult`, a refusal, a denial, a skip), and consults the text classifier
+**only** for `text_only`. Deriving the guard's verdict textually for *every*
+call would have lost the other paths' kinds — a refusal's `missing_required`
+collapses to `handler_error`, and a `"SKIPPED: …"` notice reads as a success
+(verified, then avoided).
+
+Both directions are covered: three identical successful text-only calls
+complete, and an `"ERROR: …"` from the text-only `tool_result_read` still
+reaches `failure_index` through the text fallback.
+
+### 10.2 Pairing was transcript-wide, not batch-local
+
+**Defect.** §9.4 paired results with calls using a transcript-wide queue per
+call id. A call announced and never answered in an older turn stayed in the
+queue and claimed the result of a newer call that reused the id — so the newer
+operation was reported under the older call's arguments:
+
+```
+turn 1: call c1 "migrate --step 1"   (never answered)
+turn 2: call c1 "migrate --step 9"   -> result "Traceback: boom"
+reported objective: command=migrate --step 1      (wrong turn)
+```
+
+**Fix.** Pairing is **batch-local**. The pending set is the calls of the single
+assistant message that precedes the result group; a new assistant message
+replaces it, so an unanswered call from an earlier turn is dropped rather than
+carried forward. A result the current batch cannot account for is left
+**unattributed** (empty tool and objective, and a neutral key that cannot
+participate in resolution) instead of reaching back into an older turn.
+
+The ambiguity check for structured records (`outcome_kind(...,
+transcript_occurrences=…)`) is unchanged and still applies.
+
+### 10.3 Verification
+
+Fail-first against `cc5278d`, then pass with the fixes.
+
+| Case | `cc5278d` | With fixes |
+|---|---|---|
+| 3 identical successful `lookup_directory` calls | guard **stops the turn** | all 3 complete |
+| text-only `tool_result_read` error | reported | reported (unchanged) |
+| unanswered older call + reused id | newer result claimed by **older** call | **newer** call |
+| result with no call in its batch | attached to older turn | **unattributed** |
+
+> The first regression test was initially **vacuous**: it used three *different*
+> `name` arguments, which are different operations, so the guard never tripped
+> on `cc5278d` either. It now repeats the identical call. Worth noting because
+> the test passed on the broken head until that was corrected.
+
+Rerun of the three original review cases — text-only fallback, reused ids with
+results in both turns, distinct edits to the same file — all pass. The
+skipped-call and chronological-resolution checks are unchanged and pass.
+
+Suite: **1572 passed, 5 skipped** (was 1566; +6 regressions).
+
+**Unchanged:** `protected_indices`, the checkpoint digest and
+`PreparedArchive.failure_flags` (context reduction), the provider message
+shape, the history format, and the AgentDB integration.
+
+---
+
+## 11. Review follow-up at `41ccb3c` — one pairing rule, applied everywhere
+
+§10 fixed two regressions by making pairing batch-local, but left the rule
+applied inconsistently. Three cases reproduced on `41ccb3c`:
+
+| # | Case | On `41ccb3c` |
+|---|---|---|
+| 1 | An unmatched **success** resolved an unrelated unmatched **failure** | `resolved=True` |
+| 2 | A same-id log record marked `ok` **suppressed** an unmatched error | 0 records |
+| 3 | A result after a new **user message** claimed the previous turn's call | `tool='Bash'`, `objective='command=old --x'` |
+
+### The rule
+
+**A tool result may use structured execution evidence, or participate in
+failure resolution, only if it pairs with a call in its own assistant batch.**
+
+Three consequences, each closing one case:
+
+* **A user message closes the batch.** A user turn bounds a logical exchange;
+  a call left unanswered when the user speaks again belongs to a finished turn,
+  and a later result must not reach back across that boundary. (§10 only
+  replaced the batch on the next *assistant* message, so a result arriving
+  after a user turn still found the old calls — case 3.)
+* **An unmatched result uses the text classifier.** The log answers by call id,
+  and the archive has not established that a given record describes *this*
+  occurrence, so the log is not consulted. (§10 consulted it regardless — case
+  2.) The rule is now applied at the point of use, not only at attribution.
+* **An unmatched result never joins a resolution group**, and unattributed
+  results each get a **unique** key. §10 gave them all one shared
+  `\x00unattributed` key, so two unrelated unmatched results looked like the
+  same operation and one resolved the other — case 1.
+
+An unmatched result whose text indicates failure is still reported, as
+**unresolved and unattributed**.
+
+### Verification
+
+Fail-first against `41ccb3c`, then pass with the fix. The two control cases
+(matched pairing, and a matched success resolving a matched failure) pass on
+both heads, so the rule does not disable ordinary resolution.
+
+Earlier probes rerun unchanged: text-only fallback (2), repeat guard (2),
+reused IDs and batch-local pairing (8), distinct edits (3), skipped-call and
+chronological resolution (3).
+
+Suite: **1577 passed, 5 skipped** (was 1572; +5 regressions).
+
+**Patch confined to `build_failure_records`** — every hunk is inside it.
+`protected_indices`, `prepare_archive`, `failure_flags`, `classify_context`
+and `completed_execution_records` are untouched, so context reduction is
+unchanged. Provider message shape, history format and the AgentDB integration
+are unchanged.
