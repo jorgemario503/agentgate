@@ -1175,6 +1175,12 @@ class LocalRunner:
         return True
 
     async def close_client(self, thread_id: str) -> None:
+        # SPEC-007 M02: flush any buffered turn BEFORE the client is dropped —
+        # the write is refused without a durable archive, and the archive can
+        # only be saved through the client still registered here.
+        if thread_id in getattr(self, "_capture", {}):
+            self._persist_turn_experience(thread_id, "task_cancelled")
+            self._capture.pop(thread_id, None)
         client = self._clients.pop(thread_id, None)
         if client:
             try:
@@ -1394,7 +1400,10 @@ class LocalRunner:
                 self._repo_candidates(session_id, workspace, store_base)
                 if workspace else None
             ),
-            environment=str(getattr(self, "_environment", "") or ""),
+            # No runner holds environment state; the label resolves from
+            # AGENTGATE_ENV or the single-deployment default (see
+            # ``core.memory.observe.environment_label``). Nothing invented here.
+            environment="",
         )
         flush_turn_experience(
             self._capture, session_id,
