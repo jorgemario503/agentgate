@@ -209,6 +209,20 @@ The append-only archive can retain a turn that the current request omits.
 delivery of a retained handoff (#52), and the episodic-recall audit (#53) are complete
 and merged. Nothing in this slice is in progress.
 
+### What is live, stated precisely
+
+Two exclusions exist and they are **not** the same width. Verified in
+`core/context/recall_exclusion.py` (`middleware_kwargs`):
+
+| Prefix | Excluded on | Why the difference |
+|---|---|---|
+| `memory/guidance/` | **DeepInfra only** — the other three pass `include_guidance=False` | Guidance carries a delivery policy that belongs to DeepInfra (#50). |
+| `memory/compaction/summary/` | **All four runners** — DeepInfra, Local, Fireworks, Claude | A handover belongs to the session that wrote it, whichever runner reads the store. No policy is involved. |
+
+Excluding the record does not affect resume: the copy retained in the compacted
+transcript is what a resume reads (`core/prompts.py::build_resume_block`, deduplicated
+by #52).
+
 ### Workflow inspection — the binding does not exist
 
 To decide whether maintainer-managed guidance could be activated, one existing AgentGate

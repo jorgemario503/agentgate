@@ -33,6 +33,7 @@ that changes about this plan:
 | **Automated distillation** (Milestone 2) | **Deferred.** Promotion thresholds and shadow replay have no evidence to tune against. |
 | **Learned search tool** (Milestone 3) | **Deferred.** Requires a taxonomy decision and a consumer. |
 | **Session continuity** (Milestone 4) | **Part delivered** — compaction persistence, summary exclusion and exactly-once retained-handoff delivery shipped (#51, #52); the episodic-recall audit closed with no runtime change (#53). Recovery for a re-created session and `recall_session` remain deferred. See [`continuity-slice-spec.md`](continuity-slice-spec.md). |
+| **CLM M2 — execution integrity** (separate specification, not this pilot) | **Delivered and merged** (#61). Tool arguments validated before dispatch; execution status recorded structurally. Then (#63) DeepInfra's `failure_index` prefers those structured outcomes for results paired within their own assistant batch, falling back to the text classifier when evidence is missing or ambiguous; an unmatched error stays unresolved and unattributed. Adds no AgentDB dependency. See [`clm-m2-execution-evidence-handoff.md`](../docs/spec/clm-m2-execution-evidence-handoff.md) §7–§11. |
 
 ### Why selected guidance is inactive
 

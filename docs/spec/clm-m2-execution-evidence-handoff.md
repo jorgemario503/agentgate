@@ -1,7 +1,21 @@
 # Execution-evidence handoff — what the host can actually observe
 
-**Scope:** source-level findings for a future passive AgentDB integration.
-No AgentDB changes are made here.
+**Scope:** how much of a tool execution the host can observe, and what a consumer
+may safely do with it. Written for the passive AgentDB integration, which remains
+**unbuilt**; §7–§11 record the one consumer that did ship — DeepInfra's
+`failure_index` — and the defects that shaped it. No AgentDB changes are made here.
+
+**Status at a glance:**
+
+| Section | State |
+|---|---|
+| §1–§6 host observability, `files_written`, prose-extracted paths | findings only; no consumer yet |
+| §7 proposal, §8 what shipped (PR #63) | **delivered**, DeepInfra only |
+| §9–§11 review follow-ups | **delivered**; each records a defect reproduced before fixing |
+
+Durable execution evidence (persisting `ExecutionLog`), passive AgentDB observation
+and everything in §3 remain **deferred** — see the end of §11 for the reopening
+conditions.
 
 ---
 
@@ -22,8 +36,10 @@ Verified: after a turn, the archived tool message carries exactly
 `['content', 'role', 'tool_call_id']`. The `ExecutionRecord` lives only in the
 per-client `ExecutionLog` (in-memory, capped at 500, lost on restart).
 
-The history store is a plain JSON message list (`core/history.py:65`). Adding a
-sidecar means changing the persisted file format — outside this slice. **Reuse
+The history store is a plain JSON message list (`core/history.py:65`). The record
+cannot ride on the `tool` message — that shape is the provider request (see §6).
+Persisting it therefore needs **some** write point the current format does not
+offer; which one is a design decision, not something section 2 settles. **Reuse
 is therefore not yet possible**: there is a write *site* but no write
 *mechanism*.
 
@@ -202,7 +218,8 @@ The consumer and the evidence sit on the **same object in the same turn**:
 
 `ExecutionLog` is in-memory and is **not** rebuilt by `connect()`
 (`runners/deepinfra.py`: `connect` only loads `self.messages`). After a restart,
-`failure_index` therefore degrades to today's text classification.
+`failure_index` therefore falls back to the text classifier — the designed behaviour,
+not a defect.
 
 That is acceptable because the tool's described use is "check whether it
 *already* failed" within a session, and the reduction decisions it informs are
@@ -213,9 +230,9 @@ exactly `{role, tool_call_id, content}`
 (`tests/test_tool_dispatch_integrity.py`, `test_provider_messages_carry_no_execution_metadata`)
 because the archive list *is* the provider message list. Adding an execution
 field there would change the provider-facing shape — an invariant F4
-deliberately preserved. Carrying the record durably would need a sidecar store
-and a history-format change, which is the separate work section 2 already
-describes.
+deliberately preserved. A durable record therefore needs a carrier other than
+the `tool` message; the design of that carrier is open (§12), and section 2
+describes only the constraint, not the solution.
 
 ### Proposed smallest change
 
@@ -356,9 +373,8 @@ Suite: 1553 passed, 3 skipped (was 1540; +13 are these tests).
 `files_written=[]` remains missing evidence and prose-extracted paths remain
 *mentions* (§3). Those feed `record_turn_context`, whose consumer is the
 deferred AgentDB integration. `ExecutionLog` is still not persisted; after a
-restart `failure_index` degrades to text classification, which is the accepted
-behaviour in §7. Reopening condition for making it durable: a consumer that
-must answer "did this fail" for a session it did not observe.
+restart `failure_index` uses the text classifier, which is the accepted
+behaviour in §7. Reopening conditions for both are in §12.
 
 Local and Fireworks need the same one-line wiring if `failure_index` is enabled
 there; neither builds a `failure_index` tool today.
@@ -476,7 +492,7 @@ pre-existing plus 2 runner-scoped skips for the DeepInfra-only marker).
 `files_written=[]` remains missing evidence and prose-extracted paths remain
 *mentions* (§3); both feed `record_turn_context`, whose consumer is the deferred
 AgentDB integration. `ExecutionLog` is still not persisted — after a restart
-`failure_index` degrades to text classification, unchanged from §7.
+`failure_index` uses the text classifier, unchanged from §7.
 
 ---
 
@@ -620,3 +636,23 @@ Suite: **1577 passed, 5 skipped** (was 1572; +5 regressions).
 and `completed_execution_records` are untouched, so context reduction is
 unchanged. Provider message shape, history format and the AgentDB integration
 are unchanged.
+
+---
+
+## 12. Reopening conditions
+
+Everything below is **deferred**. Each lists what would reopen it, so a future
+reader can tell "not yet" from "not wanted".
+
+| Deferred item | Reopened when |
+|---|---|
+| **Passive AgentDB observation** (§3, §6) | A **named consumer needs the evidence**. No consumer has been named. `files_written=[]` is still missing evidence and prose-extracted paths are still *mentions*; forwarding either is a decision for a consumer that wants it, not an obligation on AgentGate. |
+| **Durable execution logging** (`ExecutionLog` persistence) | A **consumer needs the evidence after restart**. Today the log is in-memory and `connect()` rebuilds only messages, so after a restart `failure_index` uses the text classifier — accepted, not a defect. How the evidence would be carried is **open**: the sidecar and history-format options describe the constraints a design must respect, not a chosen solution. |
+| **`failure_index` on Local / Fireworks** | Either runner enables the tool. Both would need the same one-line `_failure_index_source` wiring; neither builds it today. |
+| **Structured evidence for context reduction** | The reduction classifier (`protected_indices`, the checkpoint digest, `failure_flags`) is deliberately left on text, because that path has no `ExecutionLog` in scope at projection time. Reopen only with a consumer that has the records to hand. |
+
+Not in this document's scope, tracked in [`handoff/master-spec-tool-first-memory.md`](../../handoff/master-spec-tool-first-memory.md) and
+[`handoff/continuity-slice-spec.md`](../../handoff/continuity-slice-spec.md): managed-guidance
+activation, missing-handoff recovery, replay reduction, episodic deduplication,
+`recall_session`, automated distillation, and learned search. Each keeps the reopening
+condition recorded there.
