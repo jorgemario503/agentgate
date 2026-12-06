@@ -187,13 +187,13 @@ class _ReplacingAssets:
 
     def put(self, key, value, *, agent_id, type="asset", session_id=None,
             metadata=None, replace=False):
-        if replace:
-            for rec in self._db.assets.find(prefix=key, include_archived=False):
-                if rec.key == key:
-                    self._db._store.archive_record(rec.id)
+        # Delegate: `replace` is a first-class contract from agentdb 0.11.0.
+        # The shim previously archived-then-inserted by hand, which is the very
+        # host-side workaround S3 removed; keeping it here would re-test the
+        # workaround instead of the contract.
         return self._db.assets.put(
             key, value, agent_id=agent_id, type=type,
-            session_id=session_id, metadata=metadata,
+            session_id=session_id, metadata=metadata, replace=replace,
         )
 
     def find(self, **kw):
@@ -218,7 +218,7 @@ def test_real_store_persists_a_turn_experience(durable_db):
     body = _body()
     stored = persist_turn_experience(durable_db, body, session_id="sid-1", agent_id="t")
     assert stored is not None
-    found = durable_db.assets.find(prefix="memory/experience/")
+    found = durable_db.assets.find(prefix="memory/experience/", agent_id="t")
     assert len(found) == 1 and found[0].value["occurrence_count"] == 3
 
 
@@ -226,7 +226,7 @@ def test_idempotent_rewrite_leaves_one_live_record(durable_db):
     body = _body()
     persist_turn_experience(durable_db, body, session_id="sid-1", agent_id="t")
     persist_turn_experience(durable_db, body, session_id="sid-1", agent_id="t")
-    live = durable_db.assets.find(prefix="memory/experience/")
+    live = durable_db.assets.find(prefix="memory/experience/", agent_id="t")
     assert len(live) == 1, f"expected one live record, got {len(live)}"
 
 
@@ -237,7 +237,7 @@ def test_persisted_record_survives_a_restart(tmp_path, durable_db):
     from agentdb import AgentDB
 
     reopened = AgentDB(memory_dir=str(tmp_path), permissions_path=str(tmp_path / "permissions.yaml"))
-    found = [a for a in reopened.assets.find(prefix="memory/experience/") if a.key == key]
+    found = [a for a in reopened.assets.find(prefix="memory/experience/", agent_id="t") if a.key == key]
     assert len(found) == 1
     assert found[0].value["session_ref"] == "sid-1"
     assert found[0].value["occurrence_count"] == 3
@@ -248,7 +248,7 @@ def test_interrupted_turn_persists_with_its_own_outcome(durable_db):
     buf.record(Occurrence("c1", "Bash", "ok", message_index=1))
     body = buf.take_turn(turn_num=2, outcome=STATUS_INTERRUPTED)
     persist_turn_experience(durable_db, body, session_id="sid-1", agent_id="t")
-    stored = durable_db.assets.find(prefix="memory/experience/")[0]
+    stored = durable_db.assets.find(prefix="memory/experience/", agent_id="t")[0]
     assert stored.value["outcome"] == STATUS_INTERRUPTED
 
 
@@ -309,7 +309,7 @@ def test_gate_refuses_when_the_contract_is_unsupported(tmp_path):
     assert persist_turn_experience(db, body, session_id="s", agent_id="t", buffer=buf) is None
     assert any("atomic replace" in p for p in buf.problems)
     # Nothing may have been appended as a fallback.
-    assert db.assets.find(prefix="memory/experience/") == []
+    assert db.assets.find(prefix="memory/experience/", agent_id="t") == []
 
 
 def test_gate_permits_when_the_contract_is_supported(tmp_path):

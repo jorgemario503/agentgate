@@ -89,7 +89,7 @@ def test_upsert_leaves_one_live_record(tmp_path):
     put_parent_asset(db, asset, agent_id="tester", session_id="s1")
     put_parent_asset(db, asset, agent_id="tester", session_id="s1")
 
-    live = [a for a in db.assets.find(prefix="memory/knowledge/")]
+    live = [a for a in db.assets.find(prefix="memory/knowledge/", agent_id="tester")]
     assert len(live) == 1, f"expected one live record, got {len(live)}"
     assert not _conflicts(db), "the neutral write path must not create a conflict row"
 
@@ -212,7 +212,7 @@ def test_fixtures_are_classified_by_our_own_kinds():
 def test_fixtures_do_not_become_assets_automatically(tmp_path):
     """The 18 assets are evaluation fixtures, not seed data (M01 requirement)."""
     db = _temp_db(tmp_path)
-    assert db.assets.find(prefix="memory/knowledge/") == []
+    assert db.assets.find(prefix="memory/knowledge/", agent_id="tester") == []
 
 
 # --- helpers -------------------------------------------------------------

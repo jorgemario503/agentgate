@@ -125,7 +125,7 @@ def test_no_relation_records_are_created(tmp_path):
         buf.record(_occ(i))
     body = buf.take_turn(turn_num=1)
     persist_turn_experience(db, body, session_id="s1", agent_id="t", buffer=buf)
-    assert db.assets.find(prefix="relation:") == []
+    assert db.assets.find(prefix="relation:", agent_id="t") == []
 
 
 # --- AC-13: omitted references remain recoverable from the archive --------
@@ -246,7 +246,7 @@ def test_persisted_turn_experience_survives_reopen(tmp_path):
     from agentdb import AgentDB
 
     db2 = AgentDB(memory_dir=str(tmp_path), permissions_path=str(tmp_path / "permissions.yaml"))
-    found = [a for a in db2.assets.find(prefix=EXPERIENCE_PREFIX) if a.key == key]
+    found = [a for a in db2.assets.find(prefix=EXPERIENCE_PREFIX, agent_id="t") if a.key == key]
     assert len(found) == 1
     assert found[0].value["occurrence_count"] == 1
 

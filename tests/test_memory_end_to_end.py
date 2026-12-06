@@ -82,7 +82,7 @@ def _persist(db, body, session_id="sid-1", agent_id="a", buffer=None):
 def test_turn_experience_persists_through_the_real_contract(db):
     stored = _persist(db, _body())
     assert stored is not None
-    live = db.assets.find(prefix="memory/experience/")
+    live = db.assets.find(prefix="memory/experience/", agent_id="a")
     assert len(live) == 1
     assert live[0].value["occurrence_count"] == 2
 
@@ -98,7 +98,7 @@ def test_persistence_is_observable_after_a_restart(tmp_path):
     from agentdb import AgentDB
 
     reopened = AgentDB(memory_dir=str(tmp_path), permissions_path=str(tmp_path / "permissions.yaml"))
-    found = [a for a in reopened.assets.find(prefix="memory/experience/") if a.key == key]
+    found = [a for a in reopened.assets.find(prefix="memory/experience/", agent_id="a") if a.key == key]
     assert len(found) == 1, "the turn record must survive a process restart"
     assert found[0].value["session_ref"] == "sid-1"
     assert found[0].value["occurrence_count"] == 2
@@ -108,7 +108,7 @@ def test_evidence_is_recoverable_from_the_archive_after_persistence(db):
     """Every reference an asset keeps must resolve in the persisted history."""
     body = _body()
     _persist(db, body)
-    stored = db.assets.find(prefix="memory/experience/")[0]
+    stored = db.assets.find(prefix="memory/experience/", agent_id="a")[0]
     archive = [{"role": "tool", "tool_call_id": "c0"}, {"role": "tool", "tool_call_id": "c1"}]
     for ref in stored.value["evidence"]:
         assert archive[ref["message_index"]]["tool_call_id"] == ref["tool_call_id"]
@@ -117,7 +117,7 @@ def test_evidence_is_recoverable_from_the_archive_after_persistence(db):
 def test_interrupted_turn_persists_and_keeps_ok_calls(db):
     stored = _persist(db, _body(outcome=STATUS_INTERRUPTED))
     assert stored is not None
-    live = db.assets.find(prefix="memory/experience/")[0]
+    live = db.assets.find(prefix="memory/experience/", agent_id="a")[0]
     assert live.value["outcome"] == STATUS_INTERRUPTED
     assert live.value["by_status"] == {"ok": 2}
 
@@ -132,7 +132,7 @@ def test_authorization_failure_is_reported_and_writes_nothing(tmp_path):
     result = persist_turn_experience(db, body, session_id="sid-1", agent_id="stranger", buffer=buf)
     assert result is None, "a denied write must not report success"
     assert buf.problems, "the failure must be observable, not silent"
-    assert db.assets.find(prefix="memory/experience/") == []
+    assert db.assets.find(prefix="memory/experience/", agent_id="a") == []
 
 
 # --- 1c. concurrency -----------------------------------------------------
@@ -178,7 +178,7 @@ def test_concurrent_turn_writes_leave_one_live_record_per_key(tmp_path):
 
 def test_rollback_keeps_the_previous_turn_record_live(db, monkeypatch):
     _persist(db, _body(calls=1))
-    first_live = db.assets.find(prefix="memory/experience/")[0]
+    first_live = db.assets.find(prefix="memory/experience/", agent_id="a")[0]
 
     from agentdb.core import store as store_mod
 
@@ -206,9 +206,9 @@ def test_rollback_keeps_the_previous_turn_record_live(db, monkeypatch):
 
 def test_replacement_keeps_logical_key_and_retires_the_old_id(db):
     _persist(db, _body(calls=1))
-    first = db.assets.find(prefix="memory/experience/")[0]
+    first = db.assets.find(prefix="memory/experience/", agent_id="a")[0]
     _persist(db, _body(calls=3))
-    live = db.assets.find(prefix="memory/experience/")
+    live = db.assets.find(prefix="memory/experience/", agent_id="a")
 
     assert len(live) == 1
     assert live[0].key == first.key, "logical identity is the key, not the row id"
@@ -224,11 +224,11 @@ def test_relationships_survive_replacement(db):
     a = experience_key(session_id="sid-1", turn_num=1)
     b = experience_key(session_id="sid-2", turn_num=1)
     db.assets.relate(a, b, "follows", agent_id="a")
-    before = len(db.assets.find(prefix="relation:"))
+    before = len(db.assets.find(prefix="relation:", agent_id="a"))
 
     _persist(db, _body(calls=4), session_id="sid-1")  # replace a
 
-    assert len(db.assets.find(prefix="relation:")) == before
+    assert len(db.assets.find(prefix="relation:", agent_id="a")) == before
     assert db.assets.related(a, agent_id="a"), "the relation still resolves to the new version"
 
 
@@ -237,7 +237,7 @@ def test_relationships_survive_replacement(db):
 def test_repeated_identical_replacements_grow_linearly_not_duplicatively(db):
     for _ in range(5):
         _persist(db, _body(calls=2))
-    live = db.assets.find(prefix="memory/experience/")
+    live = db.assets.find(prefix="memory/experience/", agent_id="a")
     rows = _sql(db, "select id, archived from memories where key = ?",
                 (experience_key(session_id="sid-1", turn_num=1),))
     assert len(live) == 1, "one live record regardless of repetition"
@@ -305,11 +305,12 @@ def test_session_close_flushes_to_the_store_when_the_contract_supports_it(tmp_pa
         async def disconnect(self): pass
 
     runner._clients[sid] = _Client()
+    runner._agent_id = "a"  # the identity the turn is written as
     buffer_for(runner._capture, sid).record(Occurrence("c1", "Bash", "ok", message_index=0))
 
     asyncio.run(runner.close_client(sid))
 
-    stored = db.assets.find(prefix="memory/experience/")
+    stored = db.assets.find(prefix="memory/experience/", agent_id="a")
     assert len(stored) == 1, "an unfinalized turn must still be recorded at session close"
     assert stored[0].value["outcome"] == "interrupted"
     assert sid not in runner._capture
