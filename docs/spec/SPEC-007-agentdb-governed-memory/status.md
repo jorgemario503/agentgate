@@ -1,13 +1,15 @@
 # SPEC-007 · Status
 
-**Spec version:** 1.0 · **Approved decisions:** Q-01…Q-11 · **Upstream:** agentdatabase 0.11.0
+**Spec version:** 1.0 · **Approved decisions:** Q-01…Q-11 · **Upstream:** agentdatabase 0.11.0 (PyPI)
+
+> **New agent: read `HANDOFF.md` first.**
 
 ## Milestones
 
 | ID | State | Candidate |
 |---|---|---|
 | M01 contracts + writer + dry-run | **ACCEPTED as failure-extraction / asset-contract prototype** | `ef3270d` (code `84731dd`) |
-| M02 passive structured observation | **ACCEPTED for final review** | `185d283` → release-readiness applied |
+| M02 passive structured observation | **MERGED** — AgentGate PR #66, merge SHA `05ad0d2` | `d7a6291` (validated candidate) |
 | M03 | not started | — |
 | M04 | not started | — |
 

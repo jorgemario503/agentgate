@@ -247,6 +247,11 @@ compensates from the host, which the owner rejects as permanent.
 **Minimal upstream change — see §A3.** AgentGate's `_retire_previous` becomes temporary and
 is removed when the upstream change lands.
 
+> **Resolved.** Upstream shipped `db.assets.put(..., replace=True)` in agentdatabase 0.11.0
+> (`c4e4a6b`, published). `_retire_previous` was removed in M02 subtraction S3 and no longer
+> exists in the codebase. This paragraph is retained as the record of the decision, not as a
+> description of current code.
+
 ## A3. Proposed minimal upstream change (agentdatabase)
 
 **One optional keyword on `write`, one store method, no schema change.**
@@ -390,7 +395,7 @@ never validated the whole memory model, and this amendment says so.
 | ID | Change |
 |---|---|
 | M02 | Adds turn-level parent experience records; recurrence threshold; relation-based instance links; evidence cap; live/live-vs-archive provenance tag |
-| M03 | Removes `_retire_previous` once the upstream `replace=` flag is available; keeps a compatibility shim only if the installed agentdb predates it |
+| M03 | Removes the prose metadata producers (`files_written=[]`, regex `files_read`, `key_fact[:120]`) and bypasses scoring/decay/conflict/consolidation on the default path behind a compatibility flag. *(The `_retire_previous` removal originally listed here was completed ahead of schedule in M02 subtraction S3; the function no longer exists.)* |
 | M04 | Measures recurrence discovery via relations (not evidence arrays) |
 
 ## A10. Open questions
@@ -461,7 +466,8 @@ AgentGate **preserves the current candidate and does not expand the host workaro
 
 Consequences:
 - `core/memory/assets.py::_retire_previous` is **frozen as-is**: it is not extended, not
-  generalised, and not used for any new key family in M02.
+  generalised, and not used for any new key family in M02. *(Resolved: removed entirely in
+  subtraction S3 once upstream `replace=` shipped; see the note in §A2.)*
 - `put_parent_asset` will call `replace=` **only if the installed agentdb exposes it**
   (feature-detected via `inspect.signature`); otherwise it keeps today's behaviour. No new
   host-side retirement logic is written.
