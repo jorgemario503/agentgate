@@ -1,7 +1,7 @@
 # M01 — Contracts, parent-asset writer, dry-run validation
 
 **Milestone:** M01 · **Spec:** SPEC-007 v1.0 (approved) · **Attempt:** 001
-**Base commit:** `f050000` · **Candidate commit:** `84731dd`
+**Base commit:** `f050000` · **Candidate commit:** `ba555f4`
 **Authorized decisions applied:** Q-01, Q-02, Q-03, Q-04 (see §Decisions).
 
 ## Summary
@@ -149,5 +149,5 @@ Replaying all 36 readable archives (35 files + one extra Telegram history) throu
 
 ## Handoff
 
-Candidate commit **`84731dd`**. This milestone is **not** accepted; it awaits independent
+Candidate commit **`ba555f4`**. This milestone is **not** accepted; it awaits independent
 review. No merge, deployment or live-store write was performed.
