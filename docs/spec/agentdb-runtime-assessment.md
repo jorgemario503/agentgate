@@ -1045,3 +1045,287 @@ zero", derived from the *current* filters. That conclusion is only valid for the
 cohort. For sessions before `2777452` the same rows **were** rendered into
 `## Relevant memory for this turn`. Part I's statement is retained above for comparison; the
 corrected per-cohort statement is §13.
+
+### 11.5 Session → era association
+
+Assigned from **runtime evidence only**: the session id timestamp, the session's
+`audit_log` window, and content markers in the recorded system prompt. Markers measured
+across all 35 archives:
+
+| Marker in recorded system prompt | Era it implies |
+|---|---|
+| *(no system message at all)* | pre-prompt-file era, ≤ 2026-11-18 |
+| `### Most recent turns` present | ≥ `d984db5` (2026-11-19) resume injection |
+| `## Your starting directory` / `## Repository map` | ≥ 2026-11-24 (`ef5ac4a`, `ac8dc32`) |
+| `## Repository guidance for this task` | ≥ 2026-11-27 (`99432d9`) |
+| prompt tail `[…truncated]` | CLM M1 projection (`1723bc8`, 2026-12-04) |
+
+Measured marker matrix **[M]** (35 archives):
+
+| Marker | Count |
+|---|---|
+| has system prompt with "Base instructions" | 30 of 35 |
+| `### Most recent turns` | 14 |
+| `Available skills` | 13 |
+| `## Your starting directory` | **0** |
+| `## Repository map` | **0** |
+| `## Repository guidance for this task` | **0** |
+| prompt tail `[…truncated]` (CLM projection) | 4 |
+
+**Uncertainty, stated explicitly.** `## Your starting directory` and `## Repository map` appear
+in **zero** recorded prompts even though those commits shipped on 2026-11-24, before eight of
+the sessions. Two readings are consistent with the data and this assessment cannot separate them:
+
+- **[R-a]** boundary assets are only in `ephemeral_context`, which the archive does not store,
+  so their absence from the system prompt is expected and they did fire; or
+- **[R-a′]** they did not fire on those sessions.
+
+Because this cannot be settled read-only, **marker absence is treated as "no evidence", never
+as "feature absent"**.
+
+**Era assignment [M id + audit window, R for commit]:**
+
+| Era | Definition | Sessions |
+|---|---|---|
+| **E0 — pre-prompt** | ≤ 2026-11-18; no recorded system prompt | `1795097949.842919` (11-19 08:19, no system msg) ★ |
+| **E1 — verbatim memory** | 11-19 → 11-24; memory passed through unfiltered; agentdb ≤ 0.7.0; `tracking_directories` on until 11-21 | `1795111030`, `1795193407`, `1795198471`, `1795209855`, `1795213454`, `1795225223`, `1795277824`, `1795278103`, `1795282705`, `1795282796`, `1795287953`, `1795311336`, `1795320185`, `1795379948`, `1795466469`, `1795475371`, `1795533217`, `1795564103`, `1795616867`, `1795619941`, `1795645597`, + telegram `7173262513` (all agents), whatsapp `50376958084` |
+| **E2 — scoped, unfiltered** | 11-25 → 11-28; `afb4030` scoping, **no** checkpoint filter yet | sessions whose audit window spans 11-25…11-28: `1795533217` (→11-29), `1795616867` (→12-05), `1795619941` (→12-05), `1795645597` (→12-04) |
+| **E3 — scoped + filtered** | ≥ 11-29; checkpoint filter (`2777452`) + recall gate (`c6ef281`) active | `1796150511`, `1796319673`, `1796395828`, `1796493524`, `1796504720`, `1796523014` |
+| **E4 — CLM** | ≥ 12-04; E3 + archive projection | `1796395828` (from 12-04 14:50), `1796493524`, `1796504720`, `1796523014` |
+
+★ `1795097949` has no system message but its id dates 11-19 08:19; it is **ambiguous E0/E1** and
+is excluded from cohort rates.
+
+**Reused session ids [M]** — three sessions span eras, so era is assigned **per audit window,
+not per session**:
+
+| Session | Audit window | Eras touched |
+|---|---|---|
+| `1795282796.617009` | 2026-11-21 17:55 → **2026-12-05 21:17** | E1 → E3 |
+| `1795379948.682439` | 2026-11-22 20:39 → **2026-12-05 18:02** | E1 → E3 |
+| `1795533217.948099` | 2026-11-24 15:17 → **2026-11-29 06:53** | E1 → E3 |
+| `1795616867`, `1795619941`, `1795645597` | 11-25 → 12-04/05 | E1/E2 → E3 |
+
+`7173262513` (Telegram) is the worst case: **one id shared by five agents**
+(`telegram_assistant`, `agentdev`, `maven`, `komper`, and the fireworks `surfer`), audit window
+**2026-07-12 → 2026-11-21**, 430 retrievals. Its `session_id` cannot identify a session, an
+agent, or an era **[M]**. It is excluded from cohort denominators.
+
+---
+
+## 12. Recalculated findings by cohort
+
+### 12.1 The denominator problem
+
+Two problems make naive per-era rates wrong, and both must be stated before any number:
+
+1. **Outcome rows cannot be dated.** `outcomes` has no `created_at` usable per era and
+   `audit_log.memory_outcome` is the only dated copy. Of 1 153 outcomes, **566 fall before
+   2026-11-25** and 587 after. Per-era outcome rates are therefore keyed on the journal, not
+   the table.
+2. **Session ids are reused across eras** (§11.5): `1795282796`, `1795379948`, `1795533217`,
+   `1795616867`, `1795619941`, `1795645597` each span 10–14 days and multiple commits. Grouping
+   by session id alone would label 12 "E1" sessions as current.
+
+### 12.2 Model round-trips per model call — a measured structural constant
+
+**[R]** Starting with CLM (`1723bc8`, 2026-12-04) the runner sends **exactly one completion
+per model call, with `max_tokens: 4096` always set** (`runners/deepinfra.py:838-842`;
+`_effective_output_limit()` never returns `None`). Before CLM the same `kwargs` block already
+built `max_tokens` from `_effective_output_limit()`, so the shape is unchanged. A turn of *k*
+tool iterations therefore produces *k+1* model calls and **k+1 `prepare_turn` calls**.
+
+Measured **[M]**: 1 328 retrievals / 33 685 archived messages ≈ **1 retrieval per 25 messages**,
+i.e. one per model call, not one per user turn. Part I §3.2's "≈4.5 per turn" stands; the
+correct unit is **per inference**.
+
+### 12.3 Tool-call reconstruction (deterministic, from archives)
+
+Reconstructed from `tool_calls` arrays only — no text parsing **[M]**:
+
+| Cohort | Sessions | Tool calls | Assistant msgs | Calls/assistant msg | Max calls in one message |
+|---|---|---|---|---|---|
+| **E1** (≤11-24) | 21 slack + 4 telegram | 9 216 | 5 035 | **1.83** | 4 |
+| **E3/E4** (≥11-29) | 6 slack | 3 994 | 2 216 | **1.80** | 3 |
+| All | 35 | **19 075** | 10 539 | 1.81 | 4 |
+
+**Conclusion:** the DeepInfra model has *never* emitted parallel tool calls at scale; assistant
+messages carry 1.8 calls on average and never more than 4. Parallelism is therefore **not** a
+lever here, and the "one tool per round-trip" cost model is accurate for every era.
+
+**Assistant reply length [M]:** max 150 characters in the current session
+(`1796523014`, 86/86 messages with a tool call), max 25 020 chars across all archives
+(`1795533217`, one long prose reply). Tool-calling turns stay far below `max_tokens = 4096`;
+no era shows evidence of length-driven truncation.
+
+### 12.4 Retrieval by era (journal-keyed)
+
+**[M]** grouped by each session's **first** retrieval, to avoid a session that straddles eras
+being counted in the newer one:
+
+| Era | Sessions | Retrievals | Returned 0 | Empty rate |
+|---|---|---|---|---|
+| E0 (pre-prompt, Jul/Aug) | 8 | 485 | 178 | **36.7%** |
+| E1 (11-19 → 11-24) | 18 | 560 | 207 | **37.0%** |
+| E2 (11-25 → 11-28) | 5 | 162 | 39 | 24.1% |
+| E3 (11-29 → 12-03) | 2 | 63 | 14 | 22.2% |
+| E4 (CLM, ≥12-04) | 5 | 58 | 13 | 22.4% |
+
+**Reading:** the empty-return rate **improved 15 points** between E1 and E3/E4. It did not
+improve because retrieval got better — the store shrank (§12.5). The *relative* ordering is
+stable across both grouping rules (§11.5); the **absolute** numbers are not, because grouping by
+last retrieval moves 509 of 1 328 retrievals into E4. **Only the direction is safe to cite.**
+
+### 12.5 Memory writes by era — and the defect that was fixed
+
+**[M]** `memory_write` events by day:
+
+| Day | Writes | What was being written |
+|---|---|---|
+| Jul 11–31 | 437 | `directory_tracking`, reset-free, plus milestones |
+| Sep 14 | 6 | residue |
+| Nov 19–21 | 208 | **`directory_tracking` still on**; 88 on the 21st |
+| **Nov 22–25** | **22** | **collapse — `5ca265e` removed `tracking_directories` on 11-21** |
+| Nov 26 → Dec 6 | **0** | **nothing has been written since 2026-11-25** |
+
+**Two findings, both new relative to Part I:**
+
+- **The `directory_tracking` defect is fixed** (`5ca265e`, 2026-11-21). 85% of the live
+  `memories` rows and the 6 `dirs↔dirs` conflicts date from before it. **Part I §5.4's
+  recommendation to remove per-operation assets is already implemented**; what remains is the
+  historical residue, which AgentDB never archives (decay 0.0).
+- **Writes stopped entirely on 2026-11-25** — six days before the latest session, and it is
+  *not* a regression: `f4f5b27` (agentdb 0.8.0, 2026-11-25) **deleted the compaction checkpoint
+  record**, which was the only thing still being written. Since then **AgentDB has written
+  nothing at all** in the E3/E4 era.
+
+### 12.6 Injection behaviour by era — the correction to Part I
+
+**[M] code + [R] application:**
+
+| Era | How memory reached the prompt | Checkpoint rows reachable |
+|---|---|---|
+| E0 | `prepare_turn` messages appended to system prompt | **yes** |
+| E1 (≤ 11-24) | `"## Relevant memory for this turn\n" + "\n\n".join(all non-prompt messages)` — **verbatim, no filter** (`2424416:1034-1046`) | **yes, rendered in full** |
+| E2 (11-25 → 11-28) | `afb4030` scoping; `split_memory_parts` does **not** exist yet (`grep MemoryAsset.CHECKPOINT` = 0) | **yes** |
+| E3/E4 (≥ 11-29) | `2777452` filter + `c6ef281` gate | **no — dropped before render** |
+
+So Part I §3.2's "**zero records reached a prompt**" is correct **only for E3/E4**. In E0–E2 the
+`{"type":"checkpoint"}` stubs and directory listings *were* injected. This is consistent with
+the observed model behaviour: both instances of the model saying *"parsing path-fragment noise
+— ignoring"* (`1795379948` t10, t11) are in **E1** sessions, on 2026-11-24 and 2026-11-25,
+i.e. exactly the era when unfiltered records were rendered.
+
+**Retrospective-filter prohibition, respected:** no E0–E2 session is credited or debited with
+`2777452`'s behaviour in any table above.
+
+### 12.7 Conflicts, lifecycle activity and metadata accuracy by cohort
+
+| Metric | E1 (≤11-24) | E2 (11-25→28) | E3/E4 (≥11-29) | Source |
+|---|---|---|---|---|
+| Conflicts created | **77** (11-21→11-24) | **170** (11-25 only) | **0** after 11-25 | `conflicts.created_at` **[M]** |
+| Conflicts resolved | 0 | 0 | 0 | **[M]** |
+| Checkpoint↔checkpoint share | 100% of the 247 | 100% | n/a | **[M]** |
+| `memory_write` events | 208 (11-19→21), 22 (11-22→25) | 0 | **0 (zero writes since 11-25)** | `audit_log` **[M]** |
+| Lifecycle archived | 0 | 0 | 0 | all `memories.archived=0` **[M]** |
+| Decayed | 0 | 0 | 0 | decay 0.0 **[M]** |
+| Consolidation runs | 0 | 0 | 0 | `consolidation_state.session_count=1` **[M]** |
+| Metadata accuracy (`files_written=[]`) | 100% wrong | 100% wrong | **100% wrong — still present** | `grep files_written` **[M]** |
+| Metadata accuracy (`temp_dirs`) | 85% fragments | 85% fragments | **unchanged code path** | §3.4 **[M]** |
+
+**The whole conflict population is a single-day artefact.** 170 of 247 conflicts were created on
+2026-11-25 alone, from checkpoint stubs being rewritten many times in one day; when 0.8.0
+removed the record type (`f4f5b27`, same day), conflict detection went to **0 and has stayed 0
+for eleven days**. Conflict detection was never "on but noisy" — it was **noisy only while the
+record type it mis-fires on existed**.
+
+### 12.8 Which Part I defects survive in the latest deployment
+
+| Part I defect | E3/E4 status | Evidence |
+|---|---|---|
+| §3.1 no substantive memory ever stored | **PRESENT** | 0 writes since 2026-11-25 **[M]** |
+| §3.1 11 duplicate rows for one key | **RESOLVED by removal** | `f4f5b27` deleted the checkpoint record; no new duplicates **[M]** |
+| §3.2 nothing reaches the prompt | **PRESENT and now by construction** | recall gate + filter mean nothing can reach it while the store is empty **[M]** |
+| §3.3 97.6% false-positive conflicts | **GONE (no records to conflict)** | 0 conflicts since 11-25 **[M]** |
+| §3.3 decay/archival/consolidation never fire | **PRESENT** | unchanged config **[M]** |
+| §3.3 confidence reinforcement is a no-op at 1.0 | **PRESENT** | `middleware` unchanged **[M]** |
+| §3.4 `files_written=[]` hard-coded | **PRESENT** | `grep files_written` → 3 runners **[M]** |
+| §3.4 `files_read` = path tokens | **PRESENT** | same regex **[M]** |
+| §3.4 `key_fact` = 120-char truncation | **PRESENT** | same code **[M]** |
+| §3.4 `turn_count` saturates at 20 | **PRESENT** | `_session_work_log` cap **[M]** |
+| §3.4 `task_cancelled` never stored | **PRESENT** | 0 rows **[M]** |
+| §3.5 audit stores full prompts w/o retention | **PRESENT** | no purge code **[M]** |
+| §5.4 directory_tracking noise | **FIXED** (`5ca265e`) | writes stop 11-22 **[M]** |
+| §5.6 34% empty retrievals | **IMPROVED to 22%** | §12.4 **[M]** |
+| §1.2 `workspace`/`work_context` blocks discarded | **PRESENT** | no producer in `build_turn_injections` **[M]** |
+| §1.3 recall *and* guidance switch off together | **PRESENT** | `_guidance_filtered` gate **[M]** |
+
+**Net: 13 of 16 survive. The two that were "fixed" were fixed by deleting the feature rather than
+fixing it, and the third (empty-retrieval rate) improved only because the store emptied.**
+
+---
+
+## 13. Execution opportunities
+
+### 13.1 Bash usage categorised by operation
+
+Determined by matching the `command` argument of every `Bash` tool call against operation
+rules — **not** by reading replies **[M]**. A call may match several operations (chain),
+so shares do not sum to 100.
+
+| Operation | Current (E3/E4) share of 3 025 Bash calls | Earlier (11 684) |
+|---|---|---|
+| `cat`/`head`/`tail` (file display) | **54.9%** | 56.0% |
+| `echo` (mostly heredoc/progress noise) | 39.3% | 37.6% |
+| `grep`/`rg` | **36.7%** | 33.6% |
+| `sed`/`awk`/`cut`/`jq` | 20.6% | 20.0% |
+| `git` (of which mutating: `add/commit/push/checkout/merge`) | 19.4% (**17.3% mutating**) | 20.6% |
+| `find`/`ls`/`tree`/`du`/`wc` | 15.6% | 14.1% |
+| test runners (`pytest`/`vitest`/`pnpm test`) | 14.4% | 17.4% |
+| `python` (incl. `-c` one-liners) | 11.7% | 16.6% |
+| package managers | 4.1% | 4.7% |
+| filesystem mutation (`mkdir/cp/mv/rm/touch`) | 3.6% | 7.2% |
+| `sqlite3` | 1.1% | 1.2% |
+| network (`curl`/`wget`) | 0.8% | 0.9% |
+
+**Chain depth [M]:** 884 of 3 025 (`29%`) current Bash calls contain exactly one `&&`/`;`/newline,
+and 366 contain three. The tool is used as a *script*, not a command.
+
+**The finding that matters for tool selection [M]:** the system prompt says
+
+> *"Available tools: Bash (shell), Read, Write, Edit, Glob, Grep … **Prefer Read/Glob/Grep for
+> inspection and Edit for surgical changes; use Bash for everything else.**"*
+
+and yet **55% of Bash calls are file display** (`cat`/`head`/`tail`) against **100 `Read` calls
+total** in the current cohort, and **37% are `grep`** against **2 `Grep` calls**. The instruction
+asks for the opposite of what the model does, in every era. `Read` is 1 per 30 Bash calls;
+`Grep` is 1 per 1 512. This is a measurable, repeated tool-selection failure that a capability-
+selection memory could correct — and it is **the single largest execution cost in the dataset**.
+
+### 13.2 Repeated failures and opportunities for better tool selection
+
+Failures reconstructed by pairing each `role: "tool"` message with the tool-call id that
+produced it **[M]** (far more reliable than Part I's text-only count):
+
+| Cohort | Tool | Results | Failures | Failure rate |
+|---|---|---|---|---|
+| **Current** | Bash | 3 025 | 143 | **4.7%** |
+| Current | Read | 100 | 7 | 7.0% |
+| Current | Edit | 438 | 6 | **1.4%** |
+| Earlier | Bash | 9 698 | 330 | 3.4% |
+| Earlier | Read | 369 | 41 | **11.1%** |
+| Earlier | Edit | 1 198 | 17 | 1.4% |
+
+Failure modes in the current cohort **[M]**: `nonzero_exit` 67 · `python_traceback` 25 ·
+`pkg_script_fail` 16 · `no_such_file` 12 · `command_not_found` 7 · Edit `old_string not found` 6
+(+12 Bash-embedded). Earlier cohort adds `no_such_file` 45 and `command_not_found` 12.
+
+**Two concrete, repeatable selection lessons present in the data and absent from memory:**
+
+1. **`old_string not found` recurs across repos and eras** (`1796395828`:
+   `core/context/model_limits…`, `runners/deepinfra.py`, `handoff/master-spec-to-…`;
+   earlier `1795213454`: agentdb `test_adversarial…`). The fix is always "Read the file first" —
+   a lesson no memory records.
+2. **`Read` fails at 7–11%** because the model guesses paths (`Read` on a Python module that
+   returned a docstring, not the file it wanted, in `1796504720`). `Glob` exists and is used
+   **4 times in 19 075 tool calls**.
