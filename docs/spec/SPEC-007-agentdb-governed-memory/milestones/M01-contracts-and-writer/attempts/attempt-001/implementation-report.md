@@ -155,3 +155,21 @@ Replaying all 36 readable archives (35 files + one extra Telegram history) throu
 
 Review candidate **`ef3270d`** (implementation `84731dd`; `ef3270d` and `9c78963` are documentation-only increments). This milestone is **not** accepted; it awaits independent
 review. No merge, deployment or live-store write was performed.
+
+---
+
+## Corrections after owner review (2026-12-06)
+
+M01's code is unchanged; these correct the *report*. See SPEC-007 Amendment 1.
+
+| M01 claim | Correction |
+|---|---|
+| "614 failures / 19 319 observations", "9.4%" | **617 / 19 368 = 3.19%**. The earlier figures were a stale run of an early classifier. The 9.4% figure was wrong and must not be cited; it reflected a partially-populated marker set, not the data. |
+| "max 501 B" asset size | True only for a one-evidence asset. Real spans: p50 459 B per occurrence; the worst key would be **28 498 B** if every one of its 237 occurrences were kept. Hence the new evidence cap (§A1.4). |
+| "AC-05 ≥14/18 exact match" implied satisfied | **Not satisfied.** Measured: 3 reproducible, 10 deferred, 5 out-of-scope. M01 validates failure extraction, not the memory model. |
+| "`put` is key-addressed so duplicates cannot recur" | Wrong; `write` appends. Host-side workaround added, now designated **temporary** pending the upstream `replace=` flag (§A3). |
+| Q-02 revision metadata deferred | Still deferred; unchanged. |
+
+Reference stability after restart is now **verified** rather than asserted:
+`JsonFileHistoryStore` round-trip is byte-identical, and CLM projection does not mutate the
+archive (1 096 → 1 096, contiguous `archive_indices`).
