@@ -400,3 +400,190 @@ never validated the whole memory model, and this amendment says so.
 | Q-07 | Is `RECURRENCE_THRESHOLD = 2` right, or should it be configurable per kind? | 2, configurable, default 2 |
 | Q-08 | Should `evidence_omitted` refuse the write instead of recording a flag? | record the flag; refusing loses the count |
 | Q-09 | Who owns the agentdatabase PR for §A3? | human decision — out of scope for this spec's implementation |
+
+---
+
+# Amendment 2 — Q-07…Q-09 resolved; M01 accepted as prototype; M02 prepared
+
+**Status:** approved decisions incorporated. M01 code preserved at `84731dd` (unchanged).
+M02 is **prepared, not started**.
+
+## B1. Q-07 resolved — recurrence is metadata, never promotion
+
+**Decision (owner):** remove automatic knowledge creation based on `RECURRENCE_THRESHOLD`.
+Recurrence is *discoverable metadata*, not a knowledge-promotion policy. Interpretation stays
+consumer-defined.
+
+This **withdraws Amendment 1 §A1.3** (the "emit at ≥2 occurrences" rule) and §A10 Q-07.
+What replaces it:
+
+| Concept | Becomes |
+|---|---|
+| Recurrence | a **fact recorded on the occurrence/experience**, not a gate |
+| Promotion to knowledge | **no automatic rule in AgentDB or in the capture hook** |
+| Who decides a pattern is knowledge | the consumer (AgentGate policy, a developer hook, a later milestone) |
+
+Concretely:
+- The capture hook records **every** observation (success and failure) as bounded structured
+  facts, and computes `seen_count` for an `(kind, scope, tool, failure_kind)` tuple as
+  **derived metadata** — readable, never a write trigger.
+- `core/memory/build_*` remain available as pure functions a consumer may call. **Nothing
+  calls them automatically.**
+- There is no `RECURRENCE_THRESHOLD` constant anywhere in the implementation.
+
+## B2. Q-08 resolved — bounded refs, explicit omissions, full recoverability
+
+**Decision (owner):** bounded evidence references with explicit omitted counts are acceptable
+**provided all evidence remains recoverable** through authorized queries or archive references.
+Avoid unbounded arrays **and unnecessary materialized relationships**.
+
+Binding rules:
+
+1. An asset stores at most `MAX_EVIDENCE_REFS = 8` references plus
+   `occurrence_count` and `evidence_omitted` (integer).
+2. Recoverability is satisfied by the **archive itself**: every occurrence remains addressable
+   as `(session_id, message_index, tool_call_id)` — no asset is the sole owner of an
+   occurrence. A consumer recovers the remainder by querying the archive for that scope.
+3. **No `relate()` call is made per occurrence.** Amendment 1 §A1.5 proposed an
+   `instance_of` relation per occurrence; that is precisely the "unnecessary materialized
+   relationship" the owner excludes. Relations stay available as an explicit, developer-chosen
+   operation (DEC-910), never automatic.
+4. `evidence_omitted > 0` means: the asset is a **summary** and the archive is authoritative.
+   Consumers must not read a bounded list as a census.
+
+**Withdrawn:** Amendment 1 §A1.5 as an automatic mechanism, and §A10 Q-08 (answered: record
+the count, do not refuse).
+
+## B3. Q-09 resolved — upstream owner assigned
+
+**Decision (owner):** a dedicated AgentDB agent implements atomic replacement upstream.
+AgentGate **preserves the current candidate and does not expand the host workaround.**
+
+Consequences:
+- `core/memory/assets.py::_retire_previous` is **frozen as-is**: it is not extended, not
+  generalised, and not used for any new key family in M02.
+- `put_parent_asset` will call `replace=` **only if the installed agentdb exposes it**
+  (feature-detected via `inspect.signature`); otherwise it keeps today's behaviour. No new
+  host-side retirement logic is written.
+- §A3 remains the proposal of record for the AgentDB agent. AgentGate does not implement it.
+
+## B4. M01 accepted — scope of that acceptance
+
+**Accepted as:** a failure-extraction and asset-contract prototype.
+
+| Accepted | Not accepted / still open |
+|---|---|
+| Record classes (`EvidenceRef`/`Observation`/`ParentAsset`) | The memory **model** (instructions, reflections, inference outcomes) |
+| Repository-scoped keys, neutral write path, upsert probe | 18-asset reproduction (3 reproducible / 10 deferred / 5 out-of-scope) |
+| Archive derivation + narrow classifiers (617/19 368) | Any claim that assets are *useful*; no consumer has read one |
+| Reference stability across restart and compaction | — |
+
+**The original 18-asset objective stays tracked and open.** It is carried as a standing
+criterion across M02–M04 (see §B6 `AC-05`). M01's acceptance does not retire it.
+
+## B5. M02 — passive structured execution observation
+
+**Goal:** capture every executed tool call from structured results (success **and** failure),
+as bounded per-turn experience plus occurrence facts, with no model interaction, no automatic
+promotion, and provenance that distinguishes live observation from archive inference.
+
+### B5.1 Hook
+
+```
+on_tool_outcome(*, session_id, turn_num, message_index, tool_call_id,
+                tool, args, result: ToolResult, artifact_id: str = "") -> None
+```
+
+- Called by the runner's `_run_handler` **after** the tool returns
+  (`runners/deepinfra.py:994`, `fireworks.py:618`, `local.py:621`).
+- `message_index` is the index the `tool` message **will** occupy; the runner appends it in the
+  same block, immediately after, so the two cannot drift (verified ordering in §A6).
+- **All statuses are recorded**, not only failures: `ok`, `failed`, `skipped`, `text_only`.
+  A success occurrence carries `status`, `tool`, `subject`, `bytes`(text length) and the same
+  evidence reference — that is what makes tool-selection and repetition measurable later.
+- Never raises into the tool path; never calls a model; never writes on the hot path
+  synchronously — it appends to an in-memory buffer flushed at `finalize_turn_async`.
+
+### B5.2 What is stored (two levels, per B1/Q-07)
+
+| Level | Record | Bounded by |
+|---|---|---|
+| Occurrence facts | in-memory per session, then the archive | session length |
+| Turn experience | one `db.assets.put` per `(session_id, turn_num)` under `memory/experience/<repo>/<session>/<turn>` | 1 per turn |
+| Knowledge | **nothing automatic** | consumer's choice |
+
+The turn experience body:
+
+```json
+{
+  "kind": "turn_experience",
+  "turn": 12,
+  "calls": 7,
+  "by_status": {"ok": 5, "failed": 2},
+  "failure_kinds": {"old_string_missing": 2},
+  "tools": {"Bash": 4, "Edit": 2, "Read": 1},
+  "evidence": [ …≤8 refs… ],
+  "occurrence_count": 7,
+  "evidence_omitted": 0,
+  "producer": "agentgate.passive.v2/live",
+  "inferred": false
+}
+```
+
+### B5.3 Broader scope preserved (owner requirement)
+
+The observation is shaped so instructions, files, skills, reflections and inference outcomes
+are *additional record kinds*, not a new framework:
+
+| Kind | Source available today | M02? |
+|---|---|---|
+| `tool_occurrence` | `ToolResult` | **yes** |
+| `file_occurrence` | `Read`/`Write`/`Edit` `outcome` payloads (`path`, `bytes_written`) | **yes** |
+| `skill_occurrence` | `skill_read` tool result; `resolve_invocation` | **yes** (status only) |
+| `instruction` | managed guidance selection | no — deferred |
+| `reflection` | assistant conclusion, needs a claim policy | no — deferred |
+| `inference_outcome` | `usage`/`ResultMessage` | no — deferred |
+
+Adding any deferred kind is one builder + one routing row. No event bus (DEC-910).
+
+### B5.4 Routing
+
+| Tool | Match | Kind |
+|---|---|---|
+| any | `status in {ok, failed, skipped}` | `tool_occurrence` |
+| any | `status == failed` | `tool_occurrence` + failure_kind |
+| `Read`/`Write`/`Edit` | `outcome` present | adds `file_occurrence` facts |
+| `skill_read` | always | adds `skill_occurrence` status |
+
+Routing is a table of predicates; no per-tool branches in a runner.
+
+### B5.5 Explicitly excluded from M02
+
+Compaction summaries, checkpoint records, conflict interpretation, scoring, decay, promotion
+thresholds, per-occurrence relations, and any change to `core/injection.py`.
+
+## B6. Acceptance criteria (revised)
+
+| ID | Criterion | Check |
+|---|---|---|
+| AC-01 | (unchanged) no asset without durable evidence | unit |
+| AC-02 | (unchanged) repeated non-replace write → one live row, zero conflicts | unit |
+| AC-03 | (unchanged) default path performs no scoring/decay/conflict/consolidation | assertion |
+| AC-04 | (unchanged) capture makes zero model calls | patched client |
+| **AC-05** | **standing, tracked across M02–M04:** the 18 fixtures are classified 3-way and the counts are reported each milestone; exact reproduction target remains ≥14/18 **unmet** until a milestone claims it with evidence | harness |
+| AC-06 | (unchanged) capture failure never fails a turn | raising hook |
+| AC-07 | (unchanged) discovery scopes to repository/task | fixture |
+| AC-08 | (unchanged) prose producers removed changes no other field | diff |
+| **AC-09** | successful operations are recorded, not only failures | fixture: 2 ok + 1 failed → 3 occurrences, 0 knowledge assets |
+| **AC-10** | no threshold constant gates a write | `grep RECURRENCE_THRESHOLD → 0`; behaviour test |
+| **AC-11** | evidence ≤8 refs, `occurrence_count` and `evidence_omitted` exact | 20-call turn |
+| **AC-12** | no per-occurrence `relate()` is issued | counts relation records before/after |
+| **AC-13** | each omitted ref is recoverable from the archive by `(session, index, tool_call_id)` | targeted lookup |
+| **AC-14** | `replace=` used only when the installed agentdb exposes it | feature-detect test |
+
+## B7. Open questions
+
+| ID | Question | Recommendation |
+|---|---|---|
+| Q-10 | Should the turn experience be written at `finalize_turn_async` or at session close? | **finalize_turn_async** — one per turn keeps it bounded and crash-tolerant |
+| Q-11 | Is `memory/experience/` the right namespace, or should turn records live with session data? | **`memory/experience/`** — discoverable via `assets.find`, excluded from recall until M04 |
