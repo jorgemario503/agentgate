@@ -26,7 +26,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +46,24 @@ _DETAIL_KEYS = (
 
 
 @dataclass(frozen=True)
+class UsageContext:
+    """Who a record belongs to. Supplied by the caller, never derived here.
+
+    ``workflow``/``milestone``/``role``/``attempt`` are orchestrator concepts -- a runner
+    cannot know them. They are passed in so a record can be attributed without the runner
+    inventing identity, and so two agents never share an attribution key.
+
+    Every field is optional: a standalone AgentGate session has no workflow, and inventing
+    one would make its records indistinguishable from an orchestrated run.
+    """
+
+    workflow: Optional[str] = None
+    milestone: Optional[str] = None
+    role: Optional[str] = None
+    attempt: Optional[str] = None
+
+
+@dataclass(frozen=True)
 class UsageRecord:
     """One provider response's consumption, attributed to a caller context.
 
@@ -57,6 +75,16 @@ class UsageRecord:
     model_id: str
     session_key: str
     outcome: str = "ok"
+    #: Attribution. ``None`` means "not orchestrated", which is materially different from
+    #: an empty string: one is absent context, the other is a blank identifier.
+    workflow: Optional[str] = None
+    milestone: Optional[str] = None
+    role: Optional[str] = None
+    attempt: Optional[str] = None
+    #: True when any count was derived rather than provider-reported. A record is either
+    #: fully provider-reported (False) or carries an explicit estimate marker (True) --
+    #: there is no third silent state.
+    estimated: bool = False
     prompt_tokens: Optional[int] = None
     completion_tokens: Optional[int] = None
     total_tokens: Optional[int] = None
@@ -100,6 +128,7 @@ def normalize_usage(
     error: Optional[str] = None,
     ts_start: Optional[float] = None,
     ts_end: Optional[float] = None,
+    context: Optional[UsageContext] = None,
 ) -> UsageRecord:
     """Project a provider response dict into a :class:`UsageRecord`.
 
@@ -122,16 +151,56 @@ def normalize_usage(
     for field, key in _DETAIL_KEYS:
         values[field] = _as_int(details.get(key))
 
+    ctx = context or UsageContext()
     return UsageRecord(
         runner=runner,
         model_id=model_id,
         session_key=session_key,
         outcome=outcome,
+        workflow=ctx.workflow,
+        milestone=ctx.milestone,
+        role=ctx.role,
+        attempt=ctx.attempt,
         ts_start=ts_start,
         ts_end=ts_end,
         error=error,
         **values,
     )
+
+
+def with_estimate(record: UsageRecord, **estimated_counts: Optional[int]) -> UsageRecord:
+    """Return a copy carrying derived counts, marked ``estimated=True``.
+
+    The three states the Ledger must keep apart (instruction 3):
+
+    * **provider-reported** -- integer, ``estimated=False``
+    * **estimated** -- integer or ``None``, ``estimated=True``
+    * **unavailable** -- ``None``, ``estimated=False``
+
+    A provider that omits a count leaves ``None``; this function is used only when a
+    *caller* chooses to derive one (for example from a character heuristic). It marks the
+    record so an estimate can never be mistaken for provider truth, and it will not
+    overwrite a provider-reported value with an estimate.
+    """
+    import dataclasses
+
+    updates = {}
+    for field, value in estimated_counts.items():
+        if field not in _COUNT_FIELDS:
+            raise ValueError(f"unknown usage field: {field!r}")
+        if getattr(record, field) is not None:
+            continue                      # never replace provider truth with a guess
+        updates[field] = value
+    if not updates:
+        return record
+    return dataclasses.replace(record, estimated=True, **updates)
+
+
+#: Fields that carry a token count.
+_COUNT_FIELDS = (
+    "prompt_tokens", "completion_tokens", "total_tokens",
+    "cached_tokens", "cache_write_tokens",
+)
 
 
 #: A sink receives one record per provider response.
@@ -150,3 +219,45 @@ def safe_emit(sink: Optional[UsageSink], record: UsageRecord) -> None:
         sink(record)
     except Exception as exc:  # noqa: BLE001 - deliberately broad, telemetry only
         log.warning("usage sink failed (%s): %s", type(exc).__name__, exc)
+
+
+@dataclass(frozen=True)
+class UsageAggregate:
+    """Token totals across several records.
+
+    A field is ``None`` when **no** record reported it -- never ``0``. Summing cannot
+    invent a measurement, so an aggregate over entirely-unavailable records stays
+    unavailable, and the two counters below let a caller see how much of the total is
+    actually backed by data.
+    """
+
+    records: int = 0
+    unavailable_records: int = 0
+    estimated_records: int = 0
+    prompt_tokens: Optional[int] = None
+    completion_tokens: Optional[int] = None
+    total_tokens: Optional[int] = None
+    cached_tokens: Optional[int] = None
+    cache_write_tokens: Optional[int] = None
+
+
+def aggregate_usage(records: Iterable[UsageRecord]) -> UsageAggregate:
+    """Sum ``records`` without coalescing ``None`` into ``0`` (instruction 3)."""
+    seen = list(records)
+    sums: dict[str, Optional[int]] = {f: None for f in _COUNT_FIELDS}
+    unavailable = 0
+    estimated = 0
+    for rec in seen:
+        if not rec.has_provider_usage:
+            unavailable += 1
+        if rec.estimated:
+            estimated += 1
+        for field in _COUNT_FIELDS:
+            value = getattr(rec, field)
+            if value is None:
+                continue
+            sums[field] = (sums[field] or 0) + value
+    return UsageAggregate(
+        records=len(seen), unavailable_records=unavailable, estimated_records=estimated,
+        **sums,
+    )
