@@ -1,7 +1,21 @@
 # Execution-evidence handoff — what the host can actually observe
 
-**Scope:** source-level findings for a future passive AgentDB integration.
-No AgentDB changes are made here.
+**Scope:** how much of a tool execution the host can observe, and what a consumer
+may safely do with it. Written for the passive AgentDB integration, which remains
+**unbuilt**; §7–§11 record the one consumer that did ship — DeepInfra's
+`failure_index` — and the defects that shaped it. No AgentDB changes are made here.
+
+**Status at a glance:**
+
+| Section | State |
+|---|---|
+| §1–§6 host observability, `files_written`, prose-extracted paths | findings only; no consumer yet |
+| §7 proposal, §8 what shipped (PR #63) | **delivered**, DeepInfra only |
+| §9–§11 review follow-ups | **delivered**; each records a defect reproduced before fixing |
+
+Durable execution evidence (persisting `ExecutionLog`), passive AgentDB observation
+and everything in §3 remain **deferred** — see the end of §11 for the reopening
+conditions.
 
 ---
 
@@ -620,3 +634,23 @@ Suite: **1577 passed, 5 skipped** (was 1572; +5 regressions).
 and `completed_execution_records` are untouched, so context reduction is
 unchanged. Provider message shape, history format and the AgentDB integration
 are unchanged.
+
+---
+
+## 12. Reopening conditions
+
+Everything below is **deferred**. Each lists what would reopen it, so a future
+reader can tell "not yet" from "not wanted".
+
+| Deferred item | Reopened when |
+|---|---|
+| **Durable execution evidence** (`ExecutionLog` persistence) | A consumer must answer "did this fail" for a session it did not observe. Today the log is in-memory and `connect()` rebuilds only messages, so after a restart `failure_index` degrades to the text classifier — accepted, not a defect. Carrying it durably needs a sidecar and a history-format change. |
+| **Passive AgentDB observation** (§3, §6) | The integration is specified and built. `files_written=[]` is still missing evidence and prose-extracted paths are still *mentions*; wiring either changes what the host forwards, which is a consumer decision, not an AgentGate one. |
+| **`failure_index` on Local / Fireworks** | Either runner enables the tool. Both would need the same one-line `_failure_index_source` wiring; neither builds it today. |
+| **Structured evidence for context reduction** | The reduction classifier (`protected_indices`, the checkpoint digest, `failure_flags`) is deliberately left on text, because that path has no `ExecutionLog` in scope at projection time. Reopen only with a consumer that has the records to hand. |
+
+Not in this document's scope, tracked in [`handoff/master-spec-tool-first-memory.md`](../../handoff/master-spec-tool-first-memory.md) and
+[`handoff/continuity-slice-spec.md`](../../handoff/continuity-slice-spec.md): managed-guidance
+activation, missing-handoff recovery, replay reduction, episodic deduplication,
+`recall_session`, automated distillation, and learned search. Each keeps the reopening
+condition recorded there.

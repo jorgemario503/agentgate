@@ -200,11 +200,48 @@ Phase-1 guarantees, enforced by `core/context/*` and its tests:
 - **Tool-call integrity:** tool-call/result relationships remain valid; malformed tool calls cannot
   invoke handlers; oversized sessions recover without replaying completed side effects
   (`core/context/tool_pipeline.py`, `tool_compression.py`, `dir_validation.py`).
-- **Observability + regression:** `core/context/*` plus `tests/` (~357 tests) cover the above.
+- **Observability + regression:** `core/context/*` and the tests that exercise it cover the above.
+- **Execution integrity (M2):** tool arguments are validated against each tool's declared schema
+  *before* dispatch, so a refused call cannot produce a side effect; every execution records its
+  own status and failure kind structurally rather than leaving it to be re-derived from prose
+  (`core/tools/arguments.py`, `core/tools/registry.py`). See below.
 
 Module map: `budget`, `limits`, `estimation`, `projection`, `dedup`, `recall_exclusion`,
-`managed_guidance`, `repo_map`, `tool_pipeline`, `tool_compression`, `artifacts`, `cache_key`.
+`managed_guidance`, `repo_map`, `tool_pipeline`, `tool_compression`, `artifacts`, `cache_key`,
+`dir_evidence`, `dir_validation`, `model_limits_generated`, `orientation`.
 
 **Out of scope / future direction:** the long-term objective — CLM as a fully provider-agnostic,
 shared capability beyond Phase 1 — is **unapproved future architectural direction**, not a
 committed obligation. Revisit via a new specification if pursued.
+
+## Failure lookup uses structured outcomes
+
+`failure_index` tells the model which earlier tool calls failed, so it can check whether an
+approach already failed before retrying. It is built from the transcript, and the question it
+asks — *did this result fail?* — is answered from the execution record, not from reading the
+result text.
+
+The text classifier was the original source of truth and is still the fallback, but on its own it
+gets both directions wrong: a command that exits 0 while quoting an error in its output (a test
+fixture, a log file) reads as a failure, and a real failure whose message names no error keyword
+reads as a success.
+
+**One rule governs where the record may be used.** A tool result may use structured evidence — or
+participate in failure resolution — only if it **pairs with a call in its own assistant batch**.
+A user message closes the batch. Unmatched results fall back to the text classifier, and an
+unmatched error is reported as **unresolved and unattributed**. Resolution requires the same
+operation (tool name plus canonicalised arguments), and a success resolves a failure only when it
+came later.
+
+Consequences worth knowing when reading the code (`core/context/projection.py`):
+
+- a text-only handler supplies no structured outcome, so its result is classified by text — its
+  record is marked as producing none rather than defaulting to success;
+- a call id is unique only within one assistant message, so ambiguity across the transcript
+  declines to the text fallback instead of guessing;
+- absent, ambiguous or unmatched evidence all degrade to exactly the pre-existing behaviour.
+
+This changes no context-reduction decision: `protected_indices`, the checkpoint digest and
+`PreparedArchive.failure_flags` still use the text classifier. DeepInfra is the only runner that
+builds `failure_index`. For the full finding, including the defects that motivated it, see
+[`docs/spec/clm-m2-execution-evidence-handoff.md`](spec/clm-m2-execution-evidence-handoff.md).
