@@ -364,6 +364,32 @@ def experience_size(body: dict) -> int:
 #: conversation text, a process-wide setting, or the operator's reach registry.
 UNKNOWN = "unknown"
 
+#: Default environment label for a locally-run open-model bot. AgentGate is
+#: single-deployment and has no environment configuration of its own, so this
+#: is the honest constant: these bots run on the operator's own host against
+#: their own workspace, not against a staged service. An operator with a real
+#: deployment tier should supply it rather than have it inferred.
+DEFAULT_ENVIRONMENT = "local"
+
+
+def environment_label(configured: str = "") -> str:
+    """The environment for scope metadata.
+
+    Precedence: an explicit runner value, then AGENTGATE_ENV if an operator set
+    one, then :data:`DEFAULT_ENVIRONMENT`. Never ``unknown`` unless the operator
+    explicitly disables naming — a memory scope with no environment at all
+    cannot be filtered on, and AgentGate always knows these bots run locally.
+    """
+    if (configured or "").strip():
+        return configured.strip()
+    try:
+        import os
+
+        env = (os.environ.get("AGENTGATE_ENV") or "").strip()
+    except Exception:
+        env = ""
+    return env or DEFAULT_ENVIRONMENT
+
 
 def resolve_scope_metadata(
     *,
@@ -403,7 +429,7 @@ def resolve_scope_metadata(
         repository_id = UNKNOWN
     return {
         "repository_id": repository_id,
-        "environment": (environment or "").strip() or UNKNOWN,
+        "environment": environment_label(environment),
     }
 
 
@@ -418,3 +444,162 @@ def buffer_for(store: dict, session_id: str) -> "CaptureBuffer":
         buf = CaptureBuffer(session_id=session_id)
         store[session_id] = buf
     return buf
+
+
+# ---------------------------------------------------------------------------
+# Shared runner surface (owner: "no duplicated logic, no new framework")
+#
+# Three small functions. Every runner calls these; none re-implements them.
+# ---------------------------------------------------------------------------
+
+#: Terminal outcomes a turn can end with. Finalization is never an implication
+#: of success (Q-10).
+_OUTCOME_BY_TASK_RESULT = {
+    "task_complete": STATUS_COMPLETED,
+    "task_failed": STATUS_FAILED,
+    "task_cancelled": STATUS_INTERRUPTED,
+}
+
+
+def observe_tool_call(
+    store: dict,
+    session_id: str,
+    *,
+    tool_call_id: str,
+    tool: str,
+    status: str,
+    failure_kind: str = "",
+    executed: bool = True,
+    message_index: Optional[int] = None,
+    artifact_id: str = "",
+    text_bytes: int = 0,
+    outcome: Optional[dict] = None,
+) -> None:
+    """Record one operation. Never raises; never blocks the tool path.
+
+    The single observation entry point for every runner, so a status that one
+    runner reports cannot be dropped by another's private copy.
+    """
+    try:
+        buffer_for(store, session_id).record(Occurrence(
+            tool_call_id=tool_call_id,
+            tool=tool,
+            status=status or "failed",
+            failure_kind=failure_kind or "",
+            executed=bool(executed),
+            message_index=message_index,
+            artifact_id=artifact_id or "",
+            text_bytes=int(text_bytes or 0),
+            outcome=dict(outcome or {}),
+        ))
+    except Exception as e:  # observation must never break a turn
+        print(f"[memory] observation error: {e}")
+
+
+def outcome_for(task_outcome_type: str, default: str = STATUS_COMPLETED) -> str:
+    """Map a host task-outcome label onto the turn vocabulary."""
+    return _OUTCOME_BY_TASK_RESULT.get(task_outcome_type, default)
+
+
+def flush_turn_experience(
+    store: dict,
+    session_id: str,
+    *,
+    turn_num: int,
+    task_outcome_type: str,
+    db: Any,
+    agent_id: str,
+    persist_history: Optional[Any] = None,
+    scope: Optional[dict] = None,
+    default_outcome: str = STATUS_COMPLETED,
+) -> dict:
+    """The one turn-finalization path for every runner.
+
+    Order is mandatory: history first (the asset references archive positions),
+    then the bounded turn record, then the buffer is cleared — **on every path,
+    including when persistence is disabled or refused.**
+
+    ``persist_history`` is the runner's own "save my message archive" callable;
+    passing it keeps the store-specific detail in the runner while the order,
+    the gate and the cleanup stay in one place.
+
+    Returns a small report: ``{"cleared", "persisted", "reason"}``. Never raises.
+    """
+    report = {"cleared": False, "persisted": False, "reason": ""}
+    try:
+        buf = store.get(session_id)
+        if buf is None:
+            report.update(cleared=True, reason="no_buffer")
+            return report
+        if not getattr(buf, "occurrences", None):
+            store.pop(session_id, None)
+            report.update(cleared=True, reason="empty")
+            return report
+
+        history_durable = True
+        if persist_history is not None:
+            try:
+                history_durable = bool(persist_history())
+            except Exception as e:
+                buf.report(f"history flush failed: {e}")
+                history_durable = False
+
+        body = buf.take_turn(
+            turn_num=turn_num, outcome=outcome_for(task_outcome_type, default_outcome)
+        )
+        if not history_durable:
+            report.update(reason="history_not_durable")
+            buf.report(
+                f"turn experience not persisted (turn {turn_num}): history not "
+                "durably saved, so its evidence references would dangle"
+            )
+            return report
+        if db is None or not can_write_durably(db):
+            report.update(reason="write_gate_closed")
+            buf.report(
+                f"turn experience not persisted (turn {turn_num}): agentdb lacks "
+                "atomic replace; append fallback refused"
+            )
+            return report
+
+        scope = scope or {}
+        stored = persist_turn_experience(
+            db, body,
+            session_id=session_id,
+            agent_id=agent_id,
+            repository_id=scope.get("repository_id", UNKNOWN),
+            environment=scope.get("environment", UNKNOWN),
+            buffer=buf,
+        )
+        report["persisted"] = stored is not None
+        report["reason"] = "persisted" if stored is not None else "write_failed"
+        return report
+    except Exception as e:  # never propagate
+        report["reason"] = f"error: {e}"
+        print(f"[memory] turn experience error: {e}")
+        return report
+    finally:
+        # Terminal-path cleanup: no buffer survives its turn, whatever happened
+        # above. Without this, a disabled gate would grow one buffer per session
+        # for the life of the process.
+        store.pop(session_id, None)
+        report["cleared"] = True
+
+
+def flush_session_history(clients: dict, session_id: str) -> bool:
+    """Save a session's message archive; report whether it is durable.
+
+    Shared by every runner: the archive must be on disk before any asset
+    references an index into it. A failure is reported and returns ``False`` —
+    the caller refuses the write rather than pointing at evidence that is not
+    there, and never fails the turn.
+    """
+    client = (clients or {}).get(session_id)
+    if client is None:
+        return False
+    try:
+        client.session_store.save(client.session_id, client.messages)
+        return True
+    except Exception as e:
+        print(f"[memory] history flush failed for {session_id}: {e}")
+        return False

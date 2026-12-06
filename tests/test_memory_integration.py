@@ -23,6 +23,8 @@ from core.memory.observe import (
     Occurrence,
     buffer_for,
     can_write_durably,
+    flush_turn_experience,
+    observe_tool_call,
     experience_key,
     experience_size,
     persist_turn_experience,
@@ -131,7 +133,7 @@ def test_repository_metadata_comes_from_authoritative_context():
     repo = Path(__file__).resolve().parents[1]
     scope = resolve_scope_metadata(workspace_path=str(repo))
     assert scope["repository_id"] == repo.name
-    assert scope["environment"] == "unknown"
+    assert scope["environment"] == "local"  # AgentGate is single-deployment
 
 
 def test_unresolvable_scope_is_unknown_not_guessed():
@@ -141,6 +143,12 @@ def test_unresolvable_scope_is_unknown_not_guessed():
 
 def test_environment_is_used_when_supplied():
     assert resolve_scope_metadata(workspace_path="", environment="staging")["environment"] == "staging"
+
+
+def test_environment_falls_back_to_the_local_default():
+    from core.memory.observe import DEFAULT_ENVIRONMENT
+
+    assert resolve_scope_metadata(workspace_path="")["environment"] == DEFAULT_ENVIRONMENT
 
 
 # --- real temporary store, behind a replace-capable shim -----------------
@@ -279,3 +287,60 @@ def test_historical_replay_is_not_a_live_result():
     live = CaptureBuffer(session_id="s")
     live.record(Occurrence("c", "Bash", "ok", message_index=0))
     assert live.take_turn(turn_num=1)["inferred"] is False
+
+
+# --- buffer cleanup on every terminal path (owner requirement) -----------
+
+class _AppendOnly:
+    """A store whose write has no replace= — the production gate stays closed."""
+    def write(self, key=None, value=None, **kw): pass
+
+
+def _drain(store, db, task_type="task_complete", persist_history=None):
+    return flush_turn_experience(
+        store, "s",
+        turn_num=1, task_outcome_type=task_type, db=db, agent_id="a",
+        persist_history=persist_history,
+    )
+
+
+def test_buffer_cleared_when_persistence_disabled():
+    store: dict = {}
+    observe_tool_call(store, "s", tool_call_id="c1", tool="Bash", status="ok", message_index=1)
+    report = _drain(store, _AppendOnly())
+    assert report["cleared"] is True
+    assert report["persisted"] is False
+    assert report["reason"] == "write_gate_closed"
+    assert "s" not in store, "a closed gate must not leak one buffer per session"
+
+
+@pytest.mark.parametrize("task_type", ["task_complete", "task_failed", "task_cancelled"])
+def test_buffer_cleared_on_every_terminal_outcome(task_type):
+    store: dict = {}
+    observe_tool_call(store, "s", tool_call_id="c1", tool="Bash", status="ok", message_index=1)
+    _drain(store, _AppendOnly(), task_type=task_type)
+    assert "s" not in store
+
+
+def test_buffer_cleared_when_history_flush_fails():
+    store: dict = {}
+    observe_tool_call(store, "s", tool_call_id="c1", tool="Bash", status="ok", message_index=1)
+    report = _drain(store, _AppendOnly(), persist_history=lambda: False)
+    assert report["cleared"] is True and report["reason"] == "history_not_durable"
+    assert "s" not in store
+
+
+def test_buffer_cleared_when_history_flush_raises():
+    def boom() -> bool:
+        raise RuntimeError("disk gone")
+
+    store: dict = {}
+    observe_tool_call(store, "s", tool_call_id="c1", tool="Bash", status="ok", message_index=1)
+    report = _drain(store, _AppendOnly(), persist_history=boom)
+    assert report["cleared"] is True and "s" not in store
+
+
+def test_empty_buffer_is_cleared_without_a_write():
+    store: dict = {}
+    report = _drain(store, _AppendOnly())
+    assert report["reason"] == "no_buffer" and "s" not in store

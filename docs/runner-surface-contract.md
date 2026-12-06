@@ -101,7 +101,8 @@ Note `context` covers what used to be four flat modules; the M1 grouping moved `
 either shape — it gets them transitively.
 
 `memory` was added when passive structured observation (SPEC-007 M02) began recording turn
-experiences from `ToolResult` facts. It is standard-library only — no model call, no inference —
+experiences from `ToolResult` facts. It is imported once per runner at module level and is a
+write-side dependency only. It is standard-library only — no model call, no inference —
 and it is a *write-side* dependency: it never contributes to a provider request. A runner that
 omits it loses observation, not functionality.
 
