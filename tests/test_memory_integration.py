@@ -252,35 +252,102 @@ def test_interrupted_turn_persists_with_its_own_outcome(durable_db):
     assert stored.value["outcome"] == STATUS_INTERRUPTED
 
 
-def test_production_gate_still_closed_on_installed_package(tmp_path):
-    """The real 0.10.0 store must still refuse — the shim must not be mistaken
-    for the shipped contract."""
+class _AppendContractDB:
+    """An AgentDB whose ``write`` has no ``replace`` — the pre-`bbeca8a` contract.
+
+    Deliberately *not* a mock of the store: it is a real ``AgentDB`` with only
+    the one capability difference that matters to the gate, so the "unsupported"
+    branch is exercised by the same code paths as production.
+    """
+
+    def __init__(self, db):
+        self.__dict__["_db"] = db
+        self.assets = db.assets
+
+    def write(self, key=None, value=None, **kw):  # no `replace` parameter
+        return self._db.write(key=key, value=value, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+class _ReplaceContractDB:
+    """The supported contract, as shipped from agentdb `bbeca8a`."""
+
+    def __init__(self, db):
+        self.__dict__["_db"] = db
+        self.assets = db.assets
+
+    @property
+    def write(self):
+        return self._db.write
+
+
+def _scratch_db(tmp_path):
     from agentdb import AgentDB
 
-    (tmp_path / "config").mkdir()
-    (tmp_path / "database").mkdir()
+    (tmp_path / "config").mkdir(exist_ok=True)
+    (tmp_path / "database").mkdir(exist_ok=True)
     (tmp_path / "config" / "memory.yaml").write_text("profile:\n  name: budget_optimized\n")
     (tmp_path / "permissions.yaml").write_text("default_policy: allow\n")
-    db = AgentDB(memory_dir=str(tmp_path), permissions_path=str(tmp_path / "permissions.yaml"))
+    return AgentDB(memory_dir=str(tmp_path), permissions_path=str(tmp_path / "permissions.yaml"))
+
+
+def test_gate_refuses_when_the_contract_is_unsupported(tmp_path):
+    """Pre-`bbeca8a`: no atomic replace. The writer must refuse, not append.
+
+    This is the half that protects the store from duplicate live rows; it must
+    keep holding even after the supported contract ships.
+    """
+    db = _AppendContractDB(_scratch_db(tmp_path))
     assert write_policy(db) == "append"
     assert can_write_durably(db) is False
+
     buf = CaptureBuffer(session_id="s")
     buf.record(Occurrence("c1", "Bash", "ok", message_index=1))
     body = buf.take_turn(turn_num=1)
     assert persist_turn_experience(db, body, session_id="s", agent_id="t", buffer=buf) is None
     assert any("atomic replace" in p for p in buf.problems)
+    # Nothing may have been appended as a fallback.
+    assert db.assets.find(prefix="memory/experience/") == []
+
+
+def test_gate_permits_when_the_contract_is_supported(tmp_path):
+    """From `bbeca8a`: atomic replace exists, so the write is permitted."""
+    db = _ReplaceContractDB(_scratch_db(tmp_path))
+    assert write_policy(db) == "replace"
+    assert can_write_durably(db) is True
+
+    buf = CaptureBuffer(session_id="s")
+    buf.record(Occurrence("c1", "Bash", "ok", message_index=1))
+    body = buf.take_turn(turn_num=1)
+    stored = persist_turn_experience(db, body, session_id="s", agent_id="t", buffer=buf)
+    assert stored is not None
+    assert not [p for p in buf.problems if "atomic replace" in p]
+
+
+def test_gate_matches_whichever_contract_is_actually_installed(tmp_path):
+    """The gate must report the installed package's real capability.
+
+    This test adapts to the environment instead of asserting one answer, so it
+    stays meaningful on both sides of the upgrade.
+    """
+    db = _scratch_db(tmp_path)
+    policy = write_policy(db)
+    assert policy in {"append", "replace"}
+    assert can_write_durably(db) is (policy == "replace")
 
 
 def test_historical_replay_is_not_a_live_result():
     """Replay measurements must stay distinguishable from live observation."""
-    from core.memory.derive import load_archive
+    from tools.archive_derivation import load_archive
     import glob
 
     path = sorted(glob.glob(str(Path(__file__).resolve().parents[1] /
                                  "agent-sessions/*/deepinfra_history/*.json")))[0]
     assert load_archive(path), "fixture archive must be readable"
     # Archive-derived observations are tagged inferred; live ones are not.
-    from core.memory.derive import derive_observations
+    from tools.archive_derivation import derive_observations
 
     first = next(iter(derive_observations(load_archive(path), session_id="s")))
     assert first.inferred is True

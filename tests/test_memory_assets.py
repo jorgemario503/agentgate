@@ -17,13 +17,15 @@ from core.memory import (
     EvidenceRef,
     Observation,
     ParentAsset,
+    slugify,
+)
+from tools.asset_prototypes import (
     build_environment_fact,
     build_failure_recovery,
     build_file_fact,
     build_tool_lesson,
-    slugify,
 )
-from core.memory.derive import classify_result, derive_observations, load_archive
+from tools.archive_derivation import classify_result, derive_observations, load_archive
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ASSESSMENT = REPO_ROOT / "docs" / "spec" / "agentdb-runtime-assessment.md"
@@ -235,3 +237,25 @@ def _conflicts(db) -> int:
         return conn.execute("select count(*) from conflicts").fetchone()[0]
     finally:
         conn.close()
+
+# --- moved from core/memory/assets.py by subtraction S4 -------------------
+# Test-support, not runtime. It reports which optional subsystems a write would
+# touch; production never needs that answer, and keeping it out of the shipped
+# module keeps the runtime surface to the two functions the runners call.
+def probe_neutral_write(db) -> dict:
+    """Report which optional subsystems a write through ``assets`` would touch.
+
+    Used by tests to prove the Q-03 claim on the *installed* package rather than
+    on its source: a store with no embedding provider must report
+    ``embedding_path=False``, and the returned dict lets a reader see exactly
+    what was inspected.
+    """
+    return {
+        "embedding_provider_configured": getattr(db, "_embedding_provider", None) is not None,
+        "embedding_path": getattr(db, "_embedding_store", None) is not None,
+        "semantic_conflict_reachable": (
+            getattr(db, "_embedding_provider", None) is not None
+            and getattr(db, "_embedding_store", None) is not None
+        ),
+        "assets_api_present": hasattr(db, "assets"),
+    }

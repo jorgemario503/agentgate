@@ -36,7 +36,7 @@ from typing import Any, Optional
 EXPERIENCE_PREFIX = "memory/experience/"
 
 #: Producer tag for *live* observation, distinct from the archive-derived tag
-#: used by ``core/memory/derive.py`` (Amendment 1 §A7).
+#: used by ``tools/archive_derivation.py`` (Amendment 1 §A7).
 PRODUCER_LIVE = "agentgate.passive.v2/live"
 
 #: Bounded references per turn (Amendment 2 §B2.1). The archive holds the rest.
