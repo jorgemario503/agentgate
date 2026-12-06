@@ -371,7 +371,18 @@ test-tuning problem.
 fixture — `reproducible` (an occurrence/parent asset can carry it), `deferred` (a builder
 this milestone does not implement: instructions, reflections, inference outcomes), or
 `out-of-scope` (agent claims, architecture notes) — with the counts recorded. The M01 result
-is recorded below as the baseline. M01 remains a valid *failure-extraction* milestone; it
+is recorded below as the baseline.
+
+**M01 baseline classification (recorded, not a pass/fail):**
+
+| Bucket | Count | Fixtures |
+|---|---|---|
+| `reproducible` — a turn/kn<｜place▁holder▁no▁660｜> asset can carry it from a structured outcome | **3** | A4 environment (`timeout` absent), A17 failure-recovery (chained command), A18 env fact |
+| `deferred` — needs a builder this milestone does not implement | **10** | A1, A2, A3 (tool-selection statistics), A5, A6, A7, A8, A15 (harness/mechanism defects), A11, A12 (process/scope judgements) |
+| `out-of-scope` — agent claims or architecture notes | **5** | A9, A10, A13, A14, A16 |
+
+So M01 validates **3 of 18** fixtures end-to-end and explicitly defers 10. Any future claim
+of fixture coverage must quote these three numbers, not a single ratio. M01 remains a valid *failure-extraction* milestone; it
 never validated the whole memory model, and this amendment says so.
 
 ## A9. Milestone changes
