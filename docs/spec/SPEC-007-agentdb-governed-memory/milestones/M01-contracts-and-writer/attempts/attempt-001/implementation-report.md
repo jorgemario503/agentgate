@@ -3,6 +3,9 @@
 **Milestone:** M01 · **Spec:** SPEC-007 v1.0 (approved) · **Attempt:** 001
 **Base commit:** `f050000` · **Implementation commit:** `84731dd`
 **Candidate commit (review target):** `ef3270d`
+**Note on the review target:** `ef3270d` is `84731dd` plus documentation-only
+commits; `9c78963` (this report's final text) is documentation-only on top of it.
+Every code path under review is identical in all three.
 **Authorized decisions applied:** Q-01, Q-02, Q-03, Q-04 (see §Decisions).
 
 ## Summary
@@ -150,5 +153,5 @@ Replaying all 36 readable archives (35 files + one extra Telegram history) throu
 
 ## Handoff
 
-Review candidate **`ef3270d`** (implementation `84731dd`; `ef3270d` adds only this report). This milestone is **not** accepted; it awaits independent
+Review candidate **`ef3270d`** (implementation `84731dd`; `ef3270d` and `9c78963` are documentation-only increments). This milestone is **not** accepted; it awaits independent
 review. No merge, deployment or live-store write was performed.
