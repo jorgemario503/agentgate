@@ -1,6 +1,11 @@
 # AgentDB Runtime & Injection Assessment
 
-**Status:** Evidence report (read-only) · **Date:** 2026-12-05
+> **Reading order.** Part I (§0–§10) is the aggregate assessment and is preserved unchanged for
+> comparison. Part II (§11–§18) adds the deployment timeline, cohort recalculation and
+> execution opportunities; **where the two disagree, Part II states the correction explicitly**
+> (§12.6, §16-R4).
+
+**Status:** Evidence report (read-only) · **Part I:** 2026-12-05 · **Part II (cohorts):** 2026-12-06
 **Purpose:** establish, from real execution evidence, where AgentDB provides value on this
 AgentGate deployment, before the final AgentDB specification is written.
 **Predecessor:** `docs/spec/assessment/agentdb-runtime-assessment.md` (agentdb 0.7.0, Nov 21).
