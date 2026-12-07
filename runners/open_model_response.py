@@ -72,18 +72,21 @@ def completion_error(
     """Return an error before publishing text or dispatching incomplete tool calls."""
     if finish_reason == "length":
         return "The model reached its output limit before completing the reply."
+
+    # Leaked markup is checked whether or not the completion carries tool calls.
+    # A model that writes protocol markup into its prose has lost track of the
+    # protocol, so its structured calls cannot be trusted either: the turn fails
+    # *before* anything is dispatched. Markup quoted in a fence or a span is
+    # content, so it does not block dispatch.
+    if _leaks_tool_protocol(content):
+        return "The model's reply leaked tool-protocol markup and was not posted."
+
     if not has_tool_calls:
-        # These judge the *prose* of a final reply. A completion that carries
-        # structured tool calls is not judged here: tools are dispatched from
-        # `tool_calls` alone, and a model may legitimately quote protocol markup
-        # in the text alongside a real call.
+        # These judge the *prose* of a final reply, so they only apply when the
+        # completion is prose. A structured call is dispatched from `tool_calls`,
+        # and an empty or repetitive text block beside it is not the reply.
         if not isinstance(content, str) or not content.strip():
             return "The model stopped without producing a final reply."
-        if _leaks_tool_protocol(content):
-            # Ordered before the repetition tail: leaked markup is the more
-            # specific diagnosis, and a stray-tag fragment is far too short to be
-            # a loop. Only an *unfenced* leak fails — fenced markup is content.
-            return "The model's reply leaked tool-protocol markup and was not posted."
         if _has_repetitive_reply_tail(content):
             return "The model returned a reply that kept repeating itself."
     return None
@@ -106,7 +109,7 @@ def _leaks_tool_protocol(content: object) -> bool:
     if not isinstance(content, str) or not content:
         return False
     regions = _quoted_regions(content)
-    for pattern in (_opening_tag, _closing_tag):
+    for pattern in _LEAK_PATTERNS:
         for match in pattern.finditer(content):
             if not _inside(match.start(), regions):
                 return True
@@ -139,6 +142,24 @@ _opening_tag = re.compile("<" + _BAR + "dsml" + _BAR, re.IGNORECASE)
 #: Chinese word for programming ("\u7a0b\u5e8f\u8bbe\u8ba1") and a Markdown
 #: table of "tool"/"calls" columns both lack it.
 _closing_tag = re.compile(_SEP + _BAR + r"(?:tool|invoke|parameter)", re.IGNORECASE)
+
+#: The closing *tag* form: ``<|D|/|D|invoke|D|>``, with |D| the reserved bar.
+#:
+#: A second shape reached Slack, and it is not a variant of the one above: it
+#: opens with ``<``, closes with ``>`` and carries no private-use separator and
+#: no ``dsml`` marker. A reply ending in ``Let me implement it.</|D|invoke|D|>``
+#: is a tool call the provider meant to emit structurally and wrote out as text.
+#:
+#: The ``/`` after ``<`` and the reserved bar are both required, which is what
+#: keeps ordinary HTML out: ``<div>``, ``</span>`` and a bare ``</invoke>`` are
+#: text, not protocol markup.
+_closing_invoke_tag = re.compile(
+    "<" + _BAR[0] + "/" + _BAR[0] + r"(?:invoke|parameter|tool_calls)" + _BAR[0] + ">",
+    re.IGNORECASE,
+)
+
+#: Every pattern that marks leaked protocol markup in a reply's own prose.
+_LEAK_PATTERNS = (_opening_tag, _closing_tag, _closing_invoke_tag)
 
 #: Delimiters that open a quotation region, longest first so a triple fence is
 #: matched before the single backtick it contains.
