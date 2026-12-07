@@ -158,8 +158,26 @@ _closing_invoke_tag = re.compile(
     re.IGNORECASE,
 )
 
+#: The ``DSML``-named closing tags: ``</|D|DSML|D| invoke>`` and
+#: ``</|D|DSML|D| parameter>``, with |D| the reserved bar.
+#:
+#: The third shape observed, and the one the earlier patterns could not see.
+#: Here ``DSML`` is the tag name rather than a marker prefix, so a reply ends in
+#: ``Let me implement it.</|D|DSML|D| parameter>`` with no private-use separator
+#: and no ``tool▁calls`` keyword anywhere.
+#:
+#: Deliberately narrow: it requires ``</``, both reserved bars, the exact word
+#: ``DSML`` and the closing ``>``, then one of the two keywords this shape uses.
+#: A sentence that merely mentions DSML, and an HTML-ish ``</DSML invoke>``
+#: without the reserved bars, are ordinary text and stay publishable.
+_dsml_closing_tag = re.compile(
+    "</" + _BAR[0] + "DSML" + _BAR[0]
+    + r"(?:\s+(?:parameter|invoke)\b[^>\n]*)?>",
+    re.IGNORECASE,
+)
+
 #: Every pattern that marks leaked protocol markup in a reply's own prose.
-_LEAK_PATTERNS = (_opening_tag, _closing_tag, _closing_invoke_tag)
+_LEAK_PATTERNS = (_opening_tag, _closing_tag, _closing_invoke_tag, _dsml_closing_tag)
 
 #: Delimiters that open a quotation region, longest first so a triple fence is
 #: matched before the single backtick it contains.

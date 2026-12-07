@@ -109,6 +109,37 @@ _QUOTED_MARKUP_REPLY = (
 )
 
 
+# ---------------------------------------------------------------------------
+# The exact incident fixture
+#
+# Written with explicit Unicode escapes so the sequence is unambiguous: the
+# tag name is the literal uppercase ``DSML`` wrapped in the provider's reserved
+# full-width bar (U+FF5C), and it closes with ``>``. This is a third shape,
+# distinct from both the ``\u2581``-separated begin form and the bare
+# ``</invoke>`` tag: here ``DSML`` is the tag name itself.
+# ---------------------------------------------------------------------------
+
+#: The tail exactly as pasted from the leaked Slack reply. ``\uff5c`` is the
+#: reserved bar; note the space before ``parameter`` and ``invoke``.
+_EXACT_INCIDENT_TAIL = (
+    "Let me implement it.</\uff5cDSML\uff5c parameter>\n</\uff5cDSML\uff5c invoke>"
+)
+
+#: The same tail at the end of an otherwise ordinary reply of finished work.
+_EXACT_INCIDENT_REPLY = (
+    "I traced the failure to the retry helper and rewrote the guard so it only "
+    "retries transient errors.\n\n" + _EXACT_INCIDENT_TAIL
+)
+
+#: The equivalent text quoted as content: fenced, and inline in a backtick span.
+_QUOTED_EXACT_INCIDENT_REPLY = (
+    "Both leaked closing tags were:\n\n"
+    "```text\n" + _EXACT_INCIDENT_TAIL + "\n```\n\n"
+    "Nothing dispatched them, so they reached Slack as text. Inline, the second "
+    "is `</\uff5cDSML\uff5c invoke>`."
+)
+
+
 @pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
 @pytest.mark.parametrize(
     "finish_reason, reply, tool_calls, error, failed_post",
@@ -592,6 +623,68 @@ def test_ordinary_html_tags_are_not_a_leak():
     assert completion_error("stop", prose, has_tool_calls=False) is None
 
 
+# ---------------------------------------------------------------------------
+# The exact incident fixture
+#
+# The signature held out of the earlier rounds: ``</\uff5cDSML\uff5c invoke>``.
+# The tag name is the literal ``DSML`` between reserved bars, so a pattern that
+# looks for the private-use separator or a bare ``/invoke`` misses it entirely.
+# ---------------------------------------------------------------------------
+
+
+def test_exact_incident_fixture_is_reported():
+    """The exact pasted tail fails the turn instead of publishing."""
+    error = completion_error("stop", _EXACT_INCIDENT_REPLY, has_tool_calls=False)
+    assert error and "leaked tool-protocol markup" in error
+
+
+def test_exact_incident_fixture_is_not_an_empty_reply():
+    """It is text, so it must be diagnosed as a leak, not as no reply at all."""
+    leak = completion_error("stop", _EXACT_INCIDENT_REPLY, has_tool_calls=False)
+    empty = completion_error("stop", "", has_tool_calls=False)
+    assert leak and leak != empty
+
+
+def test_exact_incident_fixture_blocks_dispatch_when_tool_calls_populated():
+    """Unquoted leaked markup fails before the accompanying calls are dispatched."""
+    error = completion_error("tool_calls", _EXACT_INCIDENT_REPLY, has_tool_calls=True)
+    assert error and "leaked tool-protocol markup" in error
+
+
+def test_quoted_exact_incident_fixture_is_published():
+    """The equivalent text quoted in a fence or a span is content."""
+    assert completion_error(
+        "stop", _QUOTED_EXACT_INCIDENT_REPLY, has_tool_calls=False,
+    ) is None
+
+
+def test_quoted_exact_incident_fixture_allows_dispatch():
+    """Quoted, it is content, so a structured call beside it still runs."""
+    assert completion_error(
+        "tool_calls", _QUOTED_EXACT_INCIDENT_REPLY, has_tool_calls=True,
+    ) is None
+
+
+def test_quoted_exact_fixture_does_not_excuse_a_real_leak():
+    """Quoting must not open a hole: an unfenced tail still fails the turn."""
+    reply = _QUOTED_EXACT_INCIDENT_REPLY + "\n\n" + _EXACT_INCIDENT_TAIL
+    error = completion_error("stop", reply, has_tool_calls=False)
+    assert error and "leaked tool-protocol markup" in error
+
+
+def test_dsml_named_tags_are_anchored_on_the_reserved_bar():
+    """Only the bar-delimited ``DSML`` tag is markup, not the word itself.
+
+    A sentence that merely mentions DSML, and an HTML-ish tag without the
+    reserved bar, are ordinary text.
+    """
+    prose = (
+        "The provider uses a DSML dialect for tool calls.\n"
+        "A plain </DSML invoke> without the reserved bar is not protocol markup.\n"
+    )
+    assert completion_error("stop", prose, has_tool_calls=False) is None
+
+
 def test_output_limit_still_wins_over_leaked_markup():
     """The existing output-limit diagnosis is checked first and kept."""
     error = completion_error("length", _LEAKED_MARKUP_REPLY, has_tool_calls=False)
@@ -660,9 +753,13 @@ def _write_note(tmp_path):
 
 
 def _leak_free(*texts):
-    """True when none of `texts` carries either token shape's delimiters."""
+    """True when none of `texts` carries any known protocol-markup signature."""
     bar = _DSML_BAR[0]
-    markers = (_DSML_SEP, bar + "/" + bar)
+    markers = (
+        _DSML_SEP,                          # the ▁-separated begin form
+        bar + "/" + bar,                    # a bar-delimited closing tag
+        "</" + bar + "DSML" + bar,          # the exact incident signature
+    )
     return not any(marker in text for text in texts for marker in markers)
 
 
@@ -774,6 +871,80 @@ def test_output_limit_diagnosis_is_unchanged(tmp_path, monkeypatch, backend):
     assert "output limit" in posts[0]
     assert reactions == {"x"}
     assert all(m.get("role") != "assistant" for m in history)
+
+
+# ---------------------------------------------------------------------------
+# The exact incident fixture through the runner and the Slack path
+#
+# The held-out signature, on every backend: one failure notice, the error
+# reaction, no partial reply in Slack or history, and nothing dispatched.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_exact_incident_fixture_posts_one_failure_notice(tmp_path, monkeypatch, backend):
+    """The exact leaked tail reaches the user as one failure notice and nothing else."""
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, backend, [_provider_reply(_EXACT_INCIDENT_REPLY)],
+    )
+
+    assert len(calls) == 1
+    assert len(posts) == 1
+    assert posts[0].startswith("❌ Error:")
+    assert "leaked tool-protocol markup" in posts[0]
+    assert reactions == {"x"}
+    # No partial reply in Slack: neither the finished prose nor the tail.
+    assert "retry helper" not in posts[0]
+    assert _leak_free(*posts)
+    assert "DSML" not in posts[0]
+    # No partial reply in assistant history either.
+    assert all(m.get("role") != "assistant" for m in history)
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_exact_incident_fixture_blocks_dispatch(tmp_path, monkeypatch, backend):
+    """The same completion carrying tool calls dispatches none of them."""
+    _write_note(tmp_path)
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, backend,
+        [_provider_reply(_EXACT_INCIDENT_REPLY, "tool_calls", _READ_CALL)],
+    )
+
+    assert len(calls) == 1
+    assert len(posts) == 1 and posts[0].startswith("❌ Error:")
+    assert reactions == {"x"}
+    # The call never ran.
+    assert not any(m.get("role") == "tool" for m in history)
+    assert all(m.get("role") != "assistant" for m in history)
+    assert _leak_free(*posts)
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_quoted_exact_incident_fixture_is_delivered(tmp_path, monkeypatch, backend):
+    """The equivalent text quoted in a fence is delivered whole and marked done."""
+    calls, posts, reactions, _history = _leak_harness(
+        tmp_path, monkeypatch, backend, [_provider_reply(_QUOTED_EXACT_INCIDENT_REPLY)],
+    )
+
+    assert len(calls) == 1
+    assert "".join(posts) == _QUOTED_EXACT_INCIDENT_REPLY
+    assert reactions == {"white_check_mark"}
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_quoted_exact_incident_fixture_still_dispatches(tmp_path, monkeypatch, backend):
+    """Quoted markup beside a real call is content, so the call runs."""
+    _write_note(tmp_path)
+    calls, _posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, backend,
+        [_provider_reply(_QUOTED_EXACT_INCIDENT_REPLY, "tool_calls", _READ_CALL),
+         _provider_reply("Done.")],
+    )
+
+    assert len(calls) == 2
+    assert any(m.get("role") == "tool" and "hello from the file" in str(m.get("content"))
+               for m in history)
+    assert reactions == {"white_check_mark"}
 
 
 # ---------------------------------------------------------------------------
