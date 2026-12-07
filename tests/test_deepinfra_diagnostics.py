@@ -19,7 +19,7 @@ from runners.deepinfra import (
     DeepInfraAgentClient, JsonFileSessionStore, ResultMessage,
 )
 from runners.deepinfra_diagnostics import (
-    RequestAttempt, describe_attempt, leak_event,
+    RequestAttempt, SendCounter, describe_attempt, leak_event,
 )
 from runners.open_model_response import LEAK_MARKUP_ERROR
 
@@ -416,3 +416,191 @@ async def test_recovery_completion_is_numbered_after_the_original(tmp_path, caps
     assert event["attempt"] >= 2, "a recovered send must never report attempt 1"
     assert event["completion_id"] == "chatcmpl-recovered"
     assert event["tools_present"] is True
+
+
+# ---------------------------------------------------------------------------
+# Attempt count == provider sends observed
+#
+# The attempt number must be the count of sends the provider actually saw. These
+# drive three-send sequences where a candidate is rejected locally (so it is
+# never sent) and assert the event's attempt equals the recorded send count.
+# ---------------------------------------------------------------------------
+
+class _GatedBudget:
+    """A real budget whose measure() rejects the given reduction levels.
+
+    Everything else is the real object, so the gate still runs for real. A
+    rejected level returns a report whose ``permitted`` is False, which is what
+    makes recovery skip that candidate without sending it.
+    """
+
+    def __init__(self, inner, reject_levels):
+        self._inner = inner
+        self._reject = set(reject_levels)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def measure(self, rendered, **kwargs):
+        report = self._inner.measure(rendered, **kwargs)
+        level = kwargs.get("reduction_level")
+        if level is not None and int(level) in self._reject:
+            # Same measurements, but not permitted: the candidate is refused
+            # locally and therefore never reaches the provider. BudgetReport
+            # is frozen, so a rejected copy is returned rather than mutated.
+            import dataclasses
+            from core.context.budget import BudgetOutcome
+            report = dataclasses.replace(report, outcome=BudgetOutcome.REJECTED)
+        return report
+
+
+def _real_budget(monkeypatch):
+    from core.context.budget import ContextBudget
+    return ContextBudget.for_model(
+        "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        provider="deepinfra",
+        reserved_output=4096,
+    )
+
+
+@pytest.mark.asyncio
+async def test_three_sends_all_recoveries_sent(tmp_path, capsys, monkeypatch):
+    """Two rejected sends then a recovery: attempt 3, and three provider sends.
+
+    Sequence: initial request (1) -> context-limit rejection -> recovery send
+    that is also rejected (2) -> stronger recovery send (3) returns the leak.
+    The event must report attempt 3 because that is what the provider saw.
+    """
+    provider = _ScriptedProvider([
+        _ContextLimitError(),
+        _ContextLimitError(),
+        _completion(LEAKED, completion_id="chatcmpl-third"),
+    ])
+    runner = _runner(tmp_path, provider, tools=[_Tool("Bash")])
+    runner._budget = _real_budget(monkeypatch)
+
+    await _drive(runner)
+
+    event = _events(capsys)[0]
+    assert len(provider.requests) == 3, "the scripted provider saw three sends"
+    assert event["attempt"] == len(provider.requests)
+    assert event["route"] == "context_limit_recovery"
+
+
+@pytest.mark.asyncio
+async def test_three_sends_with_a_locally_rejected_candidate(tmp_path, capsys, monkeypatch):
+    """A candidate rejected locally consumes no attempt number.
+
+    Sequence: initial request (1) -> context-limit rejection -> a candidate the
+    budget gate refuses, so it is never sent -> the next candidate is sent (2)
+    and returns the leak. The event must report attempt 2, matching the two
+    sends the provider saw, *not* 3 from counting the loop position.
+    """
+    provider = _ScriptedProvider([
+        _ContextLimitError(),
+        _completion(LEAKED, completion_id="chatcmpl-second-send"),
+    ])
+    runner = _runner(tmp_path, provider, tools=[_Tool("Bash")])
+    # Reject the first stronger level; the next one is permitted and sent.
+    runner._budget = _GatedBudget(_real_budget(monkeypatch), reject_levels={1})
+
+    await _drive(runner)
+
+    event = _events(capsys)[0]
+    assert len(provider.requests) == 2, "only two bodies reached the provider"
+    assert event["attempt"] == len(provider.requests)
+    assert event["attempt"] == 2
+    assert event["route"] == "context_limit_recovery"
+
+
+@pytest.mark.asyncio
+async def test_three_sends_cache_retry_then_recovery(tmp_path, capsys, monkeypatch):
+    """Cache-key retry (2) followed by a context-limit recovery (3).
+
+    Sequence: initial request rejected on its cache key -> resend without it is
+    rejected as too large (2) -> recovery send returns the leak (3). The event
+    must report attempt 3, the number of provider sends.
+    """
+    provider = _ScriptedProvider([
+        _CacheKeyRejected(),
+        _ContextLimitError(),
+        _completion(LEAKED, completion_id="chatcmpl-recovered-after-retry"),
+    ])
+    runner = _runner(tmp_path, provider, tools=[_Tool("Bash")])
+    runner._budget = _real_budget(monkeypatch)
+
+    await _drive(runner)
+
+    event = _events(capsys)[0]
+    assert len(provider.requests) == 3, "the scripted provider saw three sends"
+    assert event["attempt"] == len(provider.requests)
+    assert event["attempt"] == 3
+    assert event["route"] == "context_limit_recovery"
+
+
+# ---------------------------------------------------------------------------
+# Unknown tools metadata is not "no tools"
+# ---------------------------------------------------------------------------
+
+def test_absent_request_body_records_unknown_not_false():
+    """No body to inspect is recorded as unknown, not as an absent tools array."""
+    attempt = describe_attempt(1, None)
+    assert attempt.tools_present is None
+    assert attempt.tool_count is None
+    event = leak_event(
+        attempt=attempt, model_id="m", completion_id="c", finish_reason="stop",
+        tool_call_count=0, session_id="s",
+    )
+    assert event["tools_present"] is None
+    assert event["tool_count"] is None
+    # Serialised as null, which is distinguishable from false in the log line.
+    assert '"tools_present":null' in json.dumps(event, separators=(",", ":"))
+
+
+def test_a_real_request_with_no_tools_records_false():
+    """A body that simply carried no tools is recorded as false, not unknown."""
+    attempt = describe_attempt(1, {"model": "m", "messages": []})
+    assert attempt.tools_present is False
+    assert attempt.tool_count == 0
+
+
+def test_send_counter_only_advances_on_a_send():
+    """The counter is the send count: not calling next() does not advance it."""
+    sends = SendCounter()
+    assert sends.sent == 0
+    first = sends.next({"tools": [{"type": "function"}]})
+    assert first.attempt == 1 and sends.sent == 1
+    # A locally rejected candidate never calls next(), so the count is unchanged.
+    assert sends.sent == 1
+    second = sends.next({"tools": []}, route="cache_key_retry")
+    assert second.attempt == 2 and sends.sent == 2
+    assert second.tools_present is False
+
+
+@pytest.mark.asyncio
+async def test_missing_attempt_record_reports_unknown_tools(tmp_path, capsys):
+    """With no attempt record, the event says unknown rather than "no tools".
+
+    This is the fallback the emit path uses when an attempt description is not
+    available. It used to report ``tools_present: false``, which reads as
+    "the request carried no tools" — a claim the diagnostic cannot support from
+    a missing record.
+    """
+    provider = _ScriptedProvider([_completion(LEAKED)])
+    runner = _runner(tmp_path, provider, tools=[_Tool("Bash")])
+    # Force the fallback by clearing the record after the send but before emit.
+    original = runner._emit_dsml_leak_event
+
+    def _clear_then_emit(data, *, tool_call_count):
+        runner._last_request_attempt = None
+        original(data, tool_call_count=tool_call_count)
+
+    runner._emit_dsml_leak_event = _clear_then_emit
+
+    await _drive(runner)
+
+    event = _events(capsys)[0]
+    assert event["tools_present"] is None
+    assert event["tool_count"] is None
+    assert event["attempt"] == 0
+    assert event["route"] == "unknown"

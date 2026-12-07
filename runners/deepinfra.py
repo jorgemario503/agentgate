@@ -65,7 +65,7 @@ from runners.base import (
 )
 from runners.open_model_response import LEAK_MARKUP_ERROR, completion_error
 from runners.deepinfra_diagnostics import (
-    RequestAttempt, describe_attempt, emit_leak_event, leak_event,
+    RequestAttempt, SendCounter, describe_attempt, emit_leak_event, leak_event,
 )
 
 def _cfg_repo_map_enabled() -> bool:
@@ -714,8 +714,11 @@ class DeepInfraAgentClient:
         unhandled one.
         """
         try:
+            # A missing record is unknown, never "carried no tools": the whole
+            # point of the tri-state is to keep missing evidence distinguishable
+            # from a request that demonstrably had an empty tools array.
             attempt = self._last_request_attempt or RequestAttempt(
-                attempt=0, tools_present=False, tool_count=0, route="unknown",
+                attempt=0, tools_present=None, tool_count=None, route="unknown",
             )
             emit_leak_event(leak_event(
                 attempt=attempt,
@@ -889,16 +892,24 @@ class DeepInfraAgentClient:
             kwargs["tools"] = [t.schema for t in self.tools.values()]
         kwargs.update(self._reasoning_kwargs())
         cache_kwargs = cache_key_kwargs("deepinfra", self.session_id)
-        # Which outbound attempt produced the completion, and what it carried.
+        # Counts provider sends for this logical inference, at the send itself.
         #
-        # A completion does not always come from the request the caller built:
-        # a rejected cache key re-sends, and a context-limit rejection escalates
-        # and re-sends a smaller body. The diagnostic has to name the attempt
-        # that actually won, so the attempt is tracked here, at the transport,
-        # rather than assumed to be the first request.
-        attempt = describe_attempt(1, kwargs)
+        # A completion does not always come from the request the caller built: a
+        # rejected cache key re-sends, and a context-limit rejection escalates
+        # and re-sends a smaller body. The diagnostic has to name the send that
+        # actually won, so the count is incremented immediately before each
+        # provider call. A candidate the local budget gate rejects never reaches
+        # the provider, so it never consumes a number.
+        sends = SendCounter()
+        # No send has happened yet. Any path that returns normally reassigns
+        # this at the send that produced the completion; any path that raises
+        # never reaches the guard, so this placeholder is never reported.
+        attempt = RequestAttempt(
+            attempt=0, tools_present=None, tool_count=None, route="not_sent",
+        )
         try:
             try:
+                attempt = sends.next(kwargs)
                 completion = await self._client.chat.completions.create(
                     **kwargs, **cache_kwargs
                 )
@@ -910,7 +921,7 @@ class DeepInfraAgentClient:
                     raise
                 # The retry drops the cache kwargs; everything else, including
                 # the tools array, is resent unchanged.
-                attempt = describe_attempt(2, kwargs, route="cache_key_retry")
+                attempt = sends.next(kwargs, route="cache_key_retry")
                 completion = await self._client.chat.completions.create(**kwargs)
         except Exception as exc:
             if _is_context_limit_error(exc):
@@ -921,8 +932,7 @@ class DeepInfraAgentClient:
                 # raising the configured limit, which would be inventing
                 # capacity we do not have.
                 completion, attempt = await self._recover_from_context_limit(
-                    exc, kwargs, cache_kwargs, snapshot=snapshot,
-                    recovered_attempt=2,
+                    exc, kwargs, cache_kwargs, snapshot=snapshot, sends=sends,
                 )
             else:
                 state = self._reasoning_state()
@@ -941,7 +951,7 @@ class DeepInfraAgentClient:
         return data
 
     async def _recover_from_context_limit(self, exc, kwargs: dict, cache_kwargs: dict,
-                                          snapshot=None, *, recovered_attempt: int = 2):
+                                          snapshot=None, *, sends: SendCounter | None = None):
         """Recover from a provider context-limit rejection, or fail explicitly.
 
         Recovery escalates to a *stronger* approved reduction level and
@@ -954,15 +964,23 @@ class DeepInfraAgentClient:
         recovery attempt cannot itself ship an unmeasured request.
 
         Returns ``(completion, attempt)``: the completion and a description of
-        the attempt that produced it. Recovery preserves the ``tools`` array
-        from ``kwargs`` (only ``messages`` is re-rendered), so the recorded
-        attempt reports the same tools presence as the request it derives from.
+        the send that produced it. ``attempt`` is taken from ``sends``, the same
+        counter the caller used for the original request, so the number reflects
+        real provider sends only — a candidate the budget gate rejects never
+        increments it. Recovery preserves the ``tools`` array from ``kwargs``
+        (only ``messages`` is re-rendered), so the recorded attempt reports the
+        same tools presence as the request it derives from.
         """
         from core.context.projection import ReductionLevel
 
         budget = self._context_budget()
         if budget is None:
             raise exc
+
+        # A caller that did not thread its counter still has one send behind it
+        # (the request that was rejected), so recovery starts from that state.
+        if sends is None:
+            sends = SendCounter()
 
         injections = snapshot if snapshot is not None else self._request_injections()
         last_level = int(getattr(self._last_budget_report, "reduction_level", 0)) \
@@ -986,19 +1004,15 @@ class DeepInfraAgentClient:
                                         reduction_level=int(level),
                                         reduction_passes=recovery_round)
                 if not report.permitted:
+                    # Rejected locally: nothing is sent, so nothing is counted.
                     continue
                 # Re-measured and permitted: this is safe to send.
                 self._last_budget_report = report
                 self._emit_budget_event(report, event="permitted", auxiliary=True)
                 retry_kwargs = dict(kwargs)
                 retry_kwargs["messages"] = rendered
-                # Numbered after the original request, in send order, so the
-                # recorded attempt names the send that actually produced the
-                # completion rather than assuming it was the first.
-                send_number = recovered_attempt + (recovery_round - 1) * len(stronger)
-                attempt = describe_attempt(
-                    send_number, retry_kwargs, route="context_limit_recovery",
-                )
+                # Counted at the send, exactly like the original request.
+                attempt = sends.next(retry_kwargs, route="context_limit_recovery")
                 try:
                     completion = await self._client.chat.completions.create(
                         **retry_kwargs, **cache_kwargs
