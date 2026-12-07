@@ -45,6 +45,43 @@ _LOOPING_REPLY = "I’ll inspect the file.\n\n" + "\n".join(
 _LONG_REPLY = "\n".join(f"Completed and verified check {i}." for i in range(200))
 _REPEATED_CODE = "Repeated output from the test fixture:\n```text\n" + "Retry scheduled.\n" * 300 + "```"
 
+#: The provider's reserved full-width vertical bar, and the private-use separator
+#: it writes between the parts of a keyword. Built from code points so an editor
+#: or shell round-trip cannot quietly substitute a look-alike.
+_DSML_BAR = "\uff5c\uff5c"
+_DSML_SEP = "\u2581"
+_DSML_OPEN = "<" + _DSML_BAR + "dsml" + _DSML_BAR
+
+
+def _dsml_leaked_tail() -> str:
+    """The fragment that reached Slack: the closing tags with no call before them.
+
+    The provider appended the closing tags of the *next* call to a finished reply
+    without emitting the call. The fragment starts *inside* the token, so no bars
+    precede ``tool``; a pattern anchored on the opening ``dsml`` marker found
+    nothing and the fragment was published verbatim.
+    """
+    return _DSML_SEP + _DSML_BAR + "tool" + _DSML_SEP + "calls" + _DSML_SEP + "begin" + _DSML_BAR
+
+
+#: A plausible reply whose prose is ordinary and whose tail is leaked markup.
+_LEAKED_MARKUP_REPLY = (
+    "I updated the retry helper so it only retries transient errors and gives up "
+    "after three attempts, and the existing tests still pass.\n\n"
+    "Next I'll run the suite and read the failure output.\n"
+    + _dsml_leaked_tail()
+)
+
+#: The same markup, quoted as content in a fenced block and an inline span. This
+#: is what a user gets when they ask for the fragment to be explained.
+_QUOTED_MARKUP_REPLY = (
+    "The leaked fragment was the closing half of the tool call:\n\n"
+    "```text\n" + _dsml_leaked_tail() + "\n```\n\n"
+    "It arrived after the prose, so nothing dispatched it. The full marker only "
+    f"appears with the opening `{_DSML_OPEN}` marker, and the inline form "
+    f"`{_dsml_leaked_tail()}` is quoted here too."
+)
+
 
 @pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
 @pytest.mark.parametrize(
@@ -60,10 +97,13 @@ _REPEATED_CODE = "Repeated output from the test fixture:\n```text\n" + "Retry sc
         ("stop", _LONG_REPLY, None, None, None),
         ("stop", _REPEATED_CODE, None, None, None),
         ("stop", _LONG_REPLY, None, None, 2),
+        ("stop", _LEAKED_MARKUP_REPLY, None, "leaked tool-protocol markup", None),
+        ("stop", _QUOTED_MARKUP_REPLY, None, None, None),
     ],
     ids=[
         "output-limit", "truncated-tool-call", "loop", "empty-final-reply",
         "long-reply", "repeated-code", "unconfirmed-delivery",
+        "leaked-markup", "quoted-markup",
     ],
 )
 def test_slack_delivery_for_open_model_completion(
@@ -131,7 +171,8 @@ def test_slack_delivery_for_open_model_completion(
             assert slack_posts == [reply[:slack.CHUNK]]
         else:
             assert reactions == {"white_check_mark"}
-            assert len(slack_posts) > 1
+            # The reply is delivered whole; a short one is a single chunk.
+            assert slack_posts
             assert "".join(slack_posts) == reply
 
 
@@ -374,6 +415,91 @@ def test_repetition_is_not_checked_when_tools_are_dispatched():
 
 def test_output_limit_wins_over_a_usable_looking_reply():
     assert "output limit" in completion_error("length", "Looks complete.", has_tool_calls=False)
+
+
+# ---------------------------------------------------------------------------
+# Leaked tool-protocol markup
+#
+# A model that means to call a tool but writes the call out as text produces a
+# reply ending in the provider's protocol delimiters. Nothing dispatches it —
+# it is not a ``tool_calls`` entry — so the raw markup reached Slack as the tail
+# of an ordinary-looking reply. That is now a failed turn.
+# ---------------------------------------------------------------------------
+
+
+def test_leaked_markup_is_reported():
+    """The reproduced fragment is a failed turn, not a reply to publish."""
+    error = completion_error("stop", _LEAKED_MARKUP_REPLY, has_tool_calls=False)
+    assert error and "leaked tool-protocol markup" in error
+
+
+def test_leaked_markup_is_not_an_empty_reply():
+    """The tail is text, so it must be diagnosed as a leak, not as no reply.
+
+    Without the check the reply is non-empty and well formed, so it published as
+    a successful answer. That is the incident.
+    """
+    leak = completion_error("stop", _LEAKED_MARKUP_REPLY, has_tool_calls=False)
+    empty = completion_error("stop", "", has_tool_calls=False)
+    assert leak and leak != empty
+
+
+def test_leaked_closing_call_is_reported():
+    """The whole closing half of a call is caught, not only the bare tail."""
+    reply = ("I ran the suite and it passed.\n"
+             + _DSML_SEP + _DSML_BAR + 'invoke name="Bash"' + _DSML_BAR)
+    error = completion_error("stop", reply, has_tool_calls=False)
+    assert error and "leaked tool-protocol markup" in error
+
+
+def test_quoted_tool_protocol_markup_is_published():
+    """Quoting the markup in a fence or a backtick span is content."""
+    assert completion_error("stop", _QUOTED_MARKUP_REPLY, has_tool_calls=False) is None
+
+
+def test_quoted_markup_does_not_excuse_a_real_leak():
+    """Quoting must not open a hole: an unfenced tail still fails the turn."""
+    reply = _QUOTED_MARKUP_REPLY + "\n" + _dsml_leaked_tail()
+    error = completion_error("stop", reply, has_tool_calls=False)
+    assert error and "leaked tool-protocol markup" in error
+
+
+def test_unclosed_fence_does_not_waive_the_leak_check():
+    """An unpaired fence is a literal, not a region that hides everything after it."""
+    reply = "Before.\n```\n" + _LEAKED_MARKUP_REPLY
+    error = completion_error("stop", reply, has_tool_calls=False)
+    assert error and "leaked tool-protocol markup" in error
+
+
+def test_markup_is_not_checked_when_structured_tools_are_dispatched():
+    """Tools come from ``tool_calls``, so a real call is validated on its own terms.
+
+    The prose may even carry the delimiters; what matters is that the provider
+    emitted a structured call, which is dispatched normally.
+    """
+    content = "Running the check.\n" + _dsml_leaked_tail()
+    assert completion_error("tool_calls", content, has_tool_calls=True) is None
+    # The same text with no structured call is the failure this check exists for.
+    assert completion_error("stop", content, has_tool_calls=False)
+
+
+def test_reserved_bars_do_not_trip_on_ordinary_prose():
+    """The check is anchored on the reserved delimiter, so near-misses pass.
+
+    A Markdown table whose columns are "tool" and "calls", and the Chinese word
+    for programming, are both look-alike free text.
+    """
+    prose = (
+        "| tool | calls |\n|---|---|\n| bash | 3 |\n\n"
+        "\u7a0b\u5e8f\u8bbe\u8ba1\u8bed\u8a00\u662f\u975e\u5e38\u901a\u7528\u7684\u3002\n"
+    )
+    assert completion_error("stop", prose, has_tool_calls=False) is None
+
+
+def test_output_limit_still_wins_over_leaked_markup():
+    """The existing output-limit diagnosis is checked first and kept."""
+    error = completion_error("length", _LEAKED_MARKUP_REPLY, has_tool_calls=False)
+    assert error and "output limit" in error
 
 
 # ---------------------------------------------------------------------------

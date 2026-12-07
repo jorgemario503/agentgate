@@ -2,7 +2,8 @@
 
 Every check here runs *before* a runner publishes text or dispatches a tool
 call, so a completion that cannot be trusted never reaches the user and never
-mutates the session.
+mutates the session: the runner yields one terminal error and leaves the
+partial reply out of both the platform and the saved assistant history.
 """
 
 import re
@@ -72,11 +73,128 @@ def completion_error(
     if finish_reason == "length":
         return "The model reached its output limit before completing the reply."
     if not has_tool_calls:
+        # These judge the *prose* of a final reply. A completion that carries
+        # structured tool calls is not judged here: tools are dispatched from
+        # `tool_calls` alone, and a model may legitimately quote protocol markup
+        # in the text alongside a real call.
         if not isinstance(content, str) or not content.strip():
             return "The model stopped without producing a final reply."
+        if _leaks_tool_protocol(content):
+            # Ordered before the repetition tail: leaked markup is the more
+            # specific diagnosis, and a stray-tag fragment is far too short to be
+            # a loop. Only an *unfenced* leak fails — fenced markup is content.
+            return "The model's reply leaked tool-protocol markup and was not posted."
         if _has_repetitive_reply_tail(content):
             return "The model returned a reply that kept repeating itself."
     return None
+
+
+def _leaks_tool_protocol(content: object) -> bool:
+    """True when a completion's own prose carries tool-protocol markup.
+
+    A reply that *quotes* the markup — in a fenced block or a backtick span,
+    which is how a user asks for it to be explained — is content and must be
+    published. What must not be published is a reply whose prose ends in leaked
+    protocol delimiters, the shape a model produces when it writes a tool call
+    out as text.
+
+    The distinction is positional: a marker *inside* a quotation region is
+    quoted, a marker *outside* every region is leaked. Regions are computed once
+    and consulted per match, so a reply that quotes the markup and then leaks it
+    outside the fence is still caught.
+    """
+    if not isinstance(content, str) or not content:
+        return False
+    regions = _quoted_regions(content)
+    for pattern in (_opening_tag, _closing_tag):
+        for match in pattern.finditer(content):
+            if not _inside(match.start(), regions):
+                return True
+    return False
+
+
+#: The provider's reserved full-width vertical bar, U+FF5C.
+_BAR = "\uff5c\uff5c"
+
+#: The provider's private-use separator, U+2581 ("lower one eighth block"),
+#: which stands between the parts of a protocol keyword: ``tool\u2581calls``.
+_SEP = "\u2581"
+
+#: The opening marker: ``<|D|dsml|D|`` where |D| is the reserved bar. The
+#: reserved bars around the word are what keep this from matching prose.
+_opening_tag = re.compile("<" + _BAR + "dsml" + _BAR, re.IGNORECASE)
+
+#: The closing half of a tool call, which is the half that actually leaked.
+#:
+#: In the incident the provider appended the closing tags of the *next* call to
+#: a finished reply without ever emitting the call, so the reply ended in the
+#: bare tail and a whole-token pattern found nothing.
+#:
+#: Read the token from the inside out. Each keyword is introduced by the
+#: separator and then closed by the reserved bars, so a closing fragment *starts*
+#: at the separator and carries no leading bars. Requiring bars first is what
+#: made the first version of this check miss every fragment it was written for.
+#:
+#: The separator-then-bars anchor is also what keeps ordinary prose out: the
+#: Chinese word for programming ("\u7a0b\u5e8f\u8bbe\u8ba1") and a Markdown
+#: table of "tool"/"calls" columns both lack it.
+_closing_tag = re.compile(_SEP + _BAR + r"(?:tool|invoke|parameter)", re.IGNORECASE)
+
+#: Delimiters that open a quotation region, longest first so a triple fence is
+#: matched before the single backtick it contains.
+_RUN_FENCES = ("```", "~~~")
+
+
+def _quoted_regions(text: str) -> list[tuple[int, int]]:
+    """Half-open ``[start, end)`` spans of ``text`` that quote markup as content.
+
+    Two kinds of region count: a fenced block delimited by a matched pair of
+    triple fences, and an inline span delimited by a matched pair of single
+    backticks. An unmatched delimiter is a literal character, not a region
+    opener, so an unclosed fence does not swallow the rest of the reply.
+    """
+    regions: list[tuple[int, int]] = []
+
+    # Fenced blocks first; inline spans are looked for only in the gaps between
+    # them, so a fence's own backticks cannot be mistaken for inline spans.
+    gaps: list[tuple[int, int]] = []
+    cursor = 0
+    open_at: int | None = None
+    open_fence = ""
+    index = 0
+    while index < len(text):
+        fence = next((f for f in _RUN_FENCES if text.startswith(f, index)), None)
+        if fence is None:
+            index += 1
+            continue
+        if open_at is None:
+            gaps.append((cursor, index))
+            open_at, open_fence = index, fence
+        elif fence == open_fence:
+            regions.append((open_at, index + len(fence)))
+            cursor = index + len(fence)
+            open_at = None
+        index += len(fence)
+    if open_at is None:
+        gaps.append((cursor, len(text)))
+
+    for gap_start, gap_end in gaps:
+        opened: int | None = None
+        for index in range(gap_start, gap_end):
+            if text[index] != "`":
+                continue
+            if opened is None:
+                opened = index
+            else:
+                regions.append((opened, index + 1))
+                opened = None
+
+    return regions
+
+
+def _inside(position: int, regions: list[tuple[int, int]]) -> bool:
+    """True when ``position`` falls inside one of the half-open regions."""
+    return any(start <= position < end for start, end in regions)
 
 
 def _units(content: str) -> list[str]:
