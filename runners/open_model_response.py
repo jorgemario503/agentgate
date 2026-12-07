@@ -65,6 +65,14 @@ _MAX_MARKER_SHARE = 0.7
 #: exemption stops applying here — above it the normal rules decide.
 _MAX_MARKER_REPORT_WORDS = 120
 
+#: The message returned when a completion leaks tool-protocol markup.
+#:
+#: Exported so a caller can recognise *this specific* refusal without matching
+#: the string: the DeepInfra diagnostic fires only for this outcome, and a
+#: literal comparison elsewhere would silently stop matching if the wording
+#: ever changed.
+LEAK_MARKUP_ERROR = "The model's reply leaked tool-protocol markup and was not posted."
+
 
 def completion_error(
     finish_reason: str | None, content: object, *, has_tool_calls: bool,
@@ -79,7 +87,7 @@ def completion_error(
     # *before* anything is dispatched. Markup quoted in a fence or a span is
     # content, so it does not block dispatch.
     if _leaks_tool_protocol(content):
-        return "The model's reply leaked tool-protocol markup and was not posted."
+        return LEAK_MARKUP_ERROR
 
     if not has_tool_calls:
         # These judge the *prose* of a final reply, so they only apply when the
