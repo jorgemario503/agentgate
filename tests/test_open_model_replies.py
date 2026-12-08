@@ -131,9 +131,130 @@ _EXACT_INCIDENT_REPLY = (
     "retries transient errors.\n\n" + _EXACT_INCIDENT_TAIL
 )
 
+#: The distinct "let me read/edit" preambles that interrupted each run. In the
+#: real reply each round opened with *different* prose, which is what makes the
+#: flood the only repetitive thing in the completion: the surrounding sentences
+#: are unique, so a window that required the whole reply to be repetitive saw
+#: nothing, and the run of ``<`` lines was never a unit at all.
+_BARE_LT_PREAMBLES = (
+    "Let me write the configuration module now.",
+    "I'll run the suite next.",
+    "Now let me edit the executor.",
+    "Let me read the file again to confirm.",
+    "Next I'll check the spawner.",
+    "Let me patch paths.py before moving on.",
+    "Now I'll append the dataclass.",
+    "Let me rewrite the docstring.",
+    "I'll reload the settings loader.",
+    "Now let me inspect the import block.",
+    "Let me extend the test file.",
+    "I'll update turn.py next.",
+    "Let me verify the executor again.",
+    "Now I'll adjust the error message.",
+    "Let me extract the helper.",
+    "I'll replace the stub.",
+)
+
+#: Literal markup fragments that appeared among the flood. They are *text* the
+#: model wrote into its reply, not a structured call: none of them opens a
+#: reserved-bar token, which is why the leak patterns do not fire on this reply.
+_BARE_LT_MARKUP = (
+    "<tool_call>",
+    "<function=Write>",
+    '<parameter name="content">',
+)
+
+
+def _bare_lt_flood(rounds=26, run=120):
+    """The incident's reply shape, reproduced.
+
+    Useful prose, then sustained runs of lines that are each a single ``<``,
+    interrupted by brief "let me read/edit" preambles that are *different* each
+    time, with occasional literal markup fragments written as text.
+
+    Deliberately not a protocol leak and not a phrase loop:
+
+    * a bare ``<`` is not a reserved delimiter, so the markup guard cannot fire;
+    * the preambles are unique, so no window of the reply is mostly repeated
+      prose — the only repetitive thing is the run itself.
+
+    If either guard can see only one of those shapes, this reply is published.
+    """
+    lines = [
+        "I picked up the new module and checked it against the spec. The import "
+        "boundary is clean and the existing tests pass, so the next step is to "
+        "write it into the execution package.",
+    ]
+    for round_index in range(rounds):
+        lines.append(_BARE_LT_PREAMBLES[round_index % len(_BARE_LT_PREAMBLES)])
+        for position in range(1, run + 1):
+            lines.append("<")
+            if position % 40 == 0:
+                index = (position // 40 + round_index) % len(_BARE_LT_MARKUP)
+                lines.append(_BARE_LT_MARKUP[index])
+    lines.append("Now the module is written, so let me run the suite.")
+    return "\n".join(lines)
+
+
+#: The flood as it arrived: prose, preambles, bare ``<`` lines, literal markup.
+_BARE_LT_FLOOD_REPLY = _bare_lt_flood()
+
+#: The same markup quoted as content, which must stay publishable.
+_QUOTED_BARE_LT_MARKUP_REPLY = (
+    "The reply I saw was a run of bare `<` lines with literal markup in it:\n\n"
+    "```text\n" + _bare_lt_flood(rounds=1, run=8) + "\n```\n\n"
+    "In prose the fragments look like `<tool_call>`, `<function=Write>` and "
+    '`<parameter name="content">`. None of them is the provider\'s structured '
+    "call syntax, which is why the markup guard was silent."
+)
+
+#: A flood quoted correctly inside a valid fence. This is data the user asked
+#: for — a pasted log or the model's own output being shown — so it is content
+#: and the reply is delivered.
+_FENCED_BARE_LT_FLOOD_REPLY = (
+    "Here is the raw output that filled the channel:\n\n"
+    "```text\n" + _bare_lt_flood(rounds=26, run=120) + "\n```\n\n"
+    "That is the shape the guard is meant to catch, quoted as evidence rather "
+    "than emitted as the reply."
+)
+
+#: The bypass shape: a *short, correctly fenced* example, then an unquoted
+#: flood in the prose itself. One valid fence at the top must not excuse the
+#: text below it.
+_SHORT_FENCE_THEN_UNQUOTED_FLOOD = (
+    "The marker looks like this:\n\n"
+    "```text\n<\n<\n<\n```\n\n"
+    "Now here is the reply that followed:\n"
+    + "\n".join(["<"] * 900)
+)
+
+#: A checklist of distinct commands with distinct purposes. Every line is real
+#: content, the lines start with list punctuation, and each mentions inline code.
+_DISTINCT_COMMAND_CHECKLIST = "\n".join([
+    "- `pytest -q` — run the full suite",
+    "- `python scripts/check_criteria_traceability.py` — verify every requirement ID is traced",
+    "- `python scripts/check_schema_drift.py` — compare the shipped schema to the spec",
+    "- `ruff check .` — lint the tree",
+    "- `python -m mypy runners/` — type-check the runner surface",
+    "- `git status --short` — confirm a clean worktree",
+    "- `git log --oneline -5` — check the commits are the intended ones",
+    "- `python -m bots.slack --deepinfra` — start the Slack bot on the runner",
+    "- `curl -s localhost:8080/health` — probe the local health endpoint",
+    "- `docker compose logs -f api` — follow the api container's log",
+])
+
+#: The same checklist where the *framing* prose repeats and only the commands
+#: differ. The commands are the content; the repeated tail is boilerplate.
+_DISTINCT_COMMANDS_REPEATED_PROSE = "\n".join(
+    f"{index}. `make {name}` — then check the output before moving on."
+    for index, name in enumerate([
+        "build", "test", "lint", "typecheck", "docs",
+        "bench", "audit", "package", "clean", "publish",
+    ])
+)
+
 #: The equivalent text quoted as content: fenced, and inline in a backtick span.
-_QUOTED_EXACT_INCIDENT_REPLY = (
-    "Both leaked closing tags were:\n\n"
+_QUOTED_EXACT_INCIDENT_REPLY = (    "Both leaked closing tags were:\n\n"
     "```text\n" + _EXACT_INCIDENT_TAIL + "\n```\n\n"
     "Nothing dispatched them, so they reached Slack as text. Inline, the second "
     "is `</\uff5cDSML\uff5c invoke>`."
@@ -464,8 +585,14 @@ def test_loop_behind_a_heading_is_still_reported(shape):
     assert error and "repeating itself" in error
 
 
-def test_repetition_is_not_checked_when_tools_are_dispatched():
-    """A tool call is validated on its own terms; prose is not the verdict."""
+def test_repetition_is_not_checked_when_a_structured_call_is_dispatched():
+    """A call beside ordinary prose is validated on its own terms.
+
+    Repetition of a *phrase* is a property of a final reply: when the model
+    emits a structured call, the prose beside it is a preamble, not the answer,
+    and an emphasised phrase in it is not a loop. The flood bar below is a
+    different measure; this pins the phrase-loop measure staying out of the way.
+    """
     content = _LOOPING_SHAPES["one sentence, no line breaks"]
     assert completion_error("tool_calls", content, has_tool_calls=True) is None
 
@@ -689,6 +816,221 @@ def test_output_limit_still_wins_over_leaked_markup():
     """The existing output-limit diagnosis is checked first and kept."""
     error = completion_error("length", _LEAKED_MARKUP_REPLY, has_tool_calls=False)
     assert error and "output limit" in error
+
+
+# ---------------------------------------------------------------------------
+# The bare-``<`` flood
+#
+# The deepest failure of this guard: a completion whose prose is a sustained run
+# of lines that are each a single ``<``, interrupted by usable "let me read"
+# preambles and occasional literal markup, and whose tail is *not* a protocol
+# token at all.
+#
+# Two separate holes let it through:
+#
+# * ``_units`` only keeps a unit whose first character is a letter, so 700 lines
+#   of ``<`` are not prose units at all and every repetition measure saw a two
+#   unit reply that could not be a loop.
+# * The markup patterns are anchored on the provider's reserved bar or the
+#   private-use separator, so a bare ``<`` and a literal ``<tool_call>`` inside
+#   ordinary prose are not leaks. Nor should they be: they are text the model
+#   wrote, not a call. The flood has to be caught as a flood.
+# ---------------------------------------------------------------------------
+
+
+def test_bare_lt_flood_is_reported():
+    """Prose, then a sustained run of bare ``<`` lines, is a failed turn."""
+    error = completion_error("stop", _BARE_LT_FLOOD_REPLY, has_tool_calls=False)
+    assert error and "repeating itself" in error
+
+
+def test_bare_lt_flood_is_not_a_leak_and_not_a_reply():
+    """The flood is caught by the repetition guard, not by the markup guard.
+
+    Pinning the mechanism matters: the fixture exists to prove the guard holds
+    when there are no tags to match, so a future change that only special-cases
+    markup would silently reopen this hole.
+    """
+    from runners.open_model_response import _leaks_tool_protocol
+
+    assert not _leaks_tool_protocol(_BARE_LT_FLOOD_REPLY)
+    error = completion_error("stop", _BARE_LT_FLOOD_REPLY, has_tool_calls=False)
+    assert error and "repeating itself" in error
+    assert "leaked tool-protocol markup" not in error
+
+
+def test_bare_lt_flood_is_long_enough_to_have_been_split():
+    """The shape that reached Slack is several chunks, not a one-post reply."""
+    assert len(_BARE_LT_FLOOD_REPLY) > 2 * slack.CHUNK
+    assert _BARE_LT_FLOOD_REPLY.count("\n<\n") > 1000
+
+
+def test_bare_lt_flood_has_no_phrase_loop_of_its_own():
+    """The fixture isolates the failure: none of its *prose* is repetitive.
+
+    The preambles are all distinct, and the reply's ordinary sentences are
+    unique, so a window of the reply's prose is not a flood. The only repetitive
+    thing present is the run of bare ``<`` lines.
+
+    This is the property the previous guard lacked. Its unit splitter dropped
+    punctuation-only lines, so the run contributed no units at all and the reply
+    was left as a short list of unique preambles with a phrase-repetition score
+    of zero — which is why it was published. The assertions below reproduce that
+    view directly: a reply whose prose carries no phrase loop at all.
+    """
+    prose_units = _units(_BARE_LT_FLOOD_REPLY)
+    prose_only = [unit for unit in prose_units if any(ch.isalpha() for ch in unit)]
+    # 29 prose units: the two opening sentences, 26 preambles and the closing
+    # one. Only the two long opening sentences are multi-sentence, so the
+    # count is a couple above the distinct preamble count; nothing here repeats.
+    assert len(prose_only) < 35
+    assert len(set(prose_only)) > 0.6 * len(prose_only)
+    # Distinct preambles, one per round, as in the session this reproduces.
+    preambles = [line for line in _BARE_LT_FLOOD_REPLY.splitlines()
+                 if line.startswith(("Let me", "I'll", "Next", "Now"))]
+    assert len(preambles) >= len(_BARE_LT_PREAMBLES)
+    assert len(set(preambles)) > 1
+
+
+def test_bare_lt_flood_is_reported_without_a_final_tool_marker():
+    """The guard fires on the flood alone, with no tag anywhere in the reply."""
+    plain = "\n".join(["<"] * 700)
+    for reply in (
+        "Intro prose.\n\n" + plain,
+        "Intro prose.\n\n" + plain + "\nLet me write it.",
+        "Let me inspect the client.\n" + plain + "\n<tool_call>",
+        "Reading the client.\n<tool_call>" + "".join("\n<" for _ in range(700)),
+    ):
+        error = completion_error("stop", reply, has_tool_calls=False)
+        assert error and "repeating itself" in error, repr(reply[:40])
+
+
+def test_bare_lt_flood_blocks_a_completion_that_carries_tool_calls():
+    """A flooded completion's structured calls are not dispatched either.
+
+    The model said it would edit and then flooded; a call in the same completion
+    is not trustworthy evidence that it finished the thought.
+    """
+    with_calls = [{"id": "call_1", "type": "function",
+                   "function": {"name": "Read", "arguments": '{"file_path": "note.txt"}'}}]
+    error = completion_error("stop", _BARE_LT_FLOOD_REPLY, has_tool_calls=bool(with_calls))
+    assert error and "repeating itself" in error
+
+
+def test_bare_lt_flood_does_not_fire_on_a_short_run():
+    """A handful of ``<`` lines is formatting, not a flood."""
+    for reply in (
+        "Three list bullets:\n<\n<\n<\n",
+        "\n".join(["<"] * 20),
+        "A table:\n" + "\n".join(["<"] * 40) + "\ndone",
+    ):
+        assert completion_error("stop", reply, has_tool_calls=False) is None, repr(reply[:40])
+
+
+def test_quoted_bare_lt_markup_is_published():
+    """A reply whose flood is quoted in a fence is content, and is delivered.
+
+    The fence excludes the *contents* from the flood measure; it does not waive
+    the check for the reply. This is the half of the pair that must keep
+    working: a model showing the output it was asked about is not flooding.
+    """
+    assert completion_error("stop", _FENCED_BARE_LT_FLOOD_REPLY, has_tool_calls=False) is None
+
+
+def test_distinct_command_checklist_is_published():
+    """A checklist of distinct commands is a report, not a flood, and passes.
+
+    Each line is a different command with a different purpose, which is exactly
+    the shape a "here is what to run" answer takes. It is short, its lines start
+    with list punctuation, and it mentions inline code — three properties the
+    flood measures touch, so it is pinned as a passing regression rather than
+    left to chance.
+    """
+    assert completion_error("stop", _DISTINCT_COMMAND_CHECKLIST, has_tool_calls=False) is None
+
+
+def test_distinct_commands_with_repeated_prose_are_published():
+    """Repeated *framing* prose around distinct commands is still a checklist.
+
+    The trailing "then check the output" is the same on every line; the commands
+    are not. A measure that only counted the repeated prose would withhold a
+    perfectly good answer, so this case sits beside the passing checklist.
+    """
+    assert completion_error(
+        "stop", _DISTINCT_COMMANDS_REPEATED_PROSE, has_tool_calls=False,
+    ) is None
+
+
+def test_short_fenced_example_does_not_excuse_an_unquoted_flood():
+    """The other half: one valid fence must not waive the prose beneath it.
+
+    Regression: the check returned early whenever a fence appeared anywhere in
+    the reply, so a three-line valid example at the top excused nine hundred
+    unquoted ``<`` lines below it. Quoted regions are now excluded from the
+    measurement while the surrounding prose is still judged.
+    """
+    error = completion_error("stop", _SHORT_FENCE_THEN_UNQUOTED_FLOOD, has_tool_calls=False)
+    assert error and "repeating itself" in error
+
+
+def test_unclosed_fence_does_not_waive_the_flood_check():
+    """An unpaired fence is a literal, not a region that hides what follows."""
+    reply = "Before.\n```\n" + "\n".join(["<"] * 900)
+    error = completion_error("stop", reply, has_tool_calls=False)
+    assert error and "repeating itself" in error
+
+
+def test_flood_before_a_valid_fence_is_still_reported():
+    """The fence's position in the reply does not matter."""
+    reply = "\n".join(["<"] * 900) + "\n\n```text\nok\n```\n"
+    error = completion_error("stop", reply, has_tool_calls=False)
+    assert error and "repeating itself" in error
+
+
+def test_fenced_blocks_are_excluded_without_fusing_neighbours():
+    """Text either side of a fence stays separate units, and inline code stays."""
+    from runners.open_model_response import _without_fenced_blocks
+
+    stripped = _without_fenced_blocks("alpha\n```\ncode\n```\nbeta")
+    assert "code" not in stripped
+    assert "alpha" in stripped and "beta" in stripped
+    assert stripped.count("\n") >= 2
+
+
+def test_inline_code_is_preserved_in_the_compared_prose():
+    """Inline code is part of its sentence, so it survives the comparison.
+
+    Regression: inline spans were stripped along with fenced blocks, which left
+    a line like "we pinned `agent_id` because `agent_id` drives it" as the
+    fragment "because" — so repetition was compared between stubs rather than
+    between what the reply actually says.
+    """
+    from runners.open_model_response import _without_fenced_blocks, _units
+
+    prose = "Updated `agent_id` and `session_store`, then `session_store` again."
+    assert _without_fenced_blocks(prose) == prose
+    units = _units(prose)
+    assert units == [prose.casefold()]
+
+
+def test_ordinary_markdown_with_angle_brackets_is_published():
+    """Ordinary Markdown that uses angle brackets is untouched."""
+    prose = (
+        "# Notes\n\n"
+        "- The call was `<tool_call>` and `<function=Read>` in the log.\n"
+        "- Autoclose tags: <br>, <hr>, </div>.\n"
+        "| col | value |\n|---|---|\n| a | 1 |\n\n"
+        "```html\n<div class=\"x\">&lt;not markup&gt;</div>\n```\n\n"
+        "That is all.\n"
+    )
+    assert completion_error("stop", prose, has_tool_calls=False) is None
+
+
+def test_valid_structured_call_with_bare_lt_prose_is_unaffected():
+    """A real call beside ordinary prose still dispatches: the failure is the flood."""
+    assert completion_error(
+        "tool_calls", "Reading the note now.", has_tool_calls=True,
+    ) is None
 
 
 # ---------------------------------------------------------------------------
@@ -945,6 +1287,129 @@ def test_quoted_exact_incident_fixture_still_dispatches(tmp_path, monkeypatch, b
     assert any(m.get("role") == "tool" and "hello from the file" in str(m.get("content"))
                for m in history)
     assert reactions == {"white_check_mark"}
+
+
+# ---------------------------------------------------------------------------
+# The bare-``<`` flood through the runner and the Slack adapter
+#
+# The user-visible outcome is pinned here: one terminal failure notice, the
+# tool work that already completed kept, and the flooded reply absent from both
+# Slack and the saved history.
+# ---------------------------------------------------------------------------
+
+
+def _flood_free_history(history):
+    """Assistant prose saved for the thread, which must never hold the flood."""
+    return [m["content"] for m in history
+            if m.get("role") == "assistant" and isinstance(m.get("content"), str)]
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_bare_lt_flood_posts_one_failure_notice(tmp_path, monkeypatch, backend):
+    """The flood becomes exactly one ❌ notice, and nothing of it is published."""
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, backend, [_provider_reply(_BARE_LT_FLOOD_REPLY)],
+    )
+
+    assert len(calls) == 1
+    assert len(posts) == 1
+    assert posts[0].startswith("❌ Error:")
+    assert "repeating itself" in posts[0]
+    assert reactions == {"x"}
+    # Not the first chunk of the flood, and not its preambles.
+    assert "<" not in posts[0]
+    for preamble in _BARE_LT_PREAMBLES:
+        assert preamble not in posts[0]
+    # Absent from the saved history too.
+    assert _flood_free_history(history) == []
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_bare_lt_flood_keeps_completed_tool_work(tmp_path, monkeypatch, backend):
+    """The tool round that finished before the flood survives the failed turn."""
+    _write_note(tmp_path)
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, backend,
+        [_provider_reply("Reading the note.", "tool_calls", _READ_CALL),
+         _provider_reply(_BARE_LT_FLOOD_REPLY)],
+    )
+
+    assert len(calls) == 2
+    assert len(posts) == 1 and posts[0].startswith("❌ Error:")
+    assert reactions == {"x"}
+    # The completed round is kept: the call and its result.
+    assert any(m.get("role") == "tool" and "hello from the file" in str(m.get("content"))
+               for m in history)
+    assert any(m.get("role") == "assistant" and m.get("tool_calls") for m in history)
+    # The flood is not: the only saved prose is the short preamble from the round
+    # that completed, and nothing from the flooded one.
+    saved = _flood_free_history(history)
+    assert saved == ["Reading the note."]
+    assert all("<" not in text for text in saved)
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_bare_lt_flood_with_tool_calls_dispatches_none(tmp_path, monkeypatch, backend):
+    """A flooded completion that also carries a call runs no part of it."""
+    _write_note(tmp_path)
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, backend,
+        [_provider_reply(_BARE_LT_FLOOD_REPLY, "tool_calls", _READ_CALL)],
+    )
+
+    assert len(calls) == 1
+    assert len(posts) == 1 and posts[0].startswith("❌ Error:")
+    assert reactions == {"x"}
+    assert not any(m.get("role") == "tool" for m in history)
+    assert _flood_free_history(history) == []
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_quoted_bare_lt_markup_is_delivered(tmp_path, monkeypatch, backend):
+    """A reply that *quotes* the markup in a fence is still published whole."""
+    calls, posts, reactions, _history = _leak_harness(
+        tmp_path, monkeypatch, backend, [_provider_reply(_QUOTED_BARE_LT_MARKUP_REPLY)],
+    )
+
+    assert len(calls) == 1
+    assert "".join(posts) == _QUOTED_BARE_LT_MARKUP_REPLY
+    assert reactions == {"white_check_mark"}
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_fenced_flood_is_delivered_whole(tmp_path, monkeypatch, backend):
+    """A flood quoted inside a valid fence is delivered, not withheld.
+
+    The fence excludes its contents from the flood measure. A reply that shows
+    the output as evidence is doing what it was asked to do.
+    """
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, backend, [_provider_reply(_FENCED_BARE_LT_FLOOD_REPLY)],
+    )
+
+    assert len(calls) == 1
+    assert "".join(posts) == _FENCED_BARE_LT_FLOOD_REPLY
+    assert reactions == {"white_check_mark"}
+    # The quoted block is preserved in history, not silently stripped.
+    assert any(m.get("content") == _FENCED_BARE_LT_FLOOD_REPLY
+               for m in history if m.get("role") == "assistant")
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+def test_short_fence_does_not_excuse_an_unquoted_flood(tmp_path, monkeypatch, backend):
+    """A valid short fence must not carry an unquoted flood into Slack."""
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, backend, [_provider_reply(_SHORT_FENCE_THEN_UNQUOTED_FLOOD)],
+    )
+
+    assert len(calls) == 1
+    assert len(posts) == 1
+    assert posts[0].startswith("❌ Error:")
+    assert "repeating itself" in posts[0]
+    assert reactions == {"x"}
+    # Neither the flood nor the example reached Slack.
+    assert "<" not in posts[0]
+    assert _flood_free_history(history) == []
 
 
 # ---------------------------------------------------------------------------
