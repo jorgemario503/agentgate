@@ -44,6 +44,21 @@ _MIN_WINDOW_REPETITION = 0.75
 #: Two occurrences are a coincidence; three is a pattern.
 _MIN_WINDOW_OCCURRENCES = 3
 
+#: Lines that are nothing but shell/markup punctuation, e.g. a lone ``<``.
+#:
+#: A model that loses the protocol emits these by the hundred between real
+#: sentences: the reply reads as a run of bare ``<`` lines interrupted by
+#: "let me edit ..." preambles. Each line is a unit the user sees, so it counts
+#: toward the flood. ``_units`` used to keep only units that start with a
+#: letter, so a 700-line run contributed *nothing* and the reply was measured as
+#: a two-unit stub that could not be a loop.
+_SYMBOL_LINE = re.compile(r"^[^\w]+$")
+
+#: How long a symbol unit is rendered in the returned list. The exact line is
+#: already preserved in the reply; the unit only has to compare equal to its
+#: neighbours, and a bounded length keeps a pathological single line cheap.
+_SYMBOL_UNIT_MAX_CHARS = 16
+
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n")
 
 #: Leading Markdown and list punctuation. A heading such as ``## Auth`` is a
@@ -97,6 +112,25 @@ def completion_error(
             return "The model stopped without producing a final reply."
         if _has_repetitive_reply_tail(content):
             return "The model returned a reply that kept repeating itself."
+        # The bare-``<`` flood is a separate shape from a phrase loop, and it is
+        # the one that reached the user: hundreds of lines of a single character,
+        # with ordinary preambles in between. Judged on the prose outside any
+        # fence, so a quoted example does not excuse it.
+        if _has_dominant_repetition(content):
+            return "The model returned a reply that kept repeating itself."
+        return None
+
+    # A flood that a structured call rode along with is still a flood. The call
+    # is dispatched on its own terms, but the flooded text block would otherwise
+    # be saved into the session beside it and replayed on every later turn, so
+    # it is judged here too.
+    #
+    # The narrower phrase-loop checks deliberately do *not* run here: a preamble
+    # beside a real call is not the reply, and an emphasised phrase in it is not
+    # a loop. What is not a matter of emphasis is a run of one non-word token
+    # hundreds of lines long, and that is what this checks.
+    if isinstance(content, str) and _has_dominant_repetition(content):
+        return "The model returned a reply that kept repeating itself."
     return None
 
 
@@ -244,6 +278,33 @@ def _inside(position: int, regions: list[tuple[int, int]]) -> bool:
     return any(start <= position < end for start, end in regions)
 
 
+def _without_quoted_regions(text: str) -> str:
+    """``text`` with every quoted or fenced span replaced by a blank line.
+
+    Used to judge the prose a reply publishes *around* its quotations. A fenced
+    block is data the user asked for and must not count toward a flood measure;
+    the prose outside it is still the reply, and still has to be checked.
+
+    Each removed span collapses to a single newline rather than disappearing, so
+    text on either side of a fence cannot fuse into one run: a line before a
+    fence and a line after it stay separate units, exactly as the fence had
+    always separated them.
+    """
+    regions = _quoted_regions(text)
+    if not regions:
+        return text
+    pieces: list[str] = []
+    cursor = 0
+    for start, end in sorted(regions):
+        if start > cursor:
+            pieces.append(text[cursor:start])
+        pieces.append("\n")
+        cursor = end
+    if cursor < len(text):
+        pieces.append(text[cursor:])
+    return "".join(pieces)
+
+
 def _units(content: str) -> list[str]:
     """Split a reply into comparable prose units.
 
@@ -251,12 +312,22 @@ def _units(content: str) -> list[str]:
     stripped before the ``isalpha`` test so that a heading counts as its own
     unit: ``## Auth`` is what separates one verdict from the next, and it must
     not be discarded.
+
+    A line that starts with punctuation but carries words stays out, as it
+    always has: a table row, a rule, a bullet. A line that is *only* punctuation
+    is different. A run of bare ``<`` lines is the flood shape, and dropping it
+    made a 700-line run invisible to every repetition measure. Those lines are
+    kept as a single comparison token so the run itself is what breaks the reply.
     """
     units: list[str] = []
     for raw in _SENTENCE_SPLIT.split(content):
         text = _LEADING_PUNCTUATION.sub("", raw.strip())
         if text and text[0].isalpha() and len(text) <= _MAX_UNIT_CHARS:
             units.append(text.casefold())
+            continue
+        symbol = raw.strip()
+        if symbol and _SYMBOL_LINE.match(symbol):
+            units.append(symbol[:_SYMBOL_UNIT_MAX_CHARS])
     return units
 
 
@@ -339,12 +410,11 @@ def _has_repetitive_reply_tail(content: str) -> bool:
       almost entirely repetition — regardless of how much varied prose precedes
       it, and regardless of the order the phrases come out in.
 
-    Fenced code is excluded entirely: a repeated log block inside a fence is
-    data the user asked for, not a prose loop.
+    Quoted regions are excluded from the measurement, not from the reply: a
+    repeated log block inside a fence is data the user asked for, so it does not
+    count, but the prose around it is still judged. Returning early whenever a
+    fence appeared anywhere let one short valid example excuse a flood below it.
     """
-    if "```" in content or "~~~" in content:
-        return False
-
     # A reply shorter than this cannot be a *sustained* loop: below it the model
     # has not produced enough text for repetition to mean it is stuck. Length is
     # measured in words, never in lines — a model looping on one unbroken
@@ -352,12 +422,16 @@ def _has_repetitive_reply_tail(content: str) -> bool:
     if len(content.split()) < _MIN_LOOP_WORDS:
         return False
 
-    if _is_compact_marker_report(content):
+    unquoted = _without_quoted_regions(content)
+    if len(unquoted.split()) < _MIN_LOOP_WORDS:
+        return False
+
+    if _is_compact_marker_report(unquoted):
         # A short checklist or status table that repeats a marker ("ok." x12)
         # restates a compact fact; it is a report, not a model looping.
         return False
 
-    units = _units(content)
+    units = _units(unquoted)
     if len(units) < _MIN_CONTIGUOUS_REPEATS:
         return False
 
@@ -376,3 +450,83 @@ def _has_repetitive_reply_tail(content: str) -> bool:
     # block that is long enough to be a flood inside a longer reply.
     run = _longest_contiguous_run(units)
     return run >= _MIN_CONTIGUOUS_REPEATS and run / len(units) >= _MIN_LOOP_UNIT_SHARE
+
+
+#: How long a single run of identical units must be before it is a flood in its
+#: own right, independent of how much of the reply it is.
+#:
+#: ``_MIN_CONTIGUOUS_REPEATS`` (6) is the bar for "repeated emphasis"; it is far
+#: too low for a flood, because seven identical lines inside a long report are
+#: still a report. This is the bar for the other shape entirely: a stretch of the
+#: reply that is one token, over and over, for long enough that no user could be
+#: reading it as prose.
+_DOMINANT_RUN_UNITS = 20
+
+#: A run of this many *words* of a single non-prose token is a flood with no
+#: further argument. Bare ``<`` lines are one word each, so a several-hundred
+#: line run lands far above this however the units are counted.
+_DOMINANT_RUN_WORDS = 100
+
+
+def _has_dominant_repetition(content: str) -> bool:
+    """Detect a flood by the size of its longest run, not its share of the reply.
+
+    This is the check that holds when the reply is mostly *preamble* sentences:
+    "Let me write the module", then 120 bare ``<`` lines, then "Now let me
+    edit", and so on. A share-of-the-whole-reply measure cannot see that: the
+    preambles are real sentences, so the run is a small fraction of the units
+    even when it is hundreds of lines of a single character.
+
+    Two independent bars, either of which is sufficient:
+
+    * a run of ``_DOMINANT_RUN_UNITS`` identical units in a row, or
+    * a run whose units are a single token repeated for ``_DOMINANT_RUN_WORDS``
+      words — the bare ``<`` shape, where every unit is one word.
+
+    Quoted regions are excluded from the measurement, not from the reply. A
+    repeated log block inside a fence is data the user asked for, so it must not
+    count toward a flood; but the prose *outside* the fence is still judged. The
+    previous version returned early whenever a fence appeared anywhere, so a
+    short valid example at the top of a reply waived the check for everything
+    after it — one fenced line excused a thousand bare ``<`` lines below.
+
+    It is applied to a completion that carries tool calls as well, because the
+    flooded text is saved beside the call.
+    """
+    if len(content.split()) < _MIN_LOOP_WORDS:
+        return False
+
+    unquoted = _without_quoted_regions(content)
+    if len(unquoted.split()) < _MIN_LOOP_WORDS:
+        return False
+
+    units = _units(unquoted)
+    if len(units) < _DOMINANT_RUN_UNITS:
+        return False
+
+    run_length = _longest_contiguous_run(units)
+    if run_length < _DOMINANT_RUN_UNITS:
+        return False
+
+    # A long run is only a flood when the thing being repeated is not prose.
+    # A model looping on a full sentence already fails the phrase-loop check
+    # above; here the target is the other shape entirely — a single non-word
+    # token, like a bare ``<``, emitted by the hundred into a reply whose
+    # remaining sentences are perfectly ordinary.
+    run_token = _longest_run_token(units)
+    if not _SYMBOL_LINE.match(run_token):
+        return False
+    return run_length * len(run_token.split()) >= _DOMINANT_RUN_WORDS
+
+
+def _longest_run_token(units: list[str]) -> str:
+    """The unit value of the longest run of neighbouring identical units."""
+    longest_token, longest, current, current_token = "", 0, 1, units[0] if units else ""
+    for index in range(1, len(units)):
+        if units[index] == units[index - 1]:
+            current += 1
+        else:
+            current, current_token = 1, units[index]
+        if current > longest:
+            longest, longest_token = current, current_token
+    return longest_token or (units[0] if units else "")
