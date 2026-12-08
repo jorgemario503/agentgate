@@ -228,6 +228,31 @@ _SHORT_FENCE_THEN_UNQUOTED_FLOOD = (
     + "\n".join(["<"] * 900)
 )
 
+#: A checklist of distinct commands with distinct purposes. Every line is real
+#: content, the lines start with list punctuation, and each mentions inline code.
+_DISTINCT_COMMAND_CHECKLIST = "\n".join([
+    "- `pytest -q` — run the full suite",
+    "- `python scripts/check_criteria_traceability.py` — verify every requirement ID is traced",
+    "- `python scripts/check_schema_drift.py` — compare the shipped schema to the spec",
+    "- `ruff check .` — lint the tree",
+    "- `python -m mypy runners/` — type-check the runner surface",
+    "- `git status --short` — confirm a clean worktree",
+    "- `git log --oneline -5` — check the commits are the intended ones",
+    "- `python -m bots.slack --deepinfra` — start the Slack bot on the runner",
+    "- `curl -s localhost:8080/health` — probe the local health endpoint",
+    "- `docker compose logs -f api` — follow the api container's log",
+])
+
+#: The same checklist where the *framing* prose repeats and only the commands
+#: differ. The commands are the content; the repeated tail is boilerplate.
+_DISTINCT_COMMANDS_REPEATED_PROSE = "\n".join(
+    f"{index}. `make {name}` — then check the output before moving on."
+    for index, name in enumerate([
+        "build", "test", "lint", "typecheck", "docs",
+        "bench", "audit", "package", "clean", "publish",
+    ])
+)
+
 #: The equivalent text quoted as content: fenced, and inline in a backtick span.
 _QUOTED_EXACT_INCIDENT_REPLY = (    "Both leaked closing tags were:\n\n"
     "```text\n" + _EXACT_INCIDENT_TAIL + "\n```\n\n"
@@ -912,6 +937,30 @@ def test_quoted_bare_lt_markup_is_published():
     assert completion_error("stop", _FENCED_BARE_LT_FLOOD_REPLY, has_tool_calls=False) is None
 
 
+def test_distinct_command_checklist_is_published():
+    """A checklist of distinct commands is a report, not a flood, and passes.
+
+    Each line is a different command with a different purpose, which is exactly
+    the shape a "here is what to run" answer takes. It is short, its lines start
+    with list punctuation, and it mentions inline code — three properties the
+    flood measures touch, so it is pinned as a passing regression rather than
+    left to chance.
+    """
+    assert completion_error("stop", _DISTINCT_COMMAND_CHECKLIST, has_tool_calls=False) is None
+
+
+def test_distinct_commands_with_repeated_prose_are_published():
+    """Repeated *framing* prose around distinct commands is still a checklist.
+
+    The trailing "then check the output" is the same on every line; the commands
+    are not. A measure that only counted the repeated prose would withhold a
+    perfectly good answer, so this case sits beside the passing checklist.
+    """
+    assert completion_error(
+        "stop", _DISTINCT_COMMANDS_REPEATED_PROSE, has_tool_calls=False,
+    ) is None
+
+
 def test_short_fenced_example_does_not_excuse_an_unquoted_flood():
     """The other half: one valid fence must not waive the prose beneath it.
 
@@ -938,14 +987,30 @@ def test_flood_before_a_valid_fence_is_still_reported():
     assert error and "repeating itself" in error
 
 
-def test_quoted_regions_are_excluded_without_fusing_neighbours():
-    """Text either side of a fence stays separate units, as the fence separated it."""
-    from runners.open_model_response import _without_quoted_regions
+def test_fenced_blocks_are_excluded_without_fusing_neighbours():
+    """Text either side of a fence stays separate units, and inline code stays."""
+    from runners.open_model_response import _without_fenced_blocks
 
-    stripped = _without_quoted_regions("alpha\n```\ncode\n```\nbeta")
+    stripped = _without_fenced_blocks("alpha\n```\ncode\n```\nbeta")
     assert "code" not in stripped
     assert "alpha" in stripped and "beta" in stripped
     assert stripped.count("\n") >= 2
+
+
+def test_inline_code_is_preserved_in_the_compared_prose():
+    """Inline code is part of its sentence, so it survives the comparison.
+
+    Regression: inline spans were stripped along with fenced blocks, which left
+    a line like "we pinned `agent_id` because `agent_id` drives it" as the
+    fragment "because" — so repetition was compared between stubs rather than
+    between what the reply actually says.
+    """
+    from runners.open_model_response import _without_fenced_blocks, _units
+
+    prose = "Updated `agent_id` and `session_store`, then `session_store` again."
+    assert _without_fenced_blocks(prose) == prose
+    units = _units(prose)
+    assert units == [prose.casefold()]
 
 
 def test_ordinary_markdown_with_angle_brackets_is_published():

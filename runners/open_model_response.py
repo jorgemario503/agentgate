@@ -273,26 +273,62 @@ def _quoted_regions(text: str) -> list[tuple[int, int]]:
     return regions
 
 
+def _fenced_regions(text: str) -> list[tuple[int, int]]:
+    """Half-open ``[start, end)`` spans of ``text`` inside matched code fences.
+
+    The fenced half of :func:`_quoted_regions`, on its own. Only *fenced* blocks
+    are returned: an inline span is code the sentence is built around, not a
+    block the sentence is set aside from, so it stays part of the prose that
+    repetition is judged on. Stripping inline spans left the comparison reading
+    ``"and"``, ``"and"``, ``"."`` in place of the identifiers they had wrapped.
+
+    As in :func:`_quoted_regions`, an unmatched fence delimiter is a literal
+    character and opens nothing.
+    """
+    regions: list[tuple[int, int]] = []
+    open_at: int | None = None
+    open_fence = ""
+    index = 0
+    while index < len(text):
+        fence = next((f for f in _RUN_FENCES if text.startswith(f, index)), None)
+        if fence is None:
+            index += 1
+            continue
+        if open_at is None:
+            open_at, open_fence = index, fence
+        elif fence == open_fence:
+            regions.append((open_at, index + len(fence)))
+            open_at = None
+        index += len(fence)
+    return regions
+
+
 def _inside(position: int, regions: list[tuple[int, int]]) -> bool:
     """True when ``position`` falls inside one of the half-open regions."""
     return any(start <= position < end for start, end in regions)
 
 
-def _without_quoted_regions(text: str) -> str:
-    """``text`` with every quoted or fenced span replaced by a blank line.
+def _without_fenced_blocks(text: str) -> str:
+    """``text`` with every fenced code block replaced by a blank line.
 
-    Used to judge the prose a reply publishes *around* its quotations. A fenced
+    Used to judge the prose a reply publishes *around* its code blocks. A fenced
     block is data the user asked for and must not count toward a flood measure;
     the prose outside it is still the reply, and still has to be checked.
 
-    Each removed span collapses to a single newline rather than disappearing, so
+    Inline code is deliberately **kept**. A sentence like "we pinned
+    ``agent_id`` because ``agent_id`` drives it" is prose that mentions an
+    identifier, not a code block set apart from the sentence; blanking its spans
+    was what turned such a line into the fragment ``"because"``, so repetition
+    was compared between stubs rather than between sentences.
+
+    Each removed block collapses to a single newline rather than disappearing, so
     text on either side of a fence cannot fuse into one run: a line before a
     fence and a line after it stay separate units, exactly as the fence had
     always separated them.
     """
-    regions = _quoted_regions(text)
+    regions = _fenced_regions(text)
     if not regions:
-        return text
+        return _collapse_inline_newlines(text)
     pieces: list[str] = []
     cursor = 0
     for start, end in sorted(regions):
@@ -302,7 +338,29 @@ def _without_quoted_regions(text: str) -> str:
         cursor = end
     if cursor < len(text):
         pieces.append(text[cursor:])
-    return "".join(pieces)
+    return _collapse_inline_newlines("".join(pieces))
+
+
+def _collapse_inline_newlines(text: str) -> str:
+    """Replace newlines that fall *inside* an inline code span with spaces.
+
+    An inline span is part of its sentence, so a newline inside one must not
+    split that sentence into two units. A span that wraps across a line is still
+    one thought, not a line ending. Fenced blocks have already been removed by
+    the time this runs, so only spans in what remains are rewritten.
+    """
+    spans = _quoted_regions(text)
+    if not spans:
+        return text
+    fence_spans = set(_fenced_regions(text))
+    chars = list(text)
+    for start, end in spans:
+        if (start, end) in fence_spans:
+            continue
+        for index in range(start, end):
+            if chars[index] in "\r\n":
+                chars[index] = " "
+    return "".join(chars)
 
 
 def _units(content: str) -> list[str]:
@@ -410,10 +468,13 @@ def _has_repetitive_reply_tail(content: str) -> bool:
       almost entirely repetition — regardless of how much varied prose precedes
       it, and regardless of the order the phrases come out in.
 
-    Quoted regions are excluded from the measurement, not from the reply: a
+    Fenced blocks are excluded from the measurement, not from the reply: a
     repeated log block inside a fence is data the user asked for, so it does not
     count, but the prose around it is still judged. Returning early whenever a
     fence appeared anywhere let one short valid example excuse a flood below it.
+
+    Inline code stays in the prose. It is part of the sentence, not a block set
+    aside from it, and blanking it reduced sentences to fragments.
     """
     # A reply shorter than this cannot be a *sustained* loop: below it the model
     # has not produced enough text for repetition to mean it is stuck. Length is
@@ -422,16 +483,16 @@ def _has_repetitive_reply_tail(content: str) -> bool:
     if len(content.split()) < _MIN_LOOP_WORDS:
         return False
 
-    unquoted = _without_quoted_regions(content)
-    if len(unquoted.split()) < _MIN_LOOP_WORDS:
+    prose = _without_fenced_blocks(content)
+    if len(prose.split()) < _MIN_LOOP_WORDS:
         return False
 
-    if _is_compact_marker_report(unquoted):
+    if _is_compact_marker_report(prose):
         # A short checklist or status table that repeats a marker ("ok." x12)
         # restates a compact fact; it is a report, not a model looping.
         return False
 
-    units = _units(unquoted)
+    units = _units(prose)
     if len(units) < _MIN_CONTIGUOUS_REPEATS:
         return False
 
@@ -483,7 +544,7 @@ def _has_dominant_repetition(content: str) -> bool:
     * a run whose units are a single token repeated for ``_DOMINANT_RUN_WORDS``
       words — the bare ``<`` shape, where every unit is one word.
 
-    Quoted regions are excluded from the measurement, not from the reply. A
+    Fenced blocks are excluded from the measurement, not from the reply. A
     repeated log block inside a fence is data the user asked for, so it must not
     count toward a flood; but the prose *outside* the fence is still judged. The
     previous version returned early whenever a fence appeared anywhere, so a
@@ -496,11 +557,11 @@ def _has_dominant_repetition(content: str) -> bool:
     if len(content.split()) < _MIN_LOOP_WORDS:
         return False
 
-    unquoted = _without_quoted_regions(content)
-    if len(unquoted.split()) < _MIN_LOOP_WORDS:
+    prose = _without_fenced_blocks(content)
+    if len(prose.split()) < _MIN_LOOP_WORDS:
         return False
 
-    units = _units(unquoted)
+    units = _units(prose)
     if len(units) < _DOMINANT_RUN_UNITS:
         return False
 
