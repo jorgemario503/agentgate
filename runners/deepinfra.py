@@ -1868,7 +1868,9 @@ class DeepInfraRunner:
 
     def init_agentdb(self, db, platform: PlatformConfig) -> None:
         import core.config as _cfg
-        if not _cfg.AGENTDB_ENABLED:
+        storage = getattr(platform, "storage", None)
+        enabled = storage.agentdb_enabled if storage is not None else _cfg.AGENTDB_ENABLED
+        if not enabled:
             return
         try:
             from agentdb.adapters.middleware import AgentDBMiddleware
@@ -2006,6 +2008,8 @@ class DeepInfraRunner:
             # Warm: this turn is a later turn inside an open session.
             return self._clients[thread_id], SessionState.SESSION_WARM
         store = platform.session_store
+        storage = getattr(platform, "storage", None)
+        artifact_dir = storage.artifact_dir if storage is not None else None
         history_store = JsonFileSessionStore.for_runner(store.base, self.name)
         state = classify_session(
             platform.session_store.get_session_meta(thread_id),
@@ -2052,6 +2056,7 @@ class DeepInfraRunner:
             from core.context.tool_pipeline import ToolResultPipeline
             _tool_pipeline = ToolResultPipeline(
                 store.base, session_id=thread_id, workspace_id=workspace_path,
+                artifact_dir=artifact_dir,
             )
         _index_holder: dict[str, Any] = {}
 
@@ -2122,7 +2127,9 @@ class DeepInfraRunner:
         from core.context.artifacts import ArtifactStore
         _artifact_root = _cfg.TOOL_ARTIFACT_DIR.strip()
         client._artifact_store = ArtifactStore(
-            Path(_artifact_root) if _artifact_root else Path(store.base) / "_artifacts"
+            artifact_dir if artifact_dir is not None else (
+                Path(_artifact_root) if _artifact_root else Path(store.base) / "_artifacts"
+            )
         )
         # Resolve the failure-index handler against the live client, so it reads
         # the archive as it stands at call time rather than a stale snapshot.

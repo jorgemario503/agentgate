@@ -20,7 +20,7 @@ internal and free to churn.
 
 ## 2. The supported surface
 
-Four names. Everything else in `runners/` is internal.
+The API below is supported. Other runner internals may change.
 
 ### 2.1 `Runner` — the protocol
 
@@ -74,6 +74,16 @@ A policy **cannot** re-enable something a deny rule blocked; step 1 precedes ste
 and a test pins it. A policy that raises is treated as deny — fail closed, never widen.
 
 `None` (the default) leaves the ladder exactly as it was, so a solo developer sees no change.
+
+---
+
+### 2.5 Per-agent storage
+
+Construct `runners.base.RunnerStorageConfig(artifact_dir, agentdb_enabled, agentdb_dir=None)` and pass it as `PlatformConfig(storage=...)`. When memory is enabled, supply an absolute `agentdb_dir`. The artifact directory is always absolute. The caller continues to supply `PlatformConfig.session_store`.
+
+Call `runners.base.initialize_runner_storage(runner, platform)` once on each fresh runner before its first turn. The helper uses the configured memory directory and the operator's AgentDB permissions file. Missing AgentDB dependencies or invalid configuration fail at initialization. Pass the same platform to `run_prompt` so tool artifacts use its directory. DeepInfra's raw artifact archive and all three open-model runners' compression pipelines use the explicit artifact directory when applicable.
+
+Callers that omit `storage` and use the existing bot initialization path keep process settings. The explicit API is available from `agentgaterunner` 0.3.2.
 
 ---
 

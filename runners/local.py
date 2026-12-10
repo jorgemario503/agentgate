@@ -1135,7 +1135,9 @@ class LocalRunner:
 
     def init_agentdb(self, db, platform: PlatformConfig) -> None:
         import core.config as _cfg
-        if not _cfg.AGENTDB_ENABLED:
+        storage = getattr(platform, "storage", None)
+        enabled = storage.agentdb_enabled if storage is not None else _cfg.AGENTDB_ENABLED
+        if not enabled:
             return
         try:
             from agentdb.adapters.middleware import AgentDBMiddleware
@@ -1232,6 +1234,8 @@ class LocalRunner:
             )
 
         store = platform.session_store
+        storage = getattr(platform, "storage", None)
+        artifact_dir = storage.artifact_dir if storage is not None else None
         history_store = JsonFileSessionStore.for_runner(store.base, self.name)
         state = classify_session(
             platform.session_store.get_session_meta(thread_id),
@@ -1275,6 +1279,7 @@ class LocalRunner:
             from core.context.tool_pipeline import ToolResultPipeline
             _tool_pipeline = ToolResultPipeline(
                 store.base, session_id=thread_id, workspace_id=workspace_path,
+                artifact_dir=artifact_dir,
             )
         client = LocalAgentClient(
             capture_store=self._capture,

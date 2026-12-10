@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -27,6 +28,29 @@ if TYPE_CHECKING:
 
 class TaskInterrupted(RuntimeError):
     """Raised when a turn was cancelled via cancel() rather than failing."""
+
+
+@dataclass(frozen=True)
+class RunnerStorageConfig:
+    """Absolute, per-agent defaults for an explicitly configured runner."""
+
+    artifact_dir: Path
+    agentdb_enabled: bool
+    agentdb_dir: Path | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.agentdb_enabled) is not bool:
+            raise ValueError("agentdb_enabled must be a boolean")
+        if self.agentdb_enabled != (self.agentdb_dir is not None):
+            raise ValueError("agentdb_dir is required when memory is enabled and absent otherwise")
+        for attr in ("artifact_dir", "agentdb_dir"):
+            value = getattr(self, attr)
+            if value is None and attr == "agentdb_dir":
+                continue
+            path = Path(value)
+            if not path.is_absolute() or ".." in path.parts or chr(0) in str(path):
+                raise ValueError(f"{attr} must be an absolute directory without traversal")
+            object.__setattr__(self, attr, path)
 
 
 @dataclass(frozen=True)
@@ -45,6 +69,18 @@ class PlatformConfig:
     agent_id: str = "agent"
     allowed_user_ids: frozenset[str] = field(default_factory=frozenset)
     admin_user_ids: frozenset[str] = field(default_factory=frozenset)
+    storage: RunnerStorageConfig | None = None
+
+
+def initialize_runner_storage(runner: Runner, platform: PlatformConfig) -> None:
+    """Initialize a fresh runner with the explicit storage policy before its first turn."""
+    if platform.storage is None:
+        raise ValueError("initialize_runner_storage requires explicit PlatformConfig.storage")
+    if platform.storage.agentdb_enabled:
+        from core import config
+        from core.agentdb import init_agentdb_for
+
+        init_agentdb_for(runner, platform, config=config)
 
 
 def check_blocked(text: str, patterns: list[str]) -> str | None:

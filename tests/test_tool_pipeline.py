@@ -5,6 +5,22 @@ import unittest
 from core.context.tool_pipeline import ToolResultPipeline
 
 
+def test_pipeline_writes_into_explicit_artifact_directory(tmp_path, monkeypatch):
+    from core import config
+
+    ambient = tmp_path / "ambient"
+    explicit = tmp_path / "explicit"
+    monkeypatch.setattr(config, "TOOL_ARTIFACT_DIR", str(ambient))
+    pipeline = ToolResultPipeline(
+        tmp_path, session_id="s", workspace_id="w", enabled=True,
+        min_chars=1000, dedup_enabled=False, artifact_dir=explicit,
+    )
+
+    assert pipeline.process(_log(), tool_name="Bash") != _log()
+    assert any(path.is_file() for path in explicit.rglob("*"))
+    assert not ambient.exists()
+
+
 def _log(n=2000):
     lines = [f"INFO step {i} ok latency={i % 7}ms" for i in range(n)]
     lines.insert(n // 2, "FATAL disk full at /var/data")
