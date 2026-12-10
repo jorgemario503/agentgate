@@ -55,25 +55,26 @@ agentgate's defaults.
 
 ### 2.4 `ToolPolicy` — scoped tool approval
 
-`core.tool_policy.ToolPolicy`, installed with `Runner.set_tool_policy(policy)`.
+Install a policy on a fresh open-model runner with `set_tool_policy(policy)` before its
+first turn. The runner binds the policy when it creates the session client. The
+`ToolPolicy` protocol provides `allows(tool_name, input_data)` to grant pre-approval.
+`VetoToolPolicy` adds `denies(tool_name, input_data)` to enforce restrictions on that agent.
 
-The orchestrator supplies a **scope** per agent instead of answering approval prompts. The
-reviewer can read-only; the implementer can write within its worktree.
+The three open-model runners use the same order:
 
-**Ordering is the contract** — `core.tool_policy.decide` encodes it once for all three runners:
+1. Blocked pattern or operator deny rule denies the call.
+2. `denies()` returning true denies the call before any approval or user prompt.
+3. An operator allow rule grants approval.
+4. `allows()` returning true grants pre-approval.
+5. Thread-wide auto-approval grants approval.
+6. Remaining calls require human approval.
 
-```
-1. deny rule        -> deny    (an operator's hard block ALWAYS wins)
-2. allow rule       -> allow
-3. policy.allows()  -> allow   (the orchestrator's scope)
-4. auto-approve     -> allow   (thread-wide flag)
-5. otherwise        -> ask     (block on a human)
-```
-
-A policy **cannot** re-enable something a deny rule blocked; step 1 precedes step 3 deliberately,
-and a test pins it. A policy that raises is treated as deny — fail closed, never widen.
-
-`None` (the default) leaves the ladder exactly as it was, so a solo developer sees no change.
+A veto must return a boolean. An exception or invalid return value denies the call.
+A false result from `allows()`, or an exception in that hook, withholds pre-approval.
+Passing `None` disables both policy hooks. Policies that only provide `allows()` keep
+their pre-approval behavior. A permitted `AskUserQuestion` still requests a human answer.
+A veto governs the requested tool call. Shell and test execution require a separate
+filesystem boundary to enforce read-only or worktree-scoped access.
 
 ---
 
