@@ -190,3 +190,25 @@ A change to anything in §3 is neither, by definition.
 - **Version pinning** — `agentorchestrator` pins `agentgaterunner>=0.3,<0.4`; this document does
   not change it.
 - **Claude** — out of scope entirely.
+
+## 8. Open-model recovery rollout follow-up
+
+**Status:** offline verification complete for the DeepInfra change. Live evaluation and provider expansion remain open. The shared reply validator covers DeepInfra, Fireworks, and Local. Outgoing-history cleanup, malformed-completion retry, and per-completion audit events currently run in DeepInfra only.
+
+### Verify DeepInfra in use
+
+1. Record the deployed commit, endpoint, model ID, observation dates, and counts of tool-using turns. Compare the recovery build with the previous behavior on comparable workloads. Include long sessions with follow-up tool calls, since a short synthetic exchange can succeed while the original failure remains intermittent.
+2. Review the `dsml_leak` and `bare_angle_flood` session audit events. For each affected turn, record whether it recovered on retry or ended in one visible failure, how many extra requests it used, and whether any completed tool ran again. Correlate using the provider completion ID and attempt number. Keep prompts, response text, and tool arguments out of rollout records.
+3. Check valid replies through the full delivery path. Include quoted protocol markers, inline code with multiple backticks, nested fences, indented samples, short or scattered punctuation, long legitimate replies, and single and parallel tool calls with paired results. Record any valid reply that was rejected, altered, or retried. Confirm that archived history is preserved and that resumed requests retain every valid tool result.
+
+Start with the offline regression suite from the repository root. It covers delivery, history preservation, and the metadata recorded for malformed completions.
+
+```sh
+python -m pytest -q tests/test_open_model_replies.py tests/test_deepinfra_diagnostics.py
+```
+
+### Decide whether to enable it elsewhere
+
+Evaluate Fireworks and each supported Local endpoint separately. First verify the history cleanup against the endpoint's tool-call format and the valid-reply cases above. Evaluate retry independently with a clean recovery, two consecutive bad completions, and a retry transport failure. Check that one malformed completion causes at most one extra request, previous tool work executes once, valid replies use the first response, and the added latency and usage are acceptable for that endpoint.
+
+Record a decision per endpoint with the tested build and model, observation volume, recovered and terminal failures, confirmed false positives, duplicate tool executions, and extra requests. Include observed latency and usage where available. Keep the result **inconclusive** if the observation period captures no malformed completion. Any confirmed valid reply blocked or altered by the change, or any duplicate tool execution, should be resolved before enabling recovery there. Keep history cleanup and retry as separate rollout decisions.
