@@ -1,4 +1,4 @@
-"""DeepInfra diagnostic for a DSML leak in a completion.
+"""DeepInfra diagnostics for malformed output, including DSML and bare-angle floods.
 
 A provider sometimes returns a completion whose prose ends in its tool-protocol
 markup while carrying no structured ``tool_calls``. The reply guard already turns
@@ -18,9 +18,8 @@ completion can follow a cache-key retry or a context-limit recovery, so "the
 request" is not the same as "the request the caller built" — this module counts
 the attempt that actually won.
 
-The event is deliberately contentless. It carries counts, identifiers and flags
-only: no prompts, no reply text, no tool arguments, no credentials. It is emitted
-once, and only when the guard fires.
+The diagnostic contains counts, identifiers and flags. The runner emits one event
+per rejected completion, including floods detected before a successful retry.
 
 This is unrelated to orchestration usage attribution and shares no state with it.
 """
@@ -129,8 +128,9 @@ def leak_event(
     finish_reason: str | None,
     tool_call_count: int,
     session_id: str,
+    event_type: str = "dsml_leak",
 ) -> dict:
-    """Build the single event emitted when the DSML guard fires.
+    """Build an event for a rejected provider completion.
 
     Every field is an identifier, a flag or a count. Nothing here can carry a
     prompt, a reply, tool arguments or a credential, which is what makes the
@@ -145,7 +145,7 @@ def leak_event(
     the same as a request that carried no tools.
     """
     return {
-        "event": "dsml_leak",
+        "event": event_type,
         "backend": "deepinfra",
         "model_id": model_id,
         "completion_id": completion_id,

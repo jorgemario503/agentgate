@@ -297,8 +297,6 @@ def test_slack_delivery_for_open_model_completion(
     async def complete(**kwargs):
         model_calls.append(kwargs)
         model_status.append(set(reactions))
-        if len(model_calls) > 1:
-            raise AssertionError("unexpected second inference")
         message = {"role": "assistant", "content": reply, "tool_calls": tool_calls}
         return {"choices": [{"message": message, "finish_reason": finish_reason}]}
 
@@ -327,8 +325,9 @@ def test_slack_delivery_for_open_model_completion(
         runner, platform, "thread", "channel", prompt, str(tmp_path), None, "message",
     ))
 
-    assert len(model_calls) == 1
-    assert model_status == [{slack.THINKING_EMOJI}]
+    expected_sends = 2 if backend == "deepinfra" and reply == _LEAKED_MARKUP_REPLY else 1
+    assert len(model_calls) == expected_sends
+    assert model_status == [{slack.THINKING_EMOJI}] * expected_sends
     assert delivery_status
     assert all(slack.THINKING_EMOJI in status for status in delivery_status)
     history = JsonFileHistoryStore.for_runner(session_store.base, runner.name).load("thread")
@@ -1187,7 +1186,7 @@ def test_leak_after_completed_tool_work_preserves_earlier_round(tmp_path, monkey
          _provider_reply(_LEAKED_INVOKE_TAIL_REPLY)],
     )
 
-    assert len(calls) == 2
+    assert len(calls) == (3 if backend == "deepinfra" else 2)
     assert len(posts) == 1 and posts[0].startswith("❌ Error:")
     assert reactions == {"x"}
     # The completed tool round is preserved...
@@ -1230,7 +1229,7 @@ def test_exact_incident_fixture_posts_one_failure_notice(tmp_path, monkeypatch, 
         tmp_path, monkeypatch, backend, [_provider_reply(_EXACT_INCIDENT_REPLY)],
     )
 
-    assert len(calls) == 1
+    assert len(calls) == (2 if backend == "deepinfra" else 1)
     assert len(posts) == 1
     assert posts[0].startswith("❌ Error:")
     assert "leaked tool-protocol markup" in posts[0]
@@ -1311,7 +1310,7 @@ def test_bare_lt_flood_posts_one_failure_notice(tmp_path, monkeypatch, backend):
         tmp_path, monkeypatch, backend, [_provider_reply(_BARE_LT_FLOOD_REPLY)],
     )
 
-    assert len(calls) == 1
+    assert len(calls) == (2 if backend == "deepinfra" else 1)
     assert len(posts) == 1
     assert posts[0].startswith("❌ Error:")
     assert "repeating itself" in posts[0]
@@ -1334,7 +1333,7 @@ def test_bare_lt_flood_keeps_completed_tool_work(tmp_path, monkeypatch, backend)
          _provider_reply(_BARE_LT_FLOOD_REPLY)],
     )
 
-    assert len(calls) == 2
+    assert len(calls) == (3 if backend == "deepinfra" else 2)
     assert len(posts) == 1 and posts[0].startswith("❌ Error:")
     assert reactions == {"x"}
     # The completed round is kept: the call and its result.
@@ -1402,7 +1401,7 @@ def test_short_fence_does_not_excuse_an_unquoted_flood(tmp_path, monkeypatch, ba
         tmp_path, monkeypatch, backend, [_provider_reply(_SHORT_FENCE_THEN_UNQUOTED_FLOOD)],
     )
 
-    assert len(calls) == 1
+    assert len(calls) == (2 if backend == "deepinfra" else 1)
     assert len(posts) == 1
     assert posts[0].startswith("❌ Error:")
     assert "repeating itself" in posts[0]
@@ -1410,6 +1409,49 @@ def test_short_fence_does_not_excuse_an_unquoted_flood(tmp_path, monkeypatch, ba
     # Neither the flood nor the example reached Slack.
     assert "<" not in posts[0]
     assert _flood_free_history(history) == []
+
+
+def test_deepinfra_retry_finishes_with_the_previous_tool_result(tmp_path, monkeypatch):
+    _write_note(tmp_path)
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, "deepinfra",
+        [_provider_reply("Reading the note.", "tool_calls", _READ_CALL),
+         _provider_reply(_BARE_LT_FLOOD_REPLY), _provider_reply("Finished.")],
+    )
+
+    assert len(calls) == 3
+    assert calls[1] == calls[2]
+    assert sum(row.get("role") == "tool" for row in history) == 1
+    assert _flood_free_history(history) == ["Reading the note.", "Finished."]
+    assert "".join(posts) == "Reading the note.\nFinished."
+    assert reactions == {"white_check_mark"}
+    audit = (tmp_path / "sessions" / "thread" / "audit.log").read_text()
+    assert '"event": "bare_angle_flood"' in audit
+    assert _BARE_LT_PREAMBLES[0] not in audit
+
+
+@pytest.mark.parametrize("reply", [
+    "Punctuation sample:\n" + ">\n" * 120,
+    "Short example:\n" + "<\n" * 15,
+    "Fenced sample:\n````text\n```\n" + "<\n" * 120 + "````\n",
+    "Inline protocol example: ``" + _dsml_leaked_tail() + "``.",
+    "Distinct short examples:\n" + "".join(f"Example {i}:\n" + "<\n" * 12 for i in range(10)),
+    "Indented code:\n\n" + "    <\n" * 120,
+    "Quoted protocol marker:\n> " + _dsml_leaked_tail(),
+])
+def test_deepinfra_valid_markup_is_delivered_without_a_retry(tmp_path, monkeypatch, reply):
+    calls, posts, reactions, history = _leak_harness(
+        tmp_path, monkeypatch, "deepinfra", [_provider_reply(reply)],
+    )
+    assert len(calls) == 1
+    assert "".join(posts) == reply.rstrip()
+    assert _flood_free_history(history) == [reply]
+    assert reactions == {"white_check_mark"}
+
+
+def test_longer_prose_loop_cannot_mask_bare_angle_flood_with_tool_calls():
+    mixed = "Checking the file now.\n" * 121 + "<\n" * 120
+    assert "repeating itself" in completion_error("tool_calls", mixed, has_tool_calls=True)
 
 
 # ---------------------------------------------------------------------------
