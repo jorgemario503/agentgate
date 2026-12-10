@@ -2,6 +2,10 @@
 
 This spec supersedes the initial **Scoped learned knowledge** spec.
 
+This is historical input for the deferred tool-first pilot. See the
+[maintained handoff](../../handoff/master-spec-tool-first-memory.md) and
+[SPEC-007 status](SPEC-007-agentdb-governed-memory/status.md) for the shipped behavior.
+
 ## Goal
 
 Improve task accuracy and reduce repeated context. Let agents look up learned guidance and older session details on demand. Give the model one brief automatic handoff when essential session state is missing. Keep scope, access, activation, and corrections under host control.
@@ -15,7 +19,7 @@ Improve task accuracy and reduce repeated context. Let agents look up learned gu
 
 ## Deployment baseline
 
-The November 21 AgentDB 0.7.0 deployment assessment found four directory-tracking records, no curated observations or canonicals, and 596 outcomes. Treat those counts as a dated baseline. The reviewed AgentGate checkout requires AgentDB 0.8.0 or later. Before the pilot, record the installed version, effective capture settings, both legacy consolidation paths, and candidate traces.
+The November 21 AgentDB 0.7.0 deployment assessment found four directory-tracking records, no curated observations or canonicals, and 596 outcomes. The reviewed AgentGate checkout at the time required AgentDB 0.8.0 or later. Before a future pilot, record the installed version, effective capture settings, both consolidation paths, and candidate traces.
 
 A successful runner turn can be recorded as `task_complete`. Capture independent work-item outcomes separately. The automatic consolidation hook counts middleware events and can archive its sources. The AgentGate session-close synthesis flag controls a separate path. Keep pilot evidence outside both paths' candidate pools. [AgentGate dependency](https://github.com/jorgemario503/agentgate/blob/520202f4ac86943423da058fec40dc5e8a7eeea2/pyproject.toml#L43) · [Middleware event](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/src/agentdb/adapters/middleware.py#L169) · [Automatic consolidation](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/src/agentdb/interface/client.py#L676)
 

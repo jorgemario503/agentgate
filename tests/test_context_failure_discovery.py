@@ -26,6 +26,18 @@ from core.context.projection import (
 )
 
 
+def test_mandate_index_retains_the_newest_entries():
+    index = FailureIndex()
+    index.add_mandates(
+        (str(i), f"constraint-{i}") for i in range(index.MAX_MANDATE_RECORDS + 1)
+    )
+
+    assert index.query_mandates("constraint-0") == []
+    assert index.query_mandates(limit=1) == [
+        (str(index.MAX_MANDATE_RECORDS), f"constraint-{index.MAX_MANDATE_RECORDS}"),
+    ]
+
+
 def failure_turn(index: int, *, objective: str | None = None, resolved_later=False) -> list[dict]:
     command = objective or f"migrate --step {index}"
     return [

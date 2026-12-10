@@ -26,10 +26,13 @@ means adding a row to :data:`OBSERVED_KINDS`, not a framework.
 """
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
+import os
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from uuid import uuid4
 
 #: Key namespace for turn experiences (Q-11, approved). Kept separate from
 #: ``memory/knowledge/`` so M04 can decide independently what to discover.
@@ -42,9 +45,7 @@ PRODUCER_LIVE = "agentgate.passive.v2/live"
 #: Bounded references per turn (Amendment 2 §B2.1). The archive holds the rest.
 MAX_EVIDENCE_REFS = 8
 
-#: Optional reference fields are trimmed to keep the turn record compact; the
-#: tool call id in the archive is never truncated, so an abbreviated reference
-#: stays resolvable through its (session, message_index) pair.
+#: Compact references used by legacy bodies and optional artifact hints.
 MAX_REF_FIELD_CHARS = 24
 
 #: Soft ceiling for one turn record. Exceeding it drops references (never
@@ -84,6 +85,8 @@ class Occurrence:
     text_bytes: int = 0
     #: Structured outcome payload, when the tool supplied one.
     outcome: dict = field(default_factory=dict)
+    call: Optional[dict] = None
+    result_message: Optional[dict] = None
 
     def as_dict(self) -> dict:
         body = {
@@ -120,14 +123,41 @@ class CaptureBuffer:
     session_id: str
     occurrences: list = field(default_factory=list)
     turn_num: int = 0
+    turn_id: str = ""
+    workspace_path: str = ""
     #: Non-fatal problems, surfaced to the operator and never raised.
     problems: list = field(default_factory=list)
 
     def record(self, occurrence: Occurrence) -> None:
         self.occurrences.append(occurrence)
 
+    def file_activity(self) -> dict:
+        """Return reads, writes, and edits confirmed by tool execution."""
+        return _file_facts(self.occurrences)
+
+    def archive_entries(self) -> list[dict]:
+        """Return every captured tool call and result in reference order."""
+        entries = []
+        for index, occurrence in enumerate(self.occurrences):
+            call, result = occurrence.call, occurrence.result_message
+            if (
+                call is None or result is None
+                or call.get("id") != occurrence.tool_call_id
+                or result.get("role") != "tool"
+                or result.get("tool_call_id") != occurrence.tool_call_id
+            ):
+                raise ValueError("captured tool call has no matching result")
+            entries.append({
+                "call": call,
+                "result": result,
+                "observation": {
+                    **occurrence.as_dict(), "message_index": index, "outcome": occurrence.outcome,
+                },
+            })
+        return entries
+
     # -- turn experience ------------------------------------------------
-    def take_turn(self, *, turn_num: int, outcome: str = STATUS_COMPLETED) -> dict:
+    def take_turn(self, *, turn_num: int, outcome: str = STATUS_COMPLETED, archive_ref: str = "") -> dict:
         """Consume and clear this turn's occurrences, returning the record body."""
         items = list(self.occurrences)
         self.occurrences.clear()
@@ -135,17 +165,18 @@ class CaptureBuffer:
         refs = [
             {
                 "session_id": self.session_id,
-                "message_index": o.message_index,
-                "tool_call_id": o.tool_call_id[:MAX_REF_FIELD_CHARS],
+                "message_index": index if archive_ref else o.message_index,
+                "tool_call_id": o.tool_call_id if archive_ref else o.tool_call_id[:MAX_REF_FIELD_CHARS],
                 **({"artifact_id": o.artifact_id[:MAX_REF_FIELD_CHARS]} if o.artifact_id else {}),
             }
-            for o in items
-            if o.message_index is not None
+            for index, o in enumerate(items)
+            if archive_ref or o.message_index is not None
         ]
+        identity = {"turn_id": self.turn_id, "archive_ref": archive_ref} if archive_ref else {"turn": turn_num}
         body = {
             "kind": "turn_experience",
             "session_ref": self.session_id,
-            "turn": turn_num,
+            **identity,
             "outcome": outcome,
             "calls": len(items),
             "by_status": _count(o.status for o in items),
@@ -191,16 +222,16 @@ def _file_facts(items: list) -> dict:
     """
     reads, writes, edits = [], [], []
     for o in items:
-        if o.tool not in _FILE_TOOLS:
+        if o.tool not in _FILE_TOOLS or not o.executed or o.status != "ok":
             continue
         path = str(o.outcome.get("path") or "")
         if not path:
             continue
-        if o.tool == "Read" and o.status == "ok":
+        if o.tool == "Read":
             reads.append(path)
-        elif o.tool == "Write" and o.status == "ok":
+        elif o.tool == "Write":
             writes.append({"path": path, "bytes": o.outcome.get("bytes_written", 0)})
-        elif o.tool == "Edit" and o.status == "ok":
+        elif o.tool == "Edit":
             edits.append(path)
     facts: dict = {}
     if reads:
@@ -224,7 +255,7 @@ def _skill_facts(items: list) -> dict:
     return names
 
 
-def experience_key(*, session_id: str, turn_num: int) -> str:
+def experience_key(*, session_id: str, turn_num: int = 0, turn_id: str = "") -> str:
     """Stable key from session + turn identity (Q-11).
 
     Repository and environment are *metadata*, not key segments, so a session
@@ -233,7 +264,8 @@ def experience_key(*, session_id: str, turn_num: int) -> str:
     from core.memory import slugify
 
     session = slugify(session_id, limit=40)
-    return f"{EXPERIENCE_PREFIX}{session}/turn-{int(turn_num):04d}"
+    turn = turn_id or f"{int(turn_num):04d}"
+    return f"{EXPERIENCE_PREFIX}{session}/turn-{turn}"
 
 
 # ---------------------------------------------------------------------------
@@ -321,7 +353,8 @@ def persist_turn_experience(
     atomically: an append would create a second live row for the same turn.
     The refusal is reported, never raised (owner requirement).
     """
-    key = experience_key(session_id=session_id, turn_num=int(body.get("turn", 0)))
+    key = experience_key(session_id=session_id, turn_num=body.get("turn", 0),
+                         turn_id=body.get("turn_id", ""))
     policy = write_policy(db)
     if policy != _REPLACE_POLICY:
         message = (
@@ -474,6 +507,8 @@ def observe_tool_call(
     artifact_id: str = "",
     text_bytes: int = 0,
     outcome: Optional[dict] = None,
+    call: Optional[dict] = None,
+    result_message: Optional[dict] = None,
 ) -> None:
     """Record one operation. Never raises; never blocks the tool path.
 
@@ -491,9 +526,36 @@ def observe_tool_call(
             artifact_id=artifact_id or "",
             text_bytes=int(text_bytes or 0),
             outcome=dict(outcome or {}),
+            call=call,
+            result_message=result_message,
         ))
     except Exception as e:  # observation must never break a turn
         print(f"[memory] observation error: {e}")
+
+
+def begin_turn_capture(
+    store: dict,
+    session_id: str,
+    *,
+    store_base: str | os.PathLike,
+    runner_name: str,
+    message_id: str | int | None,
+    workspace_path: str = "",
+) -> CaptureBuffer:
+    """Stage a turn identity before tool execution.
+
+    Transport message IDs identify redeliveries. A host without one starts a
+    new turn with a generated ID. The namespace separates platforms and runners
+    even if they share an AgentDB file and use the same thread and agent IDs.
+    """
+    if message_id is None or message_id == "":
+        turn_id = uuid4().hex
+    else:
+        scope = [os.path.abspath(store_base), runner_name, session_id, str(message_id)]
+        turn_id = hashlib.sha256(json.dumps(scope).encode("utf-8")).hexdigest()[:32]
+    capture = CaptureBuffer(session_id=session_id, turn_id=turn_id, workspace_path=workspace_path)
+    store[session_id] = capture
+    return capture
 
 
 def outcome_for(task_outcome_type: str, default: str = STATUS_COMPLETED) -> str:
@@ -501,27 +563,44 @@ def outcome_for(task_outcome_type: str, default: str = STATUS_COMPLETED) -> str:
     return _OUTCOME_BY_TASK_RESULT.get(task_outcome_type, default)
 
 
+def _can_archive_turn(db: Any, agent_id: str, capture: CaptureBuffer) -> bool:
+    """Apply AgentDB's loaded policy before retaining additional evidence on disk."""
+    # AgentDB 0.11 has no public write preflight. Reuse its loaded router so a
+    # denial stops the archive as well. The actual asset write checks it again.
+    router = db._permissions
+    if router is None:
+        return True
+    from agentdb.governance.permission_router import PermissionDenied
+
+    key = experience_key(session_id=capture.session_id, turn_id=capture.turn_id)
+    trust_zone = "agent_inferred"
+    try:
+        router.check_write(key, agent_id, trust_zone)
+    except PermissionDenied as exc:
+        db.audit_log.append("permission_denied", {
+            "key": key, "agent_id": agent_id, "trust_zone": trust_zone, "reason": str(exc),
+        })
+        return False
+    return True
+
+
 def flush_turn_experience(
     store: dict,
     session_id: str,
     *,
-    turn_num: int,
+    turn_num: int = 0,
     task_outcome_type: str,
     db: Any,
     agent_id: str,
     persist_history: Optional[Any] = None,
+    clients: Optional[dict] = None,
     scope: Optional[dict] = None,
     default_outcome: str = STATUS_COMPLETED,
 ) -> dict:
     """The one turn-finalization path for every runner.
 
-    Order is mandatory: history first (the asset references archive positions),
-    then the bounded turn record, then the buffer is cleared — **on every path,
-    including when persistence is disabled or refused.**
-
-    ``persist_history`` is the runner's own "save my message archive" callable;
-    passing it keeps the store-specific detail in the runner while the order,
-    the gate and the cleanup stay in one place.
+    Runners save the active transcript and the independent evidence archive before
+    writing experience to AgentDB. Finalization clears the buffer on every path.
 
     Returns a small report: ``{"cleared", "persisted", "reason"}``. Never raises.
     """
@@ -537,16 +616,15 @@ def flush_turn_experience(
             return report
 
         history_durable = True
-        if persist_history is not None:
+        if clients is not None:
+            history_durable = flush_session_history(clients, session_id)
+        elif persist_history is not None:
             try:
                 history_durable = bool(persist_history())
             except Exception as e:
                 buf.report(f"history flush failed: {e}")
                 history_durable = False
 
-        body = buf.take_turn(
-            turn_num=turn_num, outcome=outcome_for(task_outcome_type, default_outcome)
-        )
         if not history_durable:
             report.update(reason="history_not_durable")
             buf.report(
@@ -562,6 +640,31 @@ def flush_turn_experience(
             )
             return report
 
+        archive_ref = ""
+        if clients is not None:
+            if not buf.turn_id:
+                report.update(reason="missing_turn_identity")
+                buf.report("turn experience not persisted: missing turn identity")
+                return report
+            if not _can_archive_turn(db, agent_id, buf):
+                report.update(reason="permission_denied")
+                buf.report("turn experience not persisted: write denied by AgentDB policy")
+                return report
+            client = clients[session_id]
+            try:
+                archive_ref = client.session_store.save_turn_evidence(buf.archive_entries())
+            except (OSError, TypeError, ValueError):
+                report.update(reason="evidence_not_durable")
+                buf.report("turn experience not persisted: could not save tool evidence")
+                return report
+
+        body = buf.take_turn(
+            turn_num=turn_num,
+            outcome=outcome_for(task_outcome_type, default_outcome),
+            archive_ref=archive_ref,
+        )
+        if scope is None and clients is not None:
+            scope = resolve_scope_metadata(workspace_path=buf.workspace_path)
         scope = scope or {}
         stored = persist_turn_experience(
             db, body,
@@ -582,18 +685,14 @@ def flush_turn_experience(
         # Terminal-path cleanup: no buffer survives its turn, whatever happened
         # above. Without this, a disabled gate would grow one buffer per session
         # for the life of the process.
-        store.pop(session_id, None)
+        finished = store.pop(session_id, None)
+        if finished is not None:
+            finished.occurrences.clear()
         report["cleared"] = True
 
 
 def flush_session_history(clients: dict, session_id: str) -> bool:
-    """Save a session's message archive; report whether it is durable.
-
-    Shared by every runner: the archive must be on disk before any asset
-    references an index into it. A failure is reported and returns ``False`` —
-    the caller refuses the write rather than pointing at evidence that is not
-    there, and never fails the turn.
-    """
+    """Save the active conversation history before finalizing turn capture."""
     client = (clients or {}).get(session_id)
     if client is None:
         return False

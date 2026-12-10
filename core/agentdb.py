@@ -9,14 +9,17 @@ governance policy:
 * governance defaults and write scopes live in agentdb's ``memory.yaml`` and in
   ``permissions.yaml``.
 
-The only thing here is the mechanical "raise if AgentDB was never initialized,
-otherwise forward the call" boilerplate that was previously copy-pasted into
-each runner. Runners own the middleware; this just forwards.
+Runners own the middleware. This module initializes it and shares the work
+context, lifecycle configuration, and query calls used by the runners.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from core.memory.observe import CaptureBuffer
 
 
 class AgentDBInitError(RuntimeError):
@@ -32,8 +35,8 @@ def init_agentdb_for(runner: Any, platform: Any, *, config: Any) -> None:
 
     Shared by every bot so the construction and hard-fail policy live in one
     place instead of being triplicated. Raises :class:`AgentDBInitError` with a
-    clear remedy when the package, the permissions file, or the memory dir is
-    missing. A no-op only when `AGENTDB_ENABLED` is explicitly false.
+    clear remedy when the package or permissions file is missing or the
+    workspace cannot be initialized. Skips startup when memory is disabled.
     """
     if not getattr(config, "AGENTDB_ENABLED", False):
         return
@@ -79,16 +82,15 @@ def build_consolidation_llm_fn(provider: str) -> Any:
     (``agentdb.providers.consolidation.build_llm_fn``) — AgentGate does not
     import ``openai`` or wrap any callable itself.
 
-    Returns ``None`` (consolidation stays copy-only / inert) unless ALL of:
+    Returns ``None`` unless all of these conditions hold:
     * ``AGENTDB_CONSOLIDATION_ENABLED`` is on,
     * a consolidation model is configured for the provider
       (``{PREFIX}_CONSOLIDATION_MODEL`` or a global ``CONSOLIDATION_MODEL``), and
     * the installed agentdb exposes ``build_llm_fn`` (import succeeds).
 
-    Until a released ``agentdatabase`` ships ``build_llm_fn``, this returns
-    ``None`` (feature dormant); the runner then passes ``run_consolidation=False``
-    and behavior is unchanged. Never raises at build time; the package handles
-    model-call errors and falls back to the top source value.
+    Returning ``None`` leaves session-close synthesis disabled. AgentDB controls
+    its automatic consolidation separately. The package handles model-call
+    errors and falls back to the top source value.
     """
     try:
         import core.config as _cfg
@@ -156,6 +158,25 @@ def prune_session_directories(middleware: Any, session_id: str) -> int:
         return dropped
     except Exception:
         return 0
+
+
+def record_tool_work_context(
+    middleware: Any, session_id: str, turn_num: int, capture: CaptureBuffer | None,
+) -> None:
+    """Feed AgentDB's existing session summary from successful file tools."""
+    from core.context.dir_evidence import MAX_DIRS, prune_existing_dirs
+
+    files = capture.file_activity() if capture is not None else {}
+    reads = files.get("read", [])
+    writes = list(dict.fromkeys(
+        [entry["path"] for entry in files.get("written", [])] + files.get("edited", [])
+    ))
+    directories = dict.fromkeys(os.path.dirname(os.path.normpath(path)) for path in reads + writes)
+    middleware.report_directories(session_id, prune_existing_dirs(directories)[:MAX_DIRS])
+    middleware.record_turn_context(
+        session_id=session_id, turn_num=turn_num,
+        files_read=reads, files_written=writes, key_fact="",
+    )
 
 
 class AgentDBSurface:

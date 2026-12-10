@@ -7,18 +7,18 @@ project's release practice.
 ## [Unreleased]
 
 ### Added
-- **AgentDB memory is scoped per asset, not per retrieval call.** One
-  `prepare_turn_async()` returns every family at once, so the previous code
-  treated them all as per-turn content and a turn could receive five compaction
-  checkpoint stubs and no actual memory. Each family now has a declared scope,
-  classified from the record key — the store's `kind` column is `source` for
-  every row, so it cannot distinguish a checkpoint from an episodic fact:
+- **AgentDB 0.11.0 passive turn capture.** DeepInfra, Fireworks, and Local write
+  bounded tool-outcome records using atomic replacement. The bundled policy
+  grants writes to `memory/experience/`. Reads require separate authorization.
+- **AgentDB recall rules use record key prefixes.** The runners apply exact
+  prefix exclusions before rendering records in the prompt.
 
-  | Family | Scope |
+  | Family | Model delivery |
   |---|---|
-  | `memory/episodic/`, `memory/canonical/` | every turn — they answer the question |
-  | `memory/compaction/summary/<sid>` | session resume — a handover note for a process that lost the transcript |
-  | `memory/compaction/checkpoint/<sid>` | **never** — a tombstone with no content |
+  | `memory/episodic/`, `memory/canonical/` | eligible records can be recalled on any turn |
+  | `memory/compaction/summary/<sid>` | excluded from generic recall. A resume can use its retained transcript handoff. |
+  | `memory/compaction/checkpoint/<sid>` | never injected |
+  | `memory/experience/<session-slug>/turn-<turn-id>` | excluded from generic recall |
 
   Checkpoints are declared `NEVER` rather than dropped silently, so the table
   says what happens to them. Verified against a real store: all 16 checkpoint
@@ -41,6 +41,10 @@ project's release practice.
   contradicts it raises rather than letting the table become a lie.
 
 ### Fixed
+- **Passive turn evidence survives runner restarts and history reduction.** A
+  platform message keeps its turn key across redelivery. Tool references point
+  to files that remain available after the active conversation is trimmed or
+  compacted.
 - **An open-model turn that could not produce a usable reply is now reported as
   a failed turn.** DeepInfra, Fireworks and the OpenAI-compatible local runner
   published whatever text arrived and dispatched tool calls without checking

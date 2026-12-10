@@ -142,7 +142,8 @@ async def _start_wppconnect_session():
 # ---------------------------------------------------------------------------
 
 
-async def _run_and_reply(phone: str, prompt: str, workspace_path: str, resume_session_id: str | None):
+async def _run_and_reply(phone: str, prompt: str, workspace_path: str,
+                         resume_session_id: str | None, message_id: str | None = None):
     thread_id = phone
 
     async def post_fn(text):
@@ -155,7 +156,7 @@ async def _run_and_reply(phone: str, prompt: str, workspace_path: str, resume_se
             prompt=prompt,
             resume_session_id=resume_session_id,
             post_fn=post_fn,
-            message_id=None,
+            message_id=message_id,
             platform=WHATSAPP_PLATFORM,
         )
     except TaskInterrupted:
@@ -169,7 +170,7 @@ async def _run_and_reply(phone: str, prompt: str, workspace_path: str, resume_se
     await _deliver(phone, response or "")
 
 
-async def handle_message(phone: str, text: str):
+async def handle_message(phone: str, text: str, message_id: str | None = None):
     thread_id = phone
 
     if not commands.is_allowed(WHATSAPP_PLATFORM, phone):
@@ -198,7 +199,7 @@ async def handle_message(phone: str, text: str):
     # this turn into the start path and discard the saved session id.
     if meta:
         _whatsapp_store.touch_session(thread_id)
-        await _run_and_reply(phone, text, meta["workspace_path"], meta.get("session_id"))
+        await _run_and_reply(phone, text, meta["workspace_path"], meta.get("session_id"), message_id)
         return
 
     # Derived from registry state, not session_id: the stateless runners
@@ -218,7 +219,7 @@ async def handle_message(phone: str, text: str):
     )
     _whatsapp_store.register_session(thread_id, phone, workspace_path)
     meta = _whatsapp_store.get_session_meta(thread_id)
-    await _run_and_reply(phone, text, workspace_path, meta.get("session_id"))
+    await _run_and_reply(phone, text, workspace_path, meta.get("session_id"), message_id)
 
     await send_whatsapp(phone, "✅ Session active. Message me to continue.")
 
@@ -238,7 +239,10 @@ async def _process_webhook(body: dict):
         phone = raw_from.split("@")[0]
         text = (data.get("body") or "").strip()
         if phone and text:
-            await handle_message(phone, text)
+            message_id = data.get("id")
+            if isinstance(message_id, dict):
+                message_id = message_id.get("_serialized") or message_id.get("id")
+            await handle_message(phone, text, message_id if isinstance(message_id, str) else None)
     except Exception as e:
         print(f"[webhook] Error processing payload: {e}")
 

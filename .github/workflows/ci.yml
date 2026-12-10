@@ -28,58 +28,33 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # Guard against the drift that let the dead skill/proposal path hide:
-      # the venv had agentdb 0.4.1 while the code assumed the 0.5.0 memory-only
-      # surface. These assertions fail loudly if the real installed package no
-      # longer matches what the code targets.
-      - name: Verify AgentDB is the expected memory-only surface
+      # Fail before memory integration tests can skip for a missing write contract.
+      - name: Verify AgentDB runtime contracts
         run: |
           python - <<'PY'
-          import sys
-          from importlib.metadata import version, PackageNotFoundError
+          from importlib.metadata import version
+          from inspect import signature
+          from tempfile import TemporaryDirectory
 
-          try:
-              v = version("agentdatabase")
-          except PackageNotFoundError:
-              sys.exit("agentdatabase is not installed — check requirements.txt")
-
-          major, minor = (int(p) for p in v.split(".")[:2])
-          if (major, minor) < (0, 5):
-              sys.exit(f"agentdatabase {v} is too old; agentgate targets the 0.5.0+ memory-only API")
-
-          # Managed guidance depends on this API (0.9.0+). Asserting it here turns
-          # "the feature silently omits itself" into a CI failure at the pin.
           from agentdb import AgentDB
-          if not hasattr(AgentDB, "select_unique"):
-              sys.exit(
-                  f"agentdatabase {v} lacks AgentDB.select_unique(), which managed "
-                  "guidance requires — bump requirements.txt to >=0.10.0"
-              )
-
-          # Exact key-prefix exclusion from injection (0.10.0+). Without it a managed
-          # record could reach the model through recall as well as through its
-          # selection, so the feature declines to deliver.
-          import inspect
-          from agentdb.adapters.middleware import AgentDBMiddleware
-          if "exclude_key_prefixes" not in inspect.signature(
-              AgentDBMiddleware.__init__
-          ).parameters:
-              sys.exit(
-                  f"agentdatabase {v} lacks AgentDBMiddleware(exclude_key_prefixes), "
-                  "which managed guidance requires — bump requirements.txt to >=0.10.0"
-              )
-
           from agentdb.adapters.middleware import AgentDBMiddleware
 
-          removed = ("list_proposals", "propose_skill", "approve_proposal", "reject_proposal")
-          present = [name for name in removed if hasattr(AgentDBMiddleware, name)]
-          if present:
-              sys.exit(
-                  f"agentdatabase {v} still exposes removed skill APIs {present}; "
-                  "agentgate has dropped them — update the pin or the code"
+          installed = f"agentdatabase {version('agentdatabase')}"
+          assert callable(getattr(AgentDB, "select_unique", None)), (
+              f"{installed} lacks AgentDB.select_unique for managed guidance"
+          )
+          assert "exclude_key_prefixes" in signature(AgentDBMiddleware).parameters, (
+              f"{installed} lacks exact key-prefix recall exclusion"
+          )
+          with TemporaryDirectory() as workspace:
+              db = AgentDB(memory_dir=workspace)
+              assert "replace" in signature(db.write).parameters, (
+                  f"{installed} lacks AgentDB.write(replace=...)"
               )
-
-          print(f"agentdatabase {v}: memory-only surface confirmed")
+              assert "replace" in signature(db.assets.put).parameters, (
+                  f"{installed} lacks db.assets.put(replace=...)"
+              )
+          print(f"{installed}: runtime contracts verified")
           PY
 
       - name: Run tests

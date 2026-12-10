@@ -1,11 +1,7 @@
 """M02 end-to-end validation against the real upstream atomic-replacement contract.
 
-Pinned dependency
------------------
-agentdb `bbeca8a` (wheel sha256 `2410a456…c29`). Both packages identify as
-0.10.0, so the pin is the commit + hash, not the version string. If the installed
-package does not expose `replace=`, these tests **skip** with a clear reason
-rather than passing vacuously.
+AgentDB 0.11.0 introduced atomic replacement. CI checks the installed
+dependency for this contract before running the suite.
 
 What this file covers that the unit tests cannot
 ------------------------------------------------
@@ -16,14 +12,19 @@ logical identity vs version-specific record ids.
 """
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import sqlite3
 import threading
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from core.memory import EvidenceRef, Observation
 from core.memory.observe import (
+    begin_turn_capture,
     buffer_for,
     STATUS_COMPLETED,
     STATUS_INTERRUPTED,
@@ -34,7 +35,7 @@ from core.memory.observe import (
     persist_turn_experience,
 )
 
-UPSTREAM = "agentdb bbeca8a / wheel sha256 2410a456…c29"
+UPSTREAM = "agentdatabase 0.11.0+"
 
 
 # --- fixture: a real store, gate open ------------------------------------
@@ -85,6 +86,269 @@ def test_turn_experience_persists_through_the_real_contract(db):
     live = db.assets.find(prefix="memory/experience/", agent_id="a")
     assert len(live) == 1
     assert live[0].value["occurrence_count"] == 2
+
+
+def test_default_policy_allows_experience_capture_without_granting_read(tmp_path):
+    permissions = Path(__file__).resolve().parents[1] / "permissions.yaml"
+    db = _store(tmp_path, permissions.read_text())
+
+    first = _persist(db, _body())
+    assert first is not None
+    second = _persist(db, _body(calls=3))
+    assert second is not None and second.key == first.key
+    assert _sql(db, "SELECT id FROM memories WHERE key = ? AND archived = 0", (first.key,)) == [
+        {"id": second.id},
+    ]
+    assert _sql(db, "SELECT COUNT(*) AS count FROM conflicts") == [{"count": 0}]
+    assert db.assets.find(prefix="memory/experience/", agent_id="a") == []
+
+
+def test_session_summary_records_confirmed_writes_and_edits(tmp_path):
+    from agentdb.adapters.middleware import AgentDBMiddleware
+    from core.agentdb import record_tool_work_context
+
+    db = _store(tmp_path)
+    capture = CaptureBuffer(session_id="thread")
+    written = str(tmp_path / "written.txt")
+    edited = str(tmp_path / "edited.txt")
+    refused = str(tmp_path / "refused.txt")
+    capture.record(Occurrence("1", "Write", "ok", outcome={"path": written}))
+    capture.record(Occurrence("2", "Edit", "ok", outcome={"path": edited}))
+    capture.record(Occurrence("3", "Edit", "ok", outcome={"path": written}))
+    capture.record(Occurrence("4", "Write", "denied", executed=False, outcome={"path": refused}))
+
+    middleware = AgentDBMiddleware(db, agent_id="a")
+    record_tool_work_context(middleware, "thread", 0, capture)
+    record_tool_work_context(middleware, "thread", 1, None)
+    output = tmp_path / "summary.jsonl"
+    middleware.write_session_summary("thread", str(output))
+
+    summary = json.loads(output.read_text())
+    assert summary["turn_count"] == 2
+    assert summary["last_work_context"].count(written) == 1
+    assert edited in summary["last_work_context"]
+    assert refused not in summary["last_work_context"]
+    assert summary["temp_dirs"] == [str(tmp_path)]
+
+
+@pytest.mark.parametrize("backend,scenario", [
+    ("ollama", "restart"), ("ollama", "trim"), ("ollama", "retry"), ("ollama", "anonymous"),
+    ("fireworks", "restart"), ("fireworks", "compact"), ("deepinfra", "restart"),
+])
+def test_open_model_turn_identity_and_evidence(backend, scenario, tmp_path, monkeypatch):
+    from core import config
+    from core.history import JsonFileHistoryStore
+    from core.sessions import SessionStore
+    from runners import deepinfra, fireworks, local
+    from runners.base import PlatformConfig
+    from tests.test_tool_dispatch_integrity import Scripted, _HttpStub, text_reply, tool_reply
+
+    monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
+    db = _store(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (tmp_path / ".git").mkdir()  # The bot's scratch workspace sits inside a checkout.
+    sample = workspace / "sample.txt"
+    sample.write_text("sample result\n")
+    claimed_dir = tmp_path / "claimed"
+    claimed_dir.mkdir()
+    claimed_file = claimed_dir / "untouched.txt"
+    claimed_file.touch()
+    sessions = SessionStore(base=str(tmp_path / "sessions"))
+    sessions.register_session("thread", "test", str(workspace))
+    platform = PlatformConfig(session_store=sessions, agent_id="a")
+
+    async def post(_text):
+        pass
+
+    responses = []
+    for call_id in ("call-one", "call-two"):
+        if scenario == "compact" and call_id == "call-two":
+            responses.append(text_reply("The first tool turn completed."))
+        responses.extend([
+            tool_reply(call_id, "Read", json.dumps({"file_path": str(sample)})),
+            text_reply(f"I read {claimed_file} from {claimed_dir}."),
+        ])
+    provider = Scripted(responses)
+
+    if backend == "ollama":
+        monkeypatch.setattr(local.httpx, "AsyncClient", lambda *a, **kw: _HttpStub(provider))
+
+        def make_runner():
+            return local.LocalRunner(
+                "ollama", "http://localhost/v1", "scripted", context_window=6000, max_tokens=1024,
+            )
+    elif backend == "fireworks":
+        monkeypatch.setenv("FIREWORKS_API_KEY", "fixture")
+        monkeypatch.setattr(fireworks, "MAX_TOKENS", 1024)
+        monkeypatch.setattr(fireworks, "AsyncOpenAI", lambda *a, **kw: provider)
+
+        def make_runner():
+            runner = fireworks.FireworksRunner()
+            runner._model = replace(runner._model, context_window=6000)
+            return runner
+    else:
+        monkeypatch.setenv("DEEPINFRA_API_KEY", "fixture")
+        monkeypatch.setattr(deepinfra, "AsyncOpenAI", lambda *a, **kw: provider)
+
+        def make_runner():
+            return deepinfra.DeepInfraRunner(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")
+
+    async def run():
+        runner = None
+        observed = []
+        for index in range(2):
+            if runner is None:
+                runner = make_runner()
+                runner.init_agentdb(db, platform)
+            compact_history = scenario in ("trim", "compact")
+            prompt = ("context " * 5000 if compact_history and index == 0 else "") + "Read the fixture."
+            message_id = None if scenario == "anonymous" else f"message-{0 if scenario == 'retry' else index}"
+            await runner.run_prompt("thread", str(workspace), prompt, None, post, message_id, platform)
+            observed.append(db.assets.find(prefix="memory/experience/", agent_id="a")[-1])
+            if not compact_history or index == 1:
+                await runner.close_client("thread")
+                runner = None
+        return observed
+
+    first, second = asyncio.run(run())
+    assert (first.key == second.key) == (scenario == "retry")
+    assert len(db.assets.find(prefix="memory/experience/", agent_id="a")) == (1 if scenario == "retry" else 2)
+    for asset, call_id in ((first, "call-one"), (second, "call-two")):
+        archive = json.loads((Path(sessions.base) / asset.value["archive_ref"]).read_text())
+        reference = asset.value["evidence"][0]
+        entry = archive[reference["message_index"]]
+        assert reference["tool_call_id"] == entry["result"]["tool_call_id"] == call_id
+        assert entry["call"]["id"] == call_id
+        assert "sample result" in entry["result"]["content"]
+        assert asset.value["files"]["read"] == [str(sample.resolve())]
+        assert asset.metadata["repository_id"] == "unknown"
+    summaries = [json.loads(line) for line in (workspace / "session_summary.jsonl").read_text().splitlines()]
+    assert sum(summary["turn_count"] for summary in summaries) == 2
+    for summary in summaries:
+        assert str(sample.resolve()) in summary["last_work_context"]
+        assert str(claimed_dir) not in summary["last_work_context"]
+        assert summary["temp_dirs"] == [str(workspace.resolve())]
+        assert str(workspace) in summary["working_dirs"]
+    assert _sql(db, "SELECT outcome_type, outcome_value FROM outcomes") == [
+        {"outcome_type": "task_complete", "outcome_value": 1.0},
+        {"outcome_type": "task_complete", "outcome_value": 1.0},
+    ]
+    assert _sql(db, "SELECT COUNT(*) AS count FROM conflicts") == [{"count": 0}]
+    if scenario in ("trim", "compact"):
+        active_history = JsonFileHistoryStore.for_runner(sessions.base, backend).load("thread")
+        assert all(message.get("tool_call_id") != "call-one" for message in active_history)
+
+
+def test_failure_index_restart_pilot_replays_saved_evidence(tmp_path, monkeypatch):
+    """Compare a cold runner with an offline replay of the same tool evidence."""
+    from agentdb import AgentDB
+    from core import config
+    from core.context.projection import FailureIndex, build_failure_records
+    from core.sessions import SessionStore
+    from core.tools.arguments import ExecutionLog, ExecutionRecord
+    from core.tools.registry import ToolResult, _make_failure_index
+    from runners import deepinfra
+    from runners.base import PlatformConfig
+    from tests.test_tool_dispatch_integrity import Scripted, text_reply, tool_reply
+
+    monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "fixture")
+    db = _store(tmp_path, policy=(
+        "default_policy: deny\n"
+        "agents:\n"
+        "  a:\n"
+        "    can_read: ['memory/experience/']\n"
+        "    can_write: ['memory/experience/']\n"
+    ))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    session_id = "pilot-thread"
+    sessions = SessionStore(base=str(tmp_path / "sessions"))
+    sessions.register_session(session_id, "test", str(workspace))
+    platform = PlatformConfig(session_store=sessions, agent_id="a")
+
+    outcomes = {
+        "quoted.txt": [ToolResult("The fixture contains error: expected value")],
+        "unreadable.txt": [ToolResult("Could not read the fixture", "failed", "read_error")],
+        "retry.txt": [
+            ToolResult("ERROR: file temporarily unavailable", "failed", "read_error"),
+            ToolResult("Fixture read succeeded"),
+        ],
+    }
+    responses = [
+        tool_reply(f"call-{index}", "Read", json.dumps({"file_path": filename}))
+        for index, filename in enumerate([*outcomes, "retry.txt"])
+    ]
+    provider = Scripted([*responses, text_reply("Fixture checks finished.")])
+    monkeypatch.setattr(deepinfra, "AsyncOpenAI", lambda *a, **kw: provider)
+    real_build_tools = deepinfra.build_tools
+
+    def execute(arguments):
+        filename = Path(arguments["file_path"]).name
+        return outcomes[filename].pop(0)
+
+    def build_tools(*args, **kwargs):
+        tools = real_build_tools(*args, **kwargs)
+        tools["Read"] = replace(tools["Read"], execute=execute)
+        return tools
+
+    monkeypatch.setattr(deepinfra, "build_tools", build_tools)
+    query = {"query": "", "limit": 10}
+
+    async def post(_text):
+        pass
+
+    async def run():
+        runner = deepinfra.DeepInfraRunner(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        runner.init_agentdb(db, platform)
+        await runner.run_prompt(session_id, str(workspace), "Read the fixtures.", None, post, "m1", platform)
+        live = runner._clients[session_id].tools["failure_index"].handler(query)
+        await runner.close_client(session_id)
+
+        reopened = AgentDB(memory_dir=str(tmp_path), permissions_path=tmp_path / "permissions.yaml")
+        restarted = deepinfra.DeepInfraRunner(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        restarted.init_agentdb(reopened, platform)
+        client, _ = await restarted._get_or_create_client(session_id, str(workspace), None, post, platform)
+        baseline = client.tools["failure_index"].handler(query)
+        messages = list(client.messages)
+        await restarted.close_client(session_id)
+        return reopened, live, baseline, messages
+
+    reopened, live, baseline, messages = asyncio.run(run())
+    asset, = reopened.assets.find(prefix="memory/experience/", type="turn_experience", agent_id="a")
+    assert asset.metadata["session_id"] == session_id
+    history = Path(sessions.base) / "deepinfra_history"
+    path = (Path(sessions.base) / asset.value["archive_ref"]).resolve()
+    assert path.parent == (history / "_turn_evidence").resolve()
+    data = path.read_bytes()
+    assert path.stem == hashlib.sha256(data).hexdigest()
+    entries = json.loads(data)
+    assert len(entries) == 4
+    calls = [call for message in messages for call in message.get("tool_calls", [])]
+    executions = ExecutionLog()
+    for entry in entries:
+        assert calls.count(entry["call"]) == 1
+        assert messages.count(entry["result"]) == 1
+        index = messages.index(entry["result"]) - 1
+        while index >= 0 and messages[index].get("role") == "tool":
+            index -= 1
+        assert index >= 0 and messages[index]["role"] == "assistant"
+        assert entry["call"] in messages[index]["tool_calls"]
+        outcome = entry["observation"]
+        assert entry["call"]["id"] == entry["result"]["tool_call_id"] == outcome["tool_call_id"]
+        executions.record(ExecutionRecord(
+            tool_call_id=outcome["tool_call_id"], tool=outcome["tool"], status=outcome["status"],
+            failure_kind=outcome.get("failure_kind", ""), executed=outcome["executed"],
+        ))
+    records = build_failure_records(messages, session_id=session_id, workspace_id=str(workspace), executions=executions)
+    replay = _make_failure_index(lambda: FailureIndex(records))(query)
+
+    assert "quoted.txt" in baseline and "unreadable.txt" not in baseline
+    assert "quoted.txt" not in replay and "unreadable.txt" in replay
+    assert "retry.txt" in replay and any(record.resolved and "retry.txt" in record.objective for record in records)
+    assert replay == live
+    assert len(provider.sent) == len(responses) + 1
 
 
 def test_persistence_is_observable_after_a_restart(tmp_path):
@@ -278,12 +542,11 @@ def test_session_close_is_safe_with_no_buffer(tmp_path):
     assert "never-used" not in runner._capture
 
 
-def test_session_close_flushes_to_the_store_when_the_contract_supports_it(tmp_path):
-    import asyncio
-
+@pytest.mark.parametrize("case", ["saved", "archive_error", "denied"])
+def test_session_close_requires_durable_authorized_evidence(case, tmp_path, monkeypatch):
     from runners.deepinfra import DeepInfraRunner
 
-    db = _store(tmp_path)
+    db = _store(tmp_path, policy="default_policy: deny\n" if case == "denied" else "default_policy: allow\n")
     if not can_write_durably(db):
         pytest.skip(f"requires atomic replacement ({UPSTREAM})")
 
@@ -296,21 +559,43 @@ def test_session_close_flushes_to_the_store_when_the_contract_supports_it(tmp_pa
     from core.history import JsonFileHistoryStore
 
     store = JsonFileHistoryStore(tmp_path / "histories")
-    store.save(sid, [{"role": "tool", "tool_call_id": "c1", "content": "ok"}])
+    results = [{"role": "tool", "tool_call_id": f"call-{i}", "content": "ok"} for i in range(10)]
+    store.save(sid, results)
+
+    if case == "archive_error":
+        def fail(_entries):
+            raise OSError("test archive failure")
+
+        monkeypatch.setattr(store, "save_turn_evidence", fail)
 
     class _Client:
         session_id = sid
-        messages = [{"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+        messages = results
         session_store = store
         async def disconnect(self): pass
 
     runner._clients[sid] = _Client()
     runner._agent_id = "a"  # the identity the turn is written as
-    buffer_for(runner._capture, sid).record(Occurrence("c1", "Bash", "ok", message_index=0))
+    begin_turn_capture(runner._capture, sid, store_base=tmp_path, runner_name="deepinfra", message_id="m1")
+    capture = buffer_for(runner._capture, sid)
+    for index, result in enumerate(results):
+        call_id = result["tool_call_id"]
+        capture.record(Occurrence(
+            call_id, "Bash", "ok", message_index=index, call={"id": call_id}, result_message=result,
+        ))
 
     asyncio.run(runner.close_client(sid))
 
     stored = db.assets.find(prefix="memory/experience/", agent_id="a")
+    assert sid not in runner._capture
+    if case != "saved":
+        assert stored == []
+        assert _sql(db, "SELECT key FROM memories WHERE key LIKE 'memory/experience/%'") == []
+        assert list(store.directory.glob("_turn_evidence/*.json")) == []
+        return
     assert len(stored) == 1, "an unfinalized turn must still be recorded at session close"
     assert stored[0].value["outcome"] == "interrupted"
-    assert sid not in runner._capture
+    evidence = json.loads((tmp_path / stored[0].value["archive_ref"]).read_text())
+    assert stored[0].value["evidence_omitted"] > 0
+    assert stored[0].value["occurrence_count"] == len(results)
+    assert [entry["result"] for entry in evidence] == results

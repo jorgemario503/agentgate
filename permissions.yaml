@@ -19,8 +19,9 @@ default_agent_scope:
   can_write:
     - "memory/working/"
     - "memory/episodic/"
+    - "memory/experience/"   # passive turn capture with separately authorized reads
     - "memory/org/"
-    - "memory/compaction/"   # checkpoint + compaction summary written on session close
+    - "memory/compaction/"   # persisted handoff summaries
     - "config/agent/learned_prefs/"
   cannot_write:
     - "config/human/"
@@ -30,7 +31,7 @@ default_agent_scope:
     - "memory/episodic/"
     - "memory/long_term/"
     - "memory/org/"
-    - "memory/compaction/"   # retrieve prior compaction summaries/checkpoints
+    - "memory/compaction/"   # explicit access to stored compaction data
 
 agents:
   # No entries are required — every bot is registered via default_agent_scope.

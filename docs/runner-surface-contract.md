@@ -100,11 +100,10 @@ Note `context` covers what used to be four flat modules; the M1 grouping moved `
 `cache_key`, `tool_pipeline` and `tool_compression` inside it. The orchestrator does not name
 either shape — it gets them transitively.
 
-`memory` was added when passive structured observation (SPEC-007 M02) began recording turn
-experiences from `ToolResult` facts. It is imported once per runner at module level and is a
-write-side dependency only. It is standard-library only — no model call, no inference —
-and it is a *write-side* dependency: it never contributes to a provider request. A runner that
-omits it loses observation, not functionality.
+`memory` records turn experience from structured `ToolResult` facts in DeepInfra, Fireworks,
+and Local. It uses the standard library and calls AgentDB through the runner's bound client.
+The shared recall policy imports the experience key prefix from this package and excludes
+those records from generic model recall on all runners.
 
 `injection` was added when turn-context assembly moved out of the three open-model runners into one
 module. It declares which producer contributes which context, and at what scope (session boundary
@@ -132,7 +131,7 @@ Installing `agentgaterunner` pulls these automatically — they are base depende
 | Package | Why it stays an extra |
 |---|---|
 | `claude-agent-sdk` | `runners/claude.py` imports it at module level, so **that module cannot be imported** without it — but `runners/__init__.py` is empty and only the bots import `claude.py`, lazily. The orchestrator never touches it. Verified: absent in a clean install, all three open runners imported fine. |
-| `agentdatabase` | Imported **lazily inside a function** (`core/agentdb.py`), so the runners run without it; governed memory degrades to disabled |
+| `agentdatabase>=0.11.0` | The `full` extra includes it. A host running with memory disabled can import and use the open-model runners without it. AgentGate bot startup reports a missing dependency when governed memory is enabled. |
 
 **Consequence for the orchestrator:** `claude-agent-sdk` must **not** be listed as a requirement of
 an open-model-only deployment, and `agentdatabase` is required only if governed memory is enabled.
@@ -151,6 +150,10 @@ an open-model-only deployment, and `agentdatabase` is required only if governed 
 
 Constraints 1–4 are configuration. Constraint 5 is a rule nothing currently enforces
 (recorded as an accepted limitation in the orchestrator's master spec).
+
+For a host that enables passive capture with a custom AgentDB policy, grant
+`can_write` on `memory/experience/` to the capturing agent. The bundled policy
+keeps read access separately authorized. See the [AgentDB setup](../README.md#agentdb-governed-memory--enabled-by-default).
 
 ---
 

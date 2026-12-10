@@ -259,7 +259,7 @@ def test_compaction_via_the_runner_callback_persists_without_checkpoint(tmp_path
 # ---------------------------------------------------------------------------
 
 def _agentdb_store(tmp_path):
-    """A real AgentDB 0.10.0 store, as AgentGate configures it."""
+    """A real AgentDB store with readable test records."""
     from agentdb import AgentDB
 
     policy = tmp_path / "permissions.yaml"
@@ -431,33 +431,40 @@ def test_the_runner_wires_the_summary_exclusion(runner_name, tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("runner_name", ALL_RUNNERS)
-def test_session_b_gets_ordinary_memory_but_not_a_summary(
+def test_session_b_gets_ordinary_memory_without_summary_or_experience(
     runner_name, tmp_path, monkeypatch,
 ):
     """Through each runner's wired middleware: B keeps its ordinary memory.
 
-    Session A compacts and persists a summary. Session B asks a query that matches
-    both it and an ordinary record. A's handoff must not arrive; the ordinary record
-    must.
+    Session B's query matches the handoff, turn experience, and ordinary memory
+    written in session A. Only the ordinary memory belongs in the prompt.
     """
     import asyncio
 
     import core.config as config
+    from core.memory.observe import CaptureBuffer, Occurrence, persist_turn_experience
 
     monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
 
     store = _agentdb_store(tmp_path)
     _ordinary(store)
     _store_a_summary(store, "A")
+    capture = CaptureBuffer(session_id="A")
+    capture.record(Occurrence("call-1", "Bash", "ok", message_index=2))
+    experience = persist_turn_experience(
+        store, capture.take_turn(turn_num=1, outcome="completed"),
+        session_id="A", agent_id="agentgate",
+    )
+    assert experience is not None
 
     platform = _platform(tmp_path)
     runner = _runner(runner_name)
     runner.init_agentdb(store, platform)
     middleware = runner._agentdb_middleware
 
-    query = "migration objective decisions index checklist upgrade"
+    query = "migration objective decisions index checklist upgrade Bash turn experience"
 
-    # Premise: the summary really is recallable for this query without the exclusion.
+    # Both excluded records must match before the runner applies its policy.
     from agentdb.adapters.middleware import AgentDBMiddleware
     from agentdb.adapters.capabilities import SERVERLESS_CAPABILITIES
 
@@ -470,6 +477,7 @@ def test_session_b_gets_ordinary_memory_but_not_a_summary(
     assert any(r.key.startswith("memory/compaction/summary/") for r in raw.records), (
         "the query does not reach the persisted summary; the assertion below is vacuous"
     )
+    assert any(r.key == experience.key for r in raw.records)
 
     messages, _ = asyncio.run(middleware.prepare_turn_async(
         user_query=query, session_id="B", working_dirs=[str(tmp_path)],
@@ -479,6 +487,8 @@ def test_session_b_gets_ordinary_memory_but_not_a_summary(
     assert "migration index checklist covers the upgrade" in rendered, (
         f"{runner_name}: ordinary memory did not reach session B"
     )
+    assert experience.key not in rendered
+    assert "occurrence_count" not in rendered
     for fragment in ("Objective:", "Decisions:", ScriptedProvider.SUMMARY):
         assert fragment not in rendered, (
             f"{runner_name}: session A's handoff reached session B ({fragment!r})"

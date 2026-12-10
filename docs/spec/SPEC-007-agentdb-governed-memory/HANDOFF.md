@@ -1,6 +1,6 @@
 # SPEC-007 — handoff to a new agent
 
-**Written:** 2026-12-07 · **Spec version:** 1.0 · **State:** M01 and M02 merged; M03/M04 not started
+**Written:** 2026-12-07 · **Spec version:** 1.0 · **State:** M01 prototype accepted, M02 merged, M03 cleanup implemented locally, M04 open
 **Entry point for a fresh agent:** `docs/spec/SPEC-007-agentdb-governed-memory/spec.md`
 
 > **Read in this order:** this file → `status.md` → `spec.md` (contracts and amendments) →
@@ -15,8 +15,8 @@
 |---|---|---|
 | **M01** contracts + writer + dry-run | **ACCEPTED as a prototype only** — not as the memory model | `milestones/M01-contracts-and-writer/attempts/attempt-001/implementation-report.md` |
 | **M02** passive structured observation | **MERGED** — AgentGate PR #66, merge SHA `05ad0d2` | `milestones/M02-passive-observation/attempt-001-consolidated.md` |
-| **M03** subtraction | **NOT STARTED** | scope in `spec.md` §7 / §A9, `plan.md` |
-| **M04** discovery + overhead | **NOT STARTED** | scope in `spec.md` §7 / §A9 |
+| **M03** subtraction | **Cleanup implemented locally** | [plan](plan.md) and [status](status.md) |
+| **M04** discovery + overhead | **Offline pilot verified** | [DeepInfra restart replay](plan.md#m04-offline-pilot). Live scoped discovery and evaluation remain open. |
 
 **Upstream:** `agentdatabase==0.11.0` published to PyPI from agentdb commit `c4e4a6b` / tag
 `v0.11.0` (PR #26). MCP metadata issue tracked for **0.11.1**.
@@ -26,14 +26,19 @@
 M02 is merged and its **automated** validation is complete (`1706 passed, 6 skipped` at the
 merged tree; the published package was verified from PyPI by artifact hash). What is **not** done:
 
-1. **Deployment has not happened.** The bot has not been restarted onto the merged code.
-2. **No production turn has written a real turn record.** Every write so far was to a temporary
-   store. The first live check is: after a real turn, `memory/experience/<session>/turn-NNNN`
-   exists, exactly one live record per turn, `conflicts` count unchanged.
-3. **Retention is unexercised in production.** Superseded rows accumulate (~584 B logical /
-   ~1 085 B file per archived version) and nothing prunes them. That is by design, but nobody has
-   watched it grow yet.
+1. **Deployment is unverified.** Confirm the running bot includes the current permissions and
+   recall exclusion.
+2. **First-turn persistence is unverified in production.** After a real tool turn, look for
+   `memory/experience/<session-slug>/turn-<turn-id>`, one live record for that key and agent,
+   and an unchanged conflict count. Resolve a sampled reference through the record's `archive_ref`.
+3. **Production retention is unverified.** The temporary-store measurements were about
+   584 B logical and 1,085 B file growth per archived version. The capture writer provides
+   no pruning policy.
 4. **Claude runner is uncovered** — no structured `ToolResult` boundary; deferred.
+
+The bundled policy grants experience writes. Custom scopes must grant
+`memory/experience/` explicitly to enable capture. Every runner excludes the namespace
+from generic model recall, including when an operator configures read access.
 
 ## 3. Decisions in force
 
@@ -53,15 +58,17 @@ their tables). The ones a new agent is most likely to violate:
 | ID | State |
 |---|---|
 | **AC-05** | **OPEN, carried to M03–M04.** Baseline 3 reproducible / 10 deferred / 5 out-of-scope of the 18 reconstructed assets. Any future claim of fixture coverage must quote all three numbers. Exact reproduction target (≥14/18) remains **unmet**. |
-| AC-01…AC-04, AC-06…AC-14 | satisfied; see `spec.md` §B6 and the M02 final report for the mapping |
+| AC-03 | broader default-path bypass is deferred until there is evidence it helps an existing consumer. |
+| AC-07 | scoped discovery belongs to M04. The offline replay verified one same-session fixture with an explicit read grant. |
+| AC-08 | structured work metadata replaces the prose producers locally. Scripted tests verify session summaries, outcomes, and conflicts. |
+| AC-01, AC-02, AC-04, AC-06, AC-09…AC-14 | covered by the M01/M02 validation. See `spec.md` §B6 and the consolidated report. |
 
-## 5. Known staleness in the spec (fix opportunistically, do not act on it)
+## 5. Subtraction already delivered
 
-- `spec.md:393` says M03 "removes `_retire_previous`". **That already happened** in subtraction S3;
-  the function no longer exists. M03's remaining scope is prose-producer removal and bypassing
-  scoring/decay/conflict/consolidation on the default path.
-- `status.md` records M02 as "ACCEPTED for final review" at `185d283`. It is now merged at
-  `05ad0d2`. Treat this file as the authoritative status until `status.md` is corrected.
+M02 removed `_retire_previous` in subtraction S3. M03 replaces the assistant-reply
+scans used for work context and directories. It also removes the per-runner
+experience persistence wrappers (S5). Existing AgentDB retrieval and lifecycle
+policies remain in effect.
 
 ## 6. Report consolidation — done
 
@@ -79,26 +86,10 @@ Every measured figure from the originals is preserved in the consolidated record
 progression (1597→1706), per-turn overhead (p50 1.210 ms), storage (584 B logical / 1 085 B file
 per archived version, 1.86×), the 13-vs-25 production LOC split, and the seven known limitations.
 
-## 7. Accessibility defect — must be fixed before handoff
+## 7. Handoff files
 
-`docs/spec` is **gitignored** (`.gitignore:12`), so spec files exist in the repo only because they
-were force-added individually. Two consequences found by inspecting what a fresh clone actually
-contains:
-
-| File | Status |
-|---|---|
-| `milestones/.../M02-passive-observation/attempts/attempt-001/operations.md` | **UNTRACKED** — a fresh agent gets no activation or rollback procedure |
-| `docs/spec/agentdb-scoped-learned-knowledge.md` | **UNTRACKED** — and `spec.md` links to it in two places, so those links dangle |
-
-**Fix (not applied here, per "do not modify"):**
-
-```
-git add -f docs/spec/SPEC-007-agentdb-governed-memory/milestones/M02-passive-observation/attempts/attempt-001/operations.md
-git add -f docs/spec/agentdb-scoped-learned-knowledge.md
-git add -f docs/spec/SPEC-007-agentdb-governed-memory/HANDOFF.md
-```
-
-Until that is done, "the workspace is accessible to a fresh agent" is **not** true.
+The handoff, activation procedure, and earlier scoped-knowledge design are tracked and
+available in a fresh clone.
 
 ## 8. Dependency — resolved: range in `requirements.txt`, no constraints file
 
@@ -118,10 +109,8 @@ the agent runs normally, and the reason is reported. So an operator who installs
 is safe (`replace=` is present), and one who somehow installs an older package loses capture
 without losing the agent.
 
-**Caveat retained:** CI installs from the range and does not assert the resolved version. If a
-future 0.12.x changes the contract, CI would not catch it before a runner did. The mitigation is
-the runtime check above, and — if that is judged insufficient — a CI assertion rather than a
-pinned dependency.
+CI installs from the range and checks the installed package for atomic replacement, exact
+recall exclusions, and managed-guidance lookup before running tests.
 
 ## 9. What a new agent must not do without new authorization
 
