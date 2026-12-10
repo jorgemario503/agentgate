@@ -29,9 +29,11 @@ from core.memory.observe import (
     STATUS_COMPLETED,
     STATUS_INTERRUPTED,
     CaptureBuffer,
+    MAX_TURN_RECORD_BYTES,
     Occurrence,
     can_write_durably,
     experience_key,
+    experience_size,
     persist_turn_experience,
 )
 
@@ -238,6 +240,83 @@ def test_open_model_turn_identity_and_evidence(backend, scenario, tmp_path, monk
     if scenario in ("trim", "compact"):
         active_history = JsonFileHistoryStore.for_runner(sessions.base, backend).load("thread")
         assert all(message.get("tool_call_id") != "call-one" for message in active_history)
+
+
+def test_deepinfra_file_heavy_turn_survives_restart_and_redelivery(tmp_path, monkeypatch):
+    from core import config
+    from core.sessions import SessionStore
+    from runners import deepinfra
+    from runners.base import PlatformConfig
+    from tests.test_tool_dispatch_integrity import Scripted, text_reply, tool_reply
+
+    monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "fixture")
+    db = _store(tmp_path)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    files = [workspace / f"{i:02d}-{'file-detail-' * 10}.txt" for i in range(12)]
+    for path in files:
+        path.write_text("test result\n")
+    session_id = "file-heavy-thread"
+    sessions = SessionStore(base=str(tmp_path / "sessions"))
+    sessions.register_session(session_id, "test", str(workspace))
+    platform = PlatformConfig(session_store=sessions, agent_id="a")
+    prefix = "memory/experience/"
+
+    async def post(_text):
+        pass
+
+    async def deliver(database, delivery):
+        responses = [
+            tool_reply(f"{delivery}-{index}", "Read", json.dumps({"file_path": str(path)}))
+            for index, path in enumerate(files)
+        ]
+        provider = Scripted([*responses, text_reply("Fixture reads finished.")])
+        monkeypatch.setattr(deepinfra, "AsyncOpenAI", lambda *a, **kw: provider)
+        runner = deepinfra.DeepInfraRunner(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")
+        runner.init_agentdb(database, platform)
+        await runner.run_prompt(session_id, str(workspace), "Read the fixtures.", None, post, "m1", platform)
+        await runner.close_client(session_id)
+        assert not provider.responses
+
+    def check_archive(body, delivery):
+        assert experience_size(body) <= MAX_TURN_RECORD_BYTES
+        assert body["occurrence_count"] == body["calls"] == len(files)
+        assert body["tools"] == {"Read": len(files)}
+        assert body["by_status"] == {"ok": len(files)}
+        assert body["file_counts"] == {"read": len(files)}
+        assert body["evidence"]
+        assert len(body["evidence"]) + body["evidence_omitted"] == len(files)
+        entries = json.loads((Path(sessions.base) / body["archive_ref"]).read_text())
+        assert len(entries) == len(files)
+        for index, (entry, path) in enumerate(zip(entries, files)):
+            call_id = f"{delivery}-{index}"
+            assert entry["call"]["id"] == entry["result"]["tool_call_id"] == call_id
+            assert entry["observation"]["outcome"]["path"] == str(path.resolve())
+            assert "test result" in entry["result"]["content"]
+        for ref in body["evidence"]:
+            assert ref["tool_call_id"] == entries[ref["message_index"]]["result"]["tool_call_id"]
+
+    asyncio.run(deliver(db, "original"))
+    first, = db.assets.find(prefix=prefix, agent_id="a")
+    check_archive(first.value, "original")
+
+    restarted = _store(tmp_path)
+    recovered, = restarted.assets.find(prefix=prefix, agent_id="a")
+    assert recovered.id == first.id
+    check_archive(recovered.value, "original")
+    asyncio.run(deliver(restarted, "redelivery"))
+
+    reopened = _store(tmp_path)
+    replacement, = reopened.assets.find(prefix=prefix, agent_id="a")
+    assert replacement.key == first.key
+    assert replacement.id != first.id
+    check_archive(replacement.value, "redelivery")
+    versions = _sql(reopened, "SELECT archived, value FROM memories WHERE key = ?", (first.key,))
+    original, = [row for row in versions if row["archived"]]
+    assert len(versions) == 2
+    check_archive(json.loads(original["value"]), "original")
+    assert _sql(reopened, "SELECT COUNT(*) AS count FROM conflicts") == [{"count": 0}]
 
 
 def test_failure_index_restart_pilot_replays_saved_evidence(tmp_path, monkeypatch):

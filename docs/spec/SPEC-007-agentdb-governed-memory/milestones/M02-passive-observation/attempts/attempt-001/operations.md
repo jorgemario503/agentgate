@@ -39,7 +39,7 @@ filters by the same identity for both authorization and authorship.
 | History preserved | count rows for the exact `(key, agent_id)` with `archived = 1` | one archived row per replacement |
 | No duplicates on repeat | retry persistence for the same session and turn key | still 1 live record, conflicts unchanged |
 | Conflicts not created | `select count(*) from conflicts` | unchanged (neutral path creates none) |
-| Size stays near target | measure serialized value size | 1 KB target, with evidence capped at eight references |
+| Size stays near target | measure serialized value size | 1 KiB target, with evidence capped at eight references |
 
 A current record has `turn_id` and `archive_ref`. Open `archive_ref` relative to the
 platform session base. Each `message_index` selects an entry in that JSON array. Verify the
@@ -48,6 +48,12 @@ The `result` is the provider-facing tool message. When an original artifact was 
 observation includes its ID. The file contains all captured entries, including those omitted
 from the bounded AgentDB record. A redelivery can update the live record and preserve the
 earlier evidence file. This identity governs persistence and does not deduplicate tool execution.
+
+When file details would crowd out the first inline evidence reference, new records
+store exact `file_counts` and leave `files` empty. The counts include confirmed
+read, write, and edit operations with paths, including repeated operations on
+the same path. The archive holds the full path and outcome for each operation.
+See the [first live capture sample](../../../../M02-operational-assessment.md).
 
 Legacy `turn-NNNN` records still use indexes into the saved conversation history and can have
 unresolvable references after that history was trimmed. No migration rewrites legacy records.

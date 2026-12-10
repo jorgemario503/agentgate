@@ -48,8 +48,7 @@ MAX_EVIDENCE_REFS = 8
 #: Compact references used by legacy bodies and optional artifact hints.
 MAX_REF_FIELD_CHARS = 24
 
-#: Soft ceiling for one turn record. Exceeding it drops references (never
-#: counts, never the occurrence_count) until the body fits.
+#: Target for one turn record, including the inline evidence references.
 MAX_TURN_RECORD_BYTES = 1024
 
 #: Entries retained per status/tool map when the record still exceeds the
@@ -190,7 +189,15 @@ class CaptureBuffer:
             "producer": PRODUCER_LIVE,
             "inferred": False,
         }
-        # Soft ceiling: shrink references (never counts) until the record fits.
+        if archive_ref and body["files"] and experience_size({
+            **body, "evidence": refs[:1], "evidence_omitted": len(refs) - 1,
+        }) > MAX_TURN_RECORD_BYTES:
+            # Prefer a usable evidence reference to repeating file paths.
+            # The archive already has every path and its corresponding result.
+            body["files"] = {}
+            body["file_counts"] = _file_facts(items, counts_only=True)
+            body["truncated"] = True
+
         while experience_size(body) > MAX_TURN_RECORD_BYTES and body["evidence"]:
             body["evidence"].pop()
             body["evidence_omitted"] += 1
@@ -215,7 +222,7 @@ class CaptureBuffer:
         print(f"[memory] {message}")
 
 
-def _file_facts(items: list) -> dict:
+def _file_facts(items: list, *, counts_only: bool = False) -> dict:
     """File operations that were *directly observable* in a structured outcome.
 
     Only what the tool reported: never a path guessed from prose.
@@ -233,6 +240,10 @@ def _file_facts(items: list) -> dict:
             writes.append({"path": path, "bytes": o.outcome.get("bytes_written", 0)})
         elif o.tool == "Edit":
             edits.append(path)
+    if counts_only:
+        return {kind: len(entries) for kind, entries in (
+            ("read", reads), ("written", writes), ("edited", edits),
+        ) if entries}
     facts: dict = {}
     if reads:
         facts["read"] = sorted(set(reads))[:MAX_EVIDENCE_REFS]
