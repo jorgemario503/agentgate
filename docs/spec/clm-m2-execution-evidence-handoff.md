@@ -651,6 +651,10 @@ reader can tell "not yet" from "not wanted".
 | **`failure_index` on Local / Fireworks** | Either runner enables the tool. Both would need the same one-line `_failure_index_source` wiring; neither builds it today. |
 | **Structured evidence for context reduction** | The reduction classifier (`protected_indices`, the checkpoint digest, `failure_flags`) is deliberately left on text, because that path has no `ExecutionLog` in scope at projection time. Reopen only with a consumer that has the records to hand. |
 
+The [SPEC-007 offline replay pilot](SPEC-007-agentdb-governed-memory/plan.md#m04-offline-pilot)
+later verified that the saved evidence can reproduce the live `failure_index` verdicts on a
+scripted session. The shipped runner still uses the fallback after restart.
+
 Not in this document's scope, tracked in [`handoff/master-spec-tool-first-memory.md`](../../handoff/master-spec-tool-first-memory.md) and
 [`handoff/continuity-slice-spec.md`](../../handoff/continuity-slice-spec.md): managed-guidance
 activation, missing-handoff recovery, replay reduction, episodic deduplication,

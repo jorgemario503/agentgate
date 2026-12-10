@@ -145,7 +145,7 @@ AGENTDB_PERMISSIONS_PATH = os.environ.get("AGENTDB_PERMISSIONS_PATH", "permissio
 # -------------------------
 # A maintainer maps an exact repository + task type to one AgentDB record key:
 #   AGENTGATE_MANAGED_GUIDANCE=komper:bug_fix:memory/guidance/komper/bug-fix
-# The instruction is read with AgentDB.select_unique() (0.9.0+), so AgentDB's read
+# The instruction is read with AgentDB.select_unique(), so AgentDB's read
 # policy applies and the key must resolve to exactly one live record; the record's
 # own scope must then match exactly. At most one instruction is sent per turn
 # through the ephemeral context. Empty means the feature is off, and an agentdb
@@ -246,8 +246,8 @@ def managed_guidance_report():
 # Consolidation synthesis (llm_fn): OFF by default. When enabled AND a
 # consolidation model is configured ({PREFIX}_CONSOLIDATION_MODEL or a global
 # CONSOLIDATION_MODEL), AgentGate passes an llm_fn to end_session so consolidation
-# can synthesize a canonical instead of copying. Inert until the upstream
-# auto-consolidation dispatch is fixed (agentdb package spec §1); safe on/off.
+# can synthesize a canonical instead of copying. AgentDB's automatic consolidation
+# is configured separately via profile.consolidation in memory.yaml.
 AGENTDB_CONSOLIDATION_ENABLED = os.environ.get(
     "AGENTDB_CONSOLIDATION_ENABLED", "false"
 ).lower() in ("true", "1", "yes")

@@ -125,6 +125,35 @@ def test_whatsapp_handle_message_blocks_unauthorized(monkeypatch):
     assert any("not authorized" in m[1].lower() for m in sent)
 
 
+@pytest.mark.parametrize("incoming_id", ["chat-message", {"_serialized": "chat-message"}])
+def test_whatsapp_webhook_forwards_the_message_id(incoming_id, monkeypatch, tmp_path):
+    from bots import whatsapp
+    from core.sessions import SessionStore
+
+    sessions = SessionStore(base=str(tmp_path))
+    sessions.register_session("12345", "12345", str(tmp_path))
+    received = []
+
+    class Runner:
+        async def run_prompt(self, **kwargs):
+            received.append(kwargs["message_id"])
+            return "ok", None
+
+    async def send(_phone, _text):
+        pass
+
+    monkeypatch.setattr(whatsapp, "_whatsapp_store", sessions)
+    monkeypatch.setattr(whatsapp, "_runner", Runner())
+    monkeypatch.setattr(whatsapp, "send_whatsapp", send)
+    monkeypatch.setattr(whatsapp.commands, "is_allowed", lambda _platform, _user: True)
+    asyncio.run(whatsapp._process_webhook({
+        "event": "onmessage",
+        "data": {"from": "12345@c.us", "body": "hello", "id": incoming_id},
+    }))
+
+    assert received == ["chat-message"]
+
+
 def test_whatsapp_port_override_updates_derived_webhook_url(monkeypatch):
     """--port must propagate to WPPCONNECT_WEBHOOK_URL.
 

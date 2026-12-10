@@ -21,9 +21,8 @@ which turns any slash-shaped fragment of prose or of an injected prompt into a
 None exist. The model then reported them as noise and stopped trusting the
 block — which also cost it the one entry that was real.
 
-This module keeps the text scan (it is the only evidence available for a
-stateless runner, which sees tool *results*, not tool *arguments*) but adds the
-three checks the original lacked:
+The repo map uses this scan for directory hints from user messages. Work context
+uses structured file tool results. The text scan applies three checks:
 
 * **Structural.** Reject fragments — `...`, trailing `..`, and paths with a
   repeated empty or dotted segment.

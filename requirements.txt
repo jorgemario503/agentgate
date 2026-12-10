@@ -23,16 +23,8 @@ openai>=1.0.0,<3.0.0
 
 # AgentDB governed memory — required (enabled by default).
 # Distribution name is `agentdatabase`; the import name remains `agentdb`.
-# 0.5.0 is memory-only: skill management APIs were removed from AgentDB core.
-# 0.7.0 adds: default_agent_scope (permissions), build_llm_fn (consolidation
-# synthesis), profile.consolidation, capture.track_directories, working_dirs on
-# checkpoint/summary/finalize, and the auto-consolidation agent_id fix.
-#
-# 0.11.0 is the validated release for M02: it adds atomic asset replacement
-# (db.assets.put(..., replace=True)) and the mcp 2.x compatibility fix. M02's
-# writer refuses rather than appending duplicates if the installed package lacks
-# that contract, so an older package disables memory capture without failing the
-# agent. Verified end to end against the PyPI artifact.
+# 0.11.0 adds the atomic asset replacement required for passive turn capture.
+# Runner recall also uses the middleware's exact key-prefix exclusions.
 agentdatabase>=0.11.0
 
 # Fireworks runner uses the openai package above — no vendor SDK required.

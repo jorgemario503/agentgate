@@ -5,28 +5,28 @@ Every other document that describes injection — `README.md`, `ARCHITECTURE.md`
 `docs/context-efficiency.md`, `docs/skills.md`, `docs/runner-surface-contract.md` — must
 agree with this table. Where they disagree, this file wins and they are corrected.
 
-Last verified against code: commit `a317a35`, agentdatabase 0.8.0.
+Current runtime behavior is documented for AgentDB 0.11.0. Section 6 preserves
+the earlier observations measured at `a317a35` with AgentDB 0.8.0.
 
 ---
 
 ## 1. The ownership rule
 
-**AgentDB generates memory assets. AgentGate decides prevalence and injection.**
+**AgentDB authorizes, stores, and retrieves memory. AgentGate records tool outcomes
+and decides what reaches the model.**
 
 | Question | Owner |
 |---|---|
-| What records exist, and what is in them | **agentdb** |
+| Persisted memory and lifecycle | **agentdb** |
+| Structured tool outcomes and turn-experience records | **agentgate** (`core/memory/observe.py`), written through AgentDB |
 | Which records a retrieval returns, and their ranking | **agentdb** |
-| Which of those are *sent to the model*, and on which turn | **agentgate** (`core/injection.py`) |
+| Which records reach the model, and on which turn | **agentgate** (`core/context/recall_exclusion.py` and `core/injection.py` for open-model context assembly) |
 | What a skill catalog contains | **agentgate** (reads operator files) |
 | What the repo map contains | **agentgate** |
 | Which session event opens a boundary | **agentgate** (`core/sessions.py`) |
 
-**The test for every defect:** *is this a generation problem or a prevalence problem?* If
-the record is wrong, empty, or never written — it is agentdb's. If a correct record reaches
-the model at the wrong time, or is dropped when it should be sent — it is agentgate's. A
-patch in agentgate to compensate for a generation defect is wrong by default, because it
-hides the defect from every other consumer.
+Trace an incorrect or missing record to its producer. Check the AgentDB policy
+for denied reads or writes and the AgentGate recall rules for what appears in a prompt.
 
 ---
 
@@ -43,8 +43,9 @@ but not sent.
 | `repo_map` | agentgate `build_repo_map_segment` | agentgate | boundary | `## Repository map (overview; read exact source with Read/Grep)` |
 | `skills_nudge` | agentgate `build_recommendation_nudge` | agentgate | every turn (Mode B only) | `## Suggested skills for this turn` |
 | `skills manifest` | agentgate `build_manifest` | agentgate | session (via system prompt) | `## Available skills` |
-| `memory_records` (episodic + canonical) | **agentdb** `retrieve()` | agentgate | every turn | `## Relevant memory for this turn` |
-| `compaction_summary` | **agentdb** `write_compaction_summary` | agentgate | resume | `## Summary of earlier work in this session` |
+| `memory_records` (episodic + canonical) | **agentdb** `retrieve()` | agentgate | every turn, when the middleware has eligible context | `## Relevant memory for this turn` on open-model runners |
+| `compaction_summary` | **agentdb** `write_compaction_summary` | agentgate | never via generic recall. A retained transcript can carry its own handoff. | — |
+| `turn_experience` | agentgate `persist_turn_experience` via AgentDB | agentgate | never via generic recall | — |
 | `compaction_checkpoint` | **removed in agentdb 0.8.0** | agentgate | **never** | — |
 | `workspace` snapshot | **agentdb** `_build_workspace_block` | agentdb capability | boundary | `## Workspace` |
 | `work_context` | **agentdb** `_build_work_context_block` | agentdb capability | every turn | `## Current work context` |
@@ -52,6 +53,10 @@ but not sent.
 **Note on `workspace` / `work_context`:** neither is routed through `core/injection.py`
 yet. They arrive inside the `prepare_turn_async` blob and agentdb supplies their headings
 and their capability gates. See §6 for the gap.
+
+Open-model runners populate the underlying AgentDB work log and observed directories
+from successful Read, Write, and Edit results. AgentDB still uses the work log for
+session summaries. Repository hints for the repo map continue to come from user history.
 
 ---
 
@@ -62,7 +67,7 @@ and documented per backend.
 
 | | Open models (`deepinfra`, `fireworks`, `local`) | Claude SDK (`claude`) |
 |---|---|---|
-| Injection surface | `ephemeral_context` (a `system` message before the last user turn) | **none** |
+| Injection surface | `ephemeral_context` (a `system` message before the last user turn) | `enriched_prompt` can include AgentDB context |
 | System prompt | agentgate builds it fully (`build_system_prompt`) | preset `claude_code` + `build_hard_rules()` only |
 | History | agentgate's own JSON store | SDK-managed transcript |
 | Resume | `build_resume_block` re-supplies the tail | native `resume=` UUID |
@@ -72,9 +77,9 @@ and documented per backend.
 | Tool-result compression | applies | **does not apply** |
 | AgentDB capabilities | `SERVERLESS_CAPABILITIES` / `LOCAL_CAPABILITIES` | `CLAUDE_CAPABILITIES` |
 
-**Consequence:** "inject at the session boundary" is an open-model concept. Claude has no
-per-turn injection surface at all, so a parity PR cannot reuse `core/injection.py` as-is — it
-needs a different seam (`enriched_prompt`, already used for its memory merge).
+The session-boundary assembly in `core/injection.py` applies to the open-model runners.
+Claude merges AgentDB context into its user prompt. All four apply the same exclusions
+for `memory/compaction/summary/` and `memory/experience/` before rendering records.
 
 ---
 
@@ -108,7 +113,7 @@ backend *and* per platform, because "one turn" means very different spans across
 |---|---|---|---|
 | First ever message | `SESSION_START` | yes | orientation, repo map, memory, workspace |
 | Message after `/stop` | `SESSION_START` | yes | same — `/stop` deletes the row |
-| Process restart, row survives | `SESSION_RESUME` | yes | orientation, repo map, memory, compaction summary, workspace |
+| Process restart, row survives | `SESSION_RESUME` | yes | orientation, repo map, eligible memory, workspace. A retained handoff stays in the transcript. |
 | Turn after a failed turn closed the client | `SESSION_RESUME` | yes | same |
 | Reaper notified idleness | `SESSION_RESUME` | yes | same, with a distinct **opener** (`⏰ Session went idle — resuming`) |
 | Any later turn in an open session | `SESSION_WARM` | **no** | per-turn assets only (memory, work context, nudge) |
@@ -119,9 +124,12 @@ and no injection decision.
 
 ---
 
-## 6. Known disconnections (as of `a317a35`)
+## 6. Historical observations at `a317a35`
 
-Facts, not proposals. Each is classified by §1's test.
+These observations describe the AgentDB 0.8.0 assessment. In the current
+turn-experience path, AgentGate records repository and environment metadata when
+available. Repository and task metadata scope records by applicability. AgentDB
+uses its own policy to authorize access.
 
 | # | Disconnection | Owner | Evidence |
 |---|---|---|---|
@@ -130,14 +138,12 @@ Facts, not proposals. Each is classified by §1's test.
 | D3 | `min_composite_score` is **0.0** in every capability profile, so the relevance cutoff never runs | **agentdb** (default) / **agentgate** (policy) | `if min_score > 0.0:` is dead; an unrelated query returns 5 records |
 | D4 | The session-topic filter **passes records that have no embedding** | **agentdb** | `if vec is None: kept.append(r)` |
 | D5 | Eligibility **never excludes a record with missing identity** | **agentdb** (by design: "unknown is not a match") | deliberate, but it means unscoped records are immortal candidates |
-| D6 | Consolidation is **disabled** and defaults to `since_hours=24` | **agentgate** (config) | `AGENTDB_CONSOLIDATION_ENABLED=false`; 0 canonicals exist |
+| D6 | AgentGate's session-close synthesis was off in the assessed deployment | **agentgate** (config) | `AGENTDB_CONSOLIDATION_ENABLED=false` |
 | D7 | `workspace` / `work_context` are declared in `ASSET_SCOPES` but **not routed** through `core/injection.py` | **agentgate** | they arrive inside the `prepare_turn_async` blob |
 | D8 | `task_type` has **no source** | **agentgate** | nothing derives it; not modelled |
 
-**D1 is the load-bearing one.** `repository_id` and `workspace_id` are the identity
-`retrieve(scope=...)` filters on, and they are never written, so a scope supplied by the
-caller cannot exclude anything. Fixing that in agentgate would be a patch over an agentdb
-defect.
+In the audited store, the missing repository and workspace metadata prevented
+`retrieve(scope=...)` from excluding unscoped records on those fields.
 
 **D2 was investigated and closed.** An earlier reading of the live store suggested
 `working_dirs` was never populated, which would have blocked scoping entirely. That was

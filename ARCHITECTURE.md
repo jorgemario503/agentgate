@@ -61,7 +61,8 @@ would also need belongs in `core/`.
 | `cache_key.py` | Provider allowlist for session-scoped prompt cache keys. |
 | `approvals.py` | The async approval/answer gate and the in-memory auto-approve set. |
 | `commands.py` | `CommandSpec` registry, `parse_command`, `dispatch`, and every command implementation. |
-| `agentdb.py` | Optional governed-memory integration surface. |
+| `agentdb.py` | Governed-memory startup, enabled by default, and shared runner delegation. |
+| `memory/` | Structured tool observation, durable turn records, and parent-asset contracts. |
 | `reasoning/` | Static registry of per-model reasoning parameter shapes plus resolution. |
 
 Nothing in `core/` may import from `bots/`. Runners are reached through the
@@ -153,8 +154,8 @@ only when absent silently discarded every freshly built prompt.
 ### Turn context injection
 
 > **Source of truth:** [`docs/injection-ground-truth.md`](docs/injection-ground-truth.md) holds
-> the complete asset table, the ownership rule (agentdb generates, AgentGate decides
-> prevalence), the open-model/Claude and Slack/Telegram/WhatsApp splits, and the compression
+> the complete asset table, how AgentGate routes AgentDB context,
+> the open-model/Claude and Slack/Telegram/WhatsApp splits, and the compression
 > matrix. This section expands it; where they differ, the ground truth wins.
 
 `core/injection.py` decides what extra context a turn carries. Producers emit
@@ -169,8 +170,9 @@ silently replace another.
 | agentgate | `repo_map` | session boundary |
 | agentgate | `skills_nudge` | every turn |
 | agentdb | `memory_records` | every turn |
-| agentdb | `compaction_summary` | session resume |
+| agentdb | `compaction_summary` | excluded from generic recall |
 | agentdb | `compaction_checkpoint` | never |
+| agentgate via agentdb | `turn_experience` | excluded from generic recall |
 | agentdb | `workspace` | session boundary |
 | agentdb | `work_context` | every turn |
 
@@ -186,21 +188,28 @@ That matters most for Telegram and WhatsApp: their address — and therefore the
 provider cache key — is permanent, so per-session text in the system prompt would
 mutate a long-lived cache lineage at every session start.
 
-AgentDB's assets are split by **what a record describes**, not by which call
-returned it: one retrieval pass mixes all four families. The record key is the
-only reliable classifier — the store's `kind` column is `source` for every row,
-so it cannot tell a compaction checkpoint from an episodic fact.
+AgentGate uses key prefixes to route or exclude recalled records. AgentDB also
+stores a record kind, including `derived_canonical` and `turn_experience`.
 
 | Key prefix | Family | Why that scope |
 |---|---|---|
 | `memory/episodic/` | episodic | written about this session's own work; answers a question |
 | `memory/canonical/` | canonical | derived memory, query-relevant by construction |
-| `memory/compaction/summary/<sid>` | handover note | describes the session's past; useful only to a process that lost the transcript |
+| `memory/compaction/summary/<sid>` | handover note | excluded from generic recall. A resume uses its retained transcript handoff when available. |
 | `memory/compaction/checkpoint/<sid>` | tombstone | carries no content — verified against a real store, where all 16 rows were pure `{"type": "checkpoint"}` stubs |
+| `memory/experience/<session-slug>/turn-<turn-id>` | passive tool-outcome record | written after tool evidence is saved on DeepInfra, Fireworks, and Local. Excluded from generic recall on all four runners. |
 
-Checkpoints are declared `NEVER` rather than silently dropped, so the table says
-what happens to them. Summaries are `SESSION_RESUME`: repeating a handover note
-on every turn of a live session is the same noise as the stubs.
+The platform session base, runner, thread, and transport message ID identify
+an incoming turn. Hosts without a message ID get a generated turn ID. Each
+experience record points to a content-addressed evidence file independent of
+prompt history. Its message indexes refer to captured tool call and result
+pairs in that file. Prompt trimming and compaction continue to affect the
+conversation history only.
+
+Checkpoints are declared `NEVER`. `core/injection.py` retains a `SESSION_RESUME`
+scope for a compaction summary supplied by a caller. The runners' shared recall
+policy filters stored summaries before they reach that assembly path. Recovery
+of a missing transcript handoff is deferred.
 
 ### Session-scoped cache keys
 

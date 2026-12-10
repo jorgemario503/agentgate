@@ -1,10 +1,12 @@
 # SPEC-007 — AgentDB governed memory (parent assets, passive observation, discovery)
 
-**Status:** approval-required (Phase 1+2 deliverable). **No implementation until approved.**
+**Status:** M01 prototype accepted, M02 merged, M03 cleanup implemented locally, M04 open. See [current status](status.md).
 **Evidence base:** [`../agentdb-runtime-assessment.md`](../agentdb-runtime-assessment.md) @ `b59cb3f`.
 **Supersedes as governing input:** [`../agentdb-scoped-learned-knowledge.md`](../agentdb-scoped-learned-knowledge.md)
 (not deleted; its deferred milestones are re-scoped here, its open questions stay open on its own record).
-**Base commit:** `b59cb3f` · **Installed agentdatabase:** 0.10.0 (`4faba34`).
+**Original assessment:** `b59cb3f` with AgentDB 0.10.0 (`4faba34`). AgentGate now requires
+`agentdatabase>=0.11.0`. For the implemented capture contract, see §B5 and
+the [activation guide](milestones/M02-passive-observation/attempts/attempt-001/operations.md).
 
 ---
 
@@ -56,8 +58,8 @@ the tool stream — was never read (§5.4, §13.5), and the only durable write
 | `write_compaction_summary` | called from 3 runners, unreachable, 0 rows | **LEAVE DEAD; do not revive** (DEC-907) |
 | Scoring/reinforce/decay/conflicts/consolidation | still on the `retrieve()` path and the startup sweep | **BYPASS from default path; keep code** (DEC-903) |
 
-**No new agentdatabase release is required for the core milestone.** 0.10.0 already exposes every
-mechanism; what is missing is a *producer*.
+The original assessment assumed a producer could use the candidate 0.10.0 API. M01 found
+that API appended duplicate live records. AgentDB 0.11.0 supplied atomic replacement (§A2).
 
 ## 4. Contracts
 
@@ -93,6 +95,8 @@ Key is derived from a content digest so a repeated observation **replaces** rath
 
 ### 4.3 Passive capture contract (DEC-905, DEC-910)
 
+The original capture proposal below is superseded by the implemented M02 contract in §B5.
+
 Called from `_run_handler` **after** the tool returns, never before, never on prose:
 
 ```
@@ -125,6 +129,8 @@ Routing is **data**, not branches: adding a row must not require touching a runn
 
 ### 4.5 Discovery (DEC-910)
 
+Scoped discovery is M04 work.
+
 `db.assets.find(prefix=…)` + `related()` — insertion order, no ranking, no embedding, no LLM.
 AgentGate surfaces candidates to the model through the **existing** `memory_records` asset in
 `core/injection.py`; selection policy (which repository, which task type, how many) is AgentGate's
@@ -137,7 +143,7 @@ routing table; replacing prose-derived metadata; writing K assets through `db.as
 through the existing injection framework; removal of scoring/reinforce/decay/conflict/consolidation
 from the *default* path while keeping the code; validation against the 38-session dataset.
 
-**Out of scope:** any agentdatabase release; new tables or schema migrations; embeddings;
+**Out of scope:** new tables or schema migrations; embeddings;
 consolidation or synthesis; episode replay; capability selection and recovery logic (stay in
 AgentGate per DEC-911); deployment, merge or paid inference.
 
@@ -158,8 +164,8 @@ AgentGate per DEC-911); deployment, merge or paid inference.
 | ID | Goal | Depends on |
 |---|---|---|
 | **M01** | Record classes + parent asset schema + `db.assets` writer (no hooks yet); validation harness over the 38-session dataset and the 18 reconstructed assets (dry-run: assert derived keys/values, write to a temp store only) | — |
-| **M02** | `on_tool_outcome` hook in the three serverless/local runners, routing table, evidence resolution, session cap | M01 |
-| **M03** | Remove prose metadata producers; bypass scoring/decay/conflict/consolidation on the default path behind a compatibility flag | M02 |
+| **M02** | Structured observation in the three open-model runners, with bounded turn records and durable evidence | M01 |
+| **M03** | Use confirmed file-tool results for work context and share turn finalization. Broader default-path bypass is deferred. | M02 |
 | **M04** | Discovery through `core/injection.py`; measure overhead (§DEC-909) before any storage decision | M03 |
 
 ## 8. Acceptance criteria
@@ -196,8 +202,8 @@ AgentGate per DEC-911); deployment, merge or paid inference.
 
 # Amendment 1 — M01 findings resolved (2026-12-06)
 
-**Status:** incorporated into the approved baseline. M01 code is preserved unchanged at `84731dd`
-(see §A6). M02 does not start until §A3 is accepted upstream and §A2 is implemented.
+M01 code is preserved at `84731dd`. AgentDB 0.11.0 fulfilled M02's upstream prerequisite
+in §A2. Amendment 2 supersedes the proposed promotion and relation rules in this amendment.
 
 ## A1. Q-05 resolved — three levels, not one key set
 
@@ -338,8 +344,9 @@ the summary fields exactly as Q-04 intended.
 | Compaction projection mutates the archive | **no** — 1 096 messages in, 1 096 out, `archive_indices` 0…1095 contiguous |
 | `tool_call_id` present on `tool` messages | 245/245 in the largest archive, 19 368/19 368 overall |
 
-`message_index` is therefore stable across restart **and** across compaction. This satisfies
-the owner's Q-01 condition.
+These measurements covered the original snapshot and DeepInfra's append-only
+projection. Local and Fireworks can rewrite active history during trimming or
+compaction. New records therefore index a separate evidence file (§B5).
 
 ## A7. Historical extraction stays separate from live observation
 
@@ -394,8 +401,8 @@ never validated the whole memory model, and this amendment says so.
 
 | ID | Change |
 |---|---|
-| M02 | Adds turn-level parent experience records; recurrence threshold; relation-based instance links; evidence cap; live/live-vs-archive provenance tag |
-| M03 | Removes the prose metadata producers (`files_written=[]`, regex `files_read`, `key_fact[:120]`) and bypasses scoring/decay/conflict/consolidation on the default path behind a compatibility flag. *(The `_retire_previous` removal originally listed here was completed ahead of schedule in M02 subtraction S3; the function no longer exists.)* |
+| M02 | Adds bounded turn-experience records and a live provenance tag. Amendment 2 removes threshold-based promotion and automatic occurrence links. |
+| M03 | Replaces the prose metadata producers (`files_written=[]`, regex `files_read`, `key_fact[:120]`) with verified file activity and removes the per-runner finalization wrappers. The planned default-path bypass is deferred. M02 already removed `_retire_previous`. |
 | M04 | Measures recurrence discovery via relations (not evidence arrays) |
 
 ## A10. Open questions
@@ -410,8 +417,8 @@ never validated the whole memory model, and this amendment says so.
 
 # Amendment 2 — Q-07…Q-09 resolved; M01 accepted as prototype; M02 prepared
 
-**Status:** approved decisions incorporated. M01 code preserved at `84731dd` (unchanged).
-M02 is **prepared, not started**.
+**Status:** approved decisions incorporated. M01 code is preserved at `84731dd`.
+M02 merged at `05ad0d2`.
 
 ## B1. Q-07 resolved — recurrence is metadata, never promotion
 
@@ -446,9 +453,9 @@ Binding rules:
 
 1. An asset stores at most `MAX_EVIDENCE_REFS = 8` references plus
    `occurrence_count` and `evidence_omitted` (integer).
-2. Recoverability is satisfied by the **archive itself**: every occurrence remains addressable
-   as `(session_id, message_index, tool_call_id)` — no asset is the sole owner of an
-   occurrence. A consumer recovers the remainder by querying the archive for that scope.
+2. Every captured occurrence is recoverable from `archive_ref`. `message_index`
+   and `tool_call_id` identify the entry in that file. Legacy records resolve
+   against conversation history while the corresponding message remains there.
 3. **No `relate()` call is made per occurrence.** Amendment 1 §A1.5 proposed an
    `instance_of` relation per occurrence; that is precisely the "unnecessary materialized
    relationship" the owner excludes. Relations stay available as an explicit, developer-chosen
@@ -495,35 +502,38 @@ promotion, and provenance that distinguishes live observation from archive infer
 
 ### B5.1 Hook
 
-```
-on_tool_outcome(*, session_id, turn_num, message_index, tool_call_id,
-                tool, args, result: ToolResult, artifact_id: str = "") -> None
-```
+DeepInfra, Fireworks, and Local call `core.memory.observe.observe_tool_call` at the
+tool-result boundary. The shared buffer records the observed outcome, tool call,
+provider-facing result, and original artifact ID when available.
 
-- Called by the runner's `_run_handler` **after** the tool returns
-  (`runners/deepinfra.py:994`, `fireworks.py:618`, `local.py:621`).
-- `message_index` is the index the `tool` message **will** occupy; the runner appends it in the
-  same block, immediately after, so the two cannot drift (verified ordering in §A6).
-- **All statuses are recorded**, not only failures: `ok`, `failed`, `skipped`, `text_only`.
-  A success occurrence carries `status`, `tool`, `subject`, `bytes`(text length) and the same
-  evidence reference — that is what makes tool-selection and repetition measurable later.
-- Never raises into the tool path; never calls a model; never writes on the hot path
-  synchronously — it appends to an in-memory buffer flushed at `finalize_turn_async`.
+Observation appends to an in-memory buffer without a model call or database write.
+Turn finalization saves evidence to `<runner>_history/_turn_evidence/` before
+writing experience. Session close can persist outstanding work as `interrupted`.
+A capture failure leaves the turn running. The platform session base, runner,
+thread, and message ID determine the turn key. Hosts without a message ID get a
+generated ID for each new turn. Archive filenames derive from their contents, so
+a retry with different results keeps both sets of evidence addressable.
 
 ### B5.2 What is stored (two levels, per B1/Q-07)
 
 | Level | Record | Bounded by |
 |---|---|---|
 | Occurrence facts | in-memory per session, then the archive | session length |
-| Turn experience | one `db.assets.put` per `(session_id, turn_num)` under `memory/experience/<repo>/<session>/<turn>` | 1 per turn |
+| Turn experience | `db.assets.put(..., replace=True)` under `memory/experience/<session-slug>/turn-<turn-id>` | one live record per key and agent |
 | Knowledge | **nothing automatic** | consumer's choice |
 
-The turn experience body:
+Repository and environment are stored as metadata. `AGENTGATE_ENV` labels runner
+captures and defaults to `local`. The bundled policy allows experience writes.
+Inspection requires read authorization, and all four runners exclude this prefix
+from generic recall. M04 scoped discovery is deferred.
+
+The turn experience body includes:
 
 ```json
 {
   "kind": "turn_experience",
-  "turn": 12,
+  "turn_id": "2e2b84bf053747e2af8dfaffcaffb989",
+  "archive_ref": "ollama_history/_turn_evidence/<sha256>.json",
   "calls": 7,
   "by_status": {"ok": 5, "failed": 2},
   "failure_kinds": {"old_string_missing": 2},
@@ -556,7 +566,7 @@ Adding any deferred kind is one builder + one routing row. No event bus (DEC-910
 
 | Tool | Match | Kind |
 |---|---|---|
-| any | `status in {ok, failed, skipped}` | `tool_occurrence` |
+| any | structured outcome, including success, failure, denial, invalid input, skip, or interruption | `tool_occurrence` |
 | any | `status == failed` | `tool_occurrence` + failure_kind |
 | `Read`/`Write`/`Edit` | `outcome` present | adds `file_occurrence` facts |
 | `skill_read` | always | adds `skill_occurrence` status |
@@ -573,7 +583,7 @@ thresholds, per-occurrence relations, and any change to `core/injection.py`.
 | ID | Criterion | Check |
 |---|---|---|
 | AC-01 | (unchanged) no asset without durable evidence | unit |
-| AC-02 | (unchanged) repeated non-replace write → one live row, zero conflicts | unit |
+| AC-02 | repeated atomic replacement for the same key and author leaves one live row and adds zero conflicts | integration |
 | AC-03 | (unchanged) default path performs no scoring/decay/conflict/consolidation | assertion |
 | AC-04 | (unchanged) capture makes zero model calls | patched client |
 | **AC-05** | **standing, tracked across M02–M04:** the 18 fixtures are classified 3-way and the counts are reported each milestone; exact reproduction target remains ≥14/18 **unmet** until a milestone claims it with evidence | harness |
@@ -584,15 +594,15 @@ thresholds, per-occurrence relations, and any change to `core/injection.py`.
 | **AC-10** | no threshold constant gates a write | `grep RECURRENCE_THRESHOLD → 0`; behaviour test |
 | **AC-11** | evidence ≤8 refs, `occurrence_count` and `evidence_omitted` exact | 20-call turn |
 | **AC-12** | no per-occurrence `relate()` is issued | counts relation records before/after |
-| **AC-13** | each omitted ref is recoverable from the archive by `(session, index, tool_call_id)` | targeted lookup |
+| **AC-13** | omitted entries remain recoverable from `archive_ref` after restart and history reduction | targeted lookup through the runner |
 | **AC-14** | `replace=` used only when the installed agentdb exposes it | feature-detect test |
 
-## B7. Open questions
+## B7. Resolved capture decisions
 
-| ID | Question | Recommendation |
+| ID | Question | Decision |
 |---|---|---|
-| Q-10 | Should the turn experience be written at `finalize_turn_async` or at session close? | **finalize_turn_async** — one per turn keeps it bounded and crash-tolerant |
-| Q-11 | Is `memory/experience/` the right namespace, or should turn records live with session data? | **`memory/experience/`** — discoverable via `assets.find`, excluded from recall until M04 |
+| Q-10 | When is turn experience written? | At turn finalization after archive persistence, with an interrupted-turn flush at session close. |
+| Q-11 | Where do turn records live? | Under `memory/experience/`. AgentDB authorizes explicit reads. The shared recall policy excludes the namespace. |
 
 ---
 

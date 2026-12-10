@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 
-from core.memory.observe import observe_tool_call
+from core.memory.observe import begin_turn_capture, flush_turn_experience, observe_tool_call
 import fnmatch
 import json
 import re
@@ -31,7 +31,7 @@ from core.config import (
     CLAUDE_SETTINGS,
     SDK_ALLOWED_TOOLS,
 )
-from core.agentdb import AgentDBSurface, prune_session_directories
+from core.agentdb import AgentDBSurface, prune_session_directories, record_tool_work_context
 from core.context.cache_key import cache_key_kwargs, retry_without_cache_key
 from core.history import JsonFileHistoryStore
 from core.prompts import (
@@ -119,19 +119,6 @@ def _parse_full_model_id(model_id: str) -> tuple[str, str] | None:
     if len(parts) == 4 and parts[0] == "accounts" and parts[2] == "models":
         return parts[1], parts[3]
     return None
-
-
-import re as _re
-
-
-def _extract_files(text: str) -> list[str]:
-    return _re.findall(r'(?:[\w./\-]+/[\w.\-]+\.\w{1,6}|/[\w./\-]+\.\w{1,6})', text)
-
-
-def _extract_dirs(text: str, workspace_path: str = "") -> list[str]:
-    """Directories the turn mentions that actually exist (see core.context)."""
-    from core.context.dir_evidence import extract_existing_dirs
-    return extract_existing_dirs(text, workspace_path=workspace_path)
 
 
 def resolve_model(value: str | None) -> ModelSpec:
@@ -735,6 +722,7 @@ class FireworksAgentClient:
 
     # --- SPEC-007 M02: passive structured observation -------------------
     async def receive_response(self):
+        capture = self._capture.get(self.session_id)
         for _ in range(self.max_tool_iterations):
             try:
                 data = await self._call_fireworks()
@@ -879,15 +867,16 @@ class FireworksAgentClient:
                     "tool_call_id": tc["id"],
                     "content": result_text,
                 })
-                # SPEC-007 M02: observe at the execution boundary; the index is
-                # exact because the tool message was just appended.
-                observe_tool_call(
-                    self._capture, self.session_id,
-                    tool_call_id=tc["id"], tool=name, status=status,
-                    failure_kind=failure_kind, executed=_executed,
-                    message_index=len(self.messages) - 1,
-                    outcome=(_res.outcome if _res is not None else None),
-                )
+                # Keep the tool call and its result together before history changes.
+                if capture is not None and self._capture.get(self.session_id) is capture:
+                    observe_tool_call(
+                        self._capture, self.session_id,
+                        tool_call_id=tc["id"], tool=name, status=status,
+                        failure_kind=failure_kind, executed=_executed,
+                        message_index=len(self.messages) - 1,
+                        outcome=(_res.outcome if _res is not None else None),
+                        call=tc, result_message=self.messages[-1],
+                    )
                 # F4: execution metadata is recorded in a SEPARATE execution
                 # record, never on the provider-facing message. The message
                 # keeps the exact shape the API expects, so nothing has to be
@@ -1190,9 +1179,11 @@ class FireworksRunner:
         # SPEC-007 M02: flush any buffered turn BEFORE the client is dropped —
         # the write is refused without a durable archive, and the archive can
         # only be saved through the client still registered here.
-        if thread_id in getattr(self, "_capture", {}):
-            self._persist_turn_experience(thread_id, "task_cancelled")
-            self._capture.pop(thread_id, None)
+        if thread_id in self._capture:
+            flush_turn_experience(
+                self._capture, thread_id, task_outcome_type="task_cancelled",
+                db=self._agentdb, agent_id=self._agent_id, clients=self._clients,
+            )
         client = self._clients.pop(thread_id, None)
         if client:
             try:
@@ -1373,47 +1364,21 @@ class FireworksRunner:
                     seen.append(path)
         return seen[:limit]
 
-    def _persist_turn_experience(self, session_id: str, task_outcome_type: str) -> None:
-        """Flush this turn through the shared finalization path. Never raises.
-
-        Order, write gate, scope and buffer cleanup live in
-        ``core.memory.observe.flush_turn_experience``; only this runner's
-        history-save and scope evidence are supplied here.
-        """
-        from core.memory.observe import (
-            flush_session_history, flush_turn_experience, resolve_scope_metadata,
-        )
-
-        workspace = self._session_workspace_paths.get(session_id, "")
-        store_base = getattr(getattr(self, "_platform", None), "session_store", None)
-        store_base = getattr(store_base, "base", "")
-        scope = resolve_scope_metadata(
-            workspace_path=workspace,
-            candidates=(
-                self._repo_candidates(session_id, workspace, store_base)
-                if workspace else None
-            ),
-            # No runner holds environment state; the label resolves from
-            # AGENTGATE_ENV or the single-deployment default (see
-            # ``core.memory.observe.environment_label``). Nothing invented here.
-            environment="",
-        )
-        flush_turn_experience(
-            self._capture, session_id,
-            turn_num=self._turn_counters.get(session_id, 0),
-            task_outcome_type=task_outcome_type,
-            db=self._agentdb,
-            agent_id=getattr(self, "_agent_id", "unknown"),
-            persist_history=lambda: flush_session_history(self._clients, session_id),
-            scope=scope,
-        )
-
     async def run_prompt(
         self, thread_id: str, workspace_path: str, prompt: str,
         resume_session_id, post_fn, message_id=None, platform: PlatformConfig = None,
     ) -> tuple[str, str]:
         if platform is None:
             raise ValueError("platform is required")
+
+        capture = None
+
+        def flush_capture(outcome_type: str) -> None:
+            if capture is not None and self._capture.get(thread_id) is capture:
+                flush_turn_experience(
+                    self._capture, thread_id, task_outcome_type=outcome_type,
+                    db=self._agentdb, agent_id=self._agent_id, clients=self._clients,
+                )
 
         async def _record_outcome(response_text: str, outcome_type: str, outcome_value: float) -> None:
             if self._agentdb_middleware is not None:
@@ -1429,7 +1394,7 @@ class FireworksRunner:
                     print(f"[agentdb] finalize_turn_async error: {e}")
             # SPEC-007 M02 (Q-10): flush after the evidence is durable; the
             # shared path clears the buffer on every terminal outcome.
-            self._persist_turn_experience(thread_id, outcome_type)
+            flush_capture(outcome_type)
 
         async with self._lock_for(thread_id):
             self._current_tasks[thread_id] = asyncio.current_task()
@@ -1484,6 +1449,12 @@ class FireworksRunner:
                     agentdb_memory_parts=_memory_parts,
                     nudge=client.skills_recommendation(prompt),
                 )
+                if self._agentdb is not None:
+                    capture = begin_turn_capture(
+                        self._capture, thread_id, store_base=platform.session_store.base,
+                        runner_name=self.name, message_id=message_id,
+                        workspace_path=self._session_workspace_paths.get(thread_id, workspace_path),
+                    )
                 await client.query(
                     prompt, ephemeral_context=_injections.compose() or None,
                     explicit_skill_message=invocation.explicit_message,
@@ -1501,17 +1472,8 @@ class FireworksRunner:
 
                 response_text = "\n".join(text_parts).strip()
                 if self._agentdb_middleware is not None:
-                    dirs = _extract_dirs(response_text, workspace_path)
-                    files = _extract_files(response_text)
-                    self._agentdb_middleware.report_directories(thread_id, dirs)
                     turn_num = self._turn_counters.get(thread_id, 0)
-                    self._agentdb_middleware.record_turn_context(
-                        session_id=thread_id,
-                        turn_num=turn_num,
-                        files_read=files,
-                        files_written=[],
-                        key_fact=(response_text[:120].split(".")[0] if response_text else ""),
-                    )
+                    record_tool_work_context(self._agentdb_middleware, thread_id, turn_num, capture)
                     self._turn_counters[thread_id] = turn_num + 1
                 await _record_outcome(response_text, "task_complete", 1.0)
                 # Return resume_session_id unchanged — Fireworks uses its own
@@ -1522,6 +1484,7 @@ class FireworksRunner:
                 if thread_id in self._interrupt_requested:
                     await _record_outcome("", "task_cancelled", 0.0)
                     raise TaskInterrupted("Task cancelled by user.")
+                flush_capture("task_cancelled")
                 raise
             except TaskInterrupted:
                 await _record_outcome("", "task_cancelled", 0.0)

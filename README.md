@@ -368,9 +368,8 @@ history from disk by thread id.
 
 ## AgentDB (governed memory — enabled by default)
 
-AgentDB ships with the app (see `requirements.txt`) and is **on by default**:
-the agent gains persistent cross-session memory, governed by
-[`permissions.yaml`](permissions.yaml).
+AgentGate requires `agentdatabase>=0.11.0` and enables governed memory by default.
+AgentDB applies the policy in [`permissions.yaml`](permissions.yaml).
 
 Configuration via `.env` (defaults shown):
 
@@ -378,12 +377,33 @@ Configuration via `.env` (defaults shown):
 AGENTDB_ENABLED=true
 AGENTDB_MEMORY_DIR=./agentdb-workspace
 AGENTDB_PERMISSIONS_PATH=./permissions.yaml
+# Optional turn-record label, defaults to local
+AGENTGATE_ENV=
+# Optional session-close synthesis
+AGENTDB_CONSOLIDATION_ENABLED=false
 ```
 
-Startup **fails loudly** with an actionable message if the package, the
-permissions file, or the memory dir is missing. To run deliberately without
-governed memory, set `AGENTDB_ENABLED=false` (governed memory and the
-`/conflicts` command are then unavailable).
+AgentDB creates the workspace and its `config/memory.yaml` as needed. Startup
+reports a missing dependency, a missing permissions file, or an initialization
+error. Set `AGENTDB_ENABLED=false` to disable governed memory and `/conflicts`.
+
+DeepInfra, Fireworks, and Local record structured tool outcomes under
+`memory/experience/`. Redelivery of the same platform message updates the same
+live experience record. Hosts without a message ID get a new identity for each
+turn. Tool evidence is saved under `<runner>_history/_turn_evidence/` before
+AgentDB receives a reference, so trimming or compacting the conversation
+history leaves that evidence available. With a custom policy, grant
+`can_write` on `memory/experience/` to the agent scopes that capture turns.
+The bundled policy grants writes and leaves reads to separately authorized
+operators. All runners exclude these records from generic model recall. The
+open-model session work log reports files and directories from successful
+Read, Write, and Edit results.
+
+`AGENTDB_CONSOLIDATION_ENABLED` controls session-close synthesis and requires a
+configured consolidation model. AgentDB's automatic consolidation is configured
+separately under `profile.consolidation` in `config/memory.yaml`. To disable that
+automatic job, set `profile.consolidation.enabled: false` in the workspace config
+and retain the other profile settings.
 
 For semantic retrieval, set `embeddings: {enabled: true}` in
 `<AGENTDB_MEMORY_DIR>/config/memory.yaml` and install
@@ -627,7 +647,7 @@ Until such a workflow exists, leave the seam returning `None`.
 ### Withdrawal is a consequence of the per-request lookup
 
 There is no separate withdrawal mechanism. Each request resolves the configured key
-through `AgentDB.select_unique()` (agentdatabase 0.10.0), which returns the sole live,
+through `AgentDB.select_unique()`, which returns the sole live,
 readable record for that key or nothing. So a maintainer withdrawing guidance by
 deleting or re-scoping the record is observed on the **next request** — no cache to
 invalidate, no notification to send. The same lookup reports a missing record, an
@@ -652,21 +672,17 @@ Two caveats worth stating plainly:
 The exclusion is an exact prefix: `memory/team/guidance/migration` is an ordinary key
 and is unaffected.
 
-### Compaction summaries are excluded on every runner
+### Shared recall exclusions
 
-A second namespace is excluded from generic recall, **on every runner** that injects
-recall (DeepInfra, Local, Fireworks, and Claude):
+DeepInfra, Local, Fireworks, and Claude exclude these prefixes from generic recall.
 
 | Prefix | Why |
 |---|---|
 | `memory/compaction/summary/` | A session handover belongs to the session that wrote it. Matching one by wording is the cross-session leak a resume must not have. |
+| `memory/experience/` | Passive turn records are available for authorized inspection. Scoped model discovery is deferred. |
 
-This carries no policy and is not tied to guidance: a summary written by one session
-must not reach another whichever runner reads the store. Unlike the guidance prefix,
-it is applied everywhere rather than DeepInfra-wide.
-
-Excluding the *record* costs nothing on resume — the copy retained in the compacted
-transcript is what a resume reads, and it stays exactly where it is.
+On resume, a handoff already in the compacted transcript remains available. Recovery of a
+missing handoff is deferred.
 
 ## Repo map and `ADDITIONAL_DIRS`
 
@@ -951,7 +967,7 @@ python -c "from core.context.repo_map import build_repo_map_segment as b; \
 agentgate/
 ├── run.py                    # launch one or more bots as subprocesses
 ├── .env.example              # all env vars documented
-├── permissions.yaml          # AgentDB write permissions
+├── permissions.yaml          # AgentDB read and write permissions
 ├── docs/slack-manifest.yaml  # Slack app manifest (tiered scopes)
 │
 ├── prompts/                  # editable prompt text: base.md, hard_rules.md,
