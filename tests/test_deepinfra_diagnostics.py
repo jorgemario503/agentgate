@@ -113,6 +113,57 @@ def _events(capsys):
     return found
 
 
+@pytest.mark.asyncio
+async def test_outbound_history_keeps_matched_calls_and_quoted_output(tmp_path):
+    from copy import deepcopy
+
+    provider = _ScriptedProvider([_completion("Done.")])
+    runner = _runner(tmp_path, provider, tools=[_Tool("Read")])
+    matched = {"id": "done", "type": "function", "function": {"name": "Read", "arguments": "{}"}}
+    unresolved = {**matched, "id": "missing"}
+    result = {"role": "tool", "tool_call_id": "done", "content": "Saved result"}
+    orphan = {**result, "tool_call_id": "orphan"}
+    quoted = {"role": "assistant", "content": f"Example:\n````text\n```\n{LEAKED}\n````"}
+    runner.messages = [
+        {"role": "user", "content": "Old request"},
+        {"role": "assistant", "content": LEAKED},
+        {"role": "assistant", "content": "Reading.", "tool_calls": [matched, unresolved]},
+        result, orphan, quoted,
+        {"role": "user", "content": "Continue"},
+    ]
+    archive = deepcopy(runner.messages)
+
+    await runner._call_deepinfra()
+
+    assert runner.messages == archive
+    assert len(provider.requests) == 1
+    assert provider.requests[0]["messages"] == [
+        archive[0], {**archive[2], "tool_calls": [matched]}, result, quoted, archive[-1],
+    ]
+
+
+@pytest.mark.asyncio
+async def test_persistent_flood_records_each_response_and_stops(tmp_path, capsys):
+    flood = "<\n" * 120
+    provider = _ScriptedProvider([
+        _completion(flood, completion_id="chatcmpl-initial-flood"),
+        _completion(flood, completion_id="chatcmpl-retry-flood"),
+    ])
+    runner = _runner(tmp_path, provider, tools=[_Tool("Read")])
+
+    messages = await _drive(runner)
+
+    assert len(messages) == 1 and messages[0].is_error
+    assert provider.requests[0] == provider.requests[1]
+    events = _events(capsys)
+    assert [(event["event"], event["completion_id"], event["attempt"]) for event in events] == [
+        ("bare_angle_flood", "chatcmpl-initial-flood", 1),
+        ("bare_angle_flood", "chatcmpl-retry-flood", 2),
+    ]
+    assert all(event["tools_present"] for event in events)
+    assert all("content" not in event for event in events)
+
+
 @pytest.fixture(autouse=True)
 def _quiet_env(monkeypatch):
     monkeypatch.setenv("DEEPINFRA_API_KEY", "test")
@@ -265,7 +316,8 @@ async def test_retry_is_correlated_to_the_winning_attempt(tmp_path, capsys):
 
     await _drive(runner)
 
-    assert len(provider.requests) == 2
+    assert len(provider.requests) == 3
+    assert provider.requests[2] == provider.requests[1]
     # The retry dropped the cache key but kept the tools array.
     assert "tools" in provider.requests[1]
     assert "extra_body" not in provider.requests[1]
@@ -410,7 +462,8 @@ async def test_recovery_completion_is_numbered_after_the_original(tmp_path, caps
 
     await _drive(runner)
 
-    assert len(provider.requests) == 2
+    assert len(provider.requests) == 3
+    assert provider.requests[2] == provider.requests[1]
     event = _events(capsys)[0]
     assert event["route"] == "context_limit_recovery"
     assert event["attempt"] >= 2, "a recovered send must never report attempt 1"
@@ -482,8 +535,9 @@ async def test_three_sends_all_recoveries_sent(tmp_path, capsys, monkeypatch):
     await _drive(runner)
 
     event = _events(capsys)[0]
-    assert len(provider.requests) == 3, "the scripted provider saw three sends"
-    assert event["attempt"] == len(provider.requests)
+    assert len(provider.requests) == 4
+    assert provider.requests[-1] == provider.requests[-2]
+    assert event["attempt"] == 3
     assert event["route"] == "context_limit_recovery"
 
 
@@ -507,8 +561,8 @@ async def test_three_sends_with_a_locally_rejected_candidate(tmp_path, capsys, m
     await _drive(runner)
 
     event = _events(capsys)[0]
-    assert len(provider.requests) == 2, "only two bodies reached the provider"
-    assert event["attempt"] == len(provider.requests)
+    assert len(provider.requests) == 3
+    assert provider.requests[-1] == provider.requests[-2]
     assert event["attempt"] == 2
     assert event["route"] == "context_limit_recovery"
 
@@ -532,8 +586,9 @@ async def test_three_sends_cache_retry_then_recovery(tmp_path, capsys, monkeypat
     await _drive(runner)
 
     event = _events(capsys)[0]
-    assert len(provider.requests) == 3, "the scripted provider saw three sends"
-    assert event["attempt"] == len(provider.requests)
+    assert len(provider.requests) == 4
+    assert provider.requests[-1] == provider.requests[-2]
+    assert event["attempt"] == 3
     assert event["attempt"] == 3
     assert event["route"] == "context_limit_recovery"
 

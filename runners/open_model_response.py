@@ -44,21 +44,6 @@ _MIN_WINDOW_REPETITION = 0.75
 #: Two occurrences are a coincidence; three is a pattern.
 _MIN_WINDOW_OCCURRENCES = 3
 
-#: Lines that are nothing but shell/markup punctuation, e.g. a lone ``<``.
-#:
-#: A model that loses the protocol emits these by the hundred between real
-#: sentences: the reply reads as a run of bare ``<`` lines interrupted by
-#: "let me edit ..." preambles. Each line is a unit the user sees, so it counts
-#: toward the flood. ``_units`` used to keep only units that start with a
-#: letter, so a 700-line run contributed *nothing* and the reply was measured as
-#: a two-unit stub that could not be a loop.
-_SYMBOL_LINE = re.compile(r"^[^\w]+$")
-
-#: How long a symbol unit is rendered in the returned list. The exact line is
-#: already preserved in the reply; the unit only has to compare equal to its
-#: neighbours, and a bounded length keeps a pathological single line cheap.
-_SYMBOL_UNIT_MAX_CHARS = 16
-
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n\s*\n|\n")
 
 #: Leading Markdown and list punctuation. A heading such as ``## Auth`` is a
@@ -80,13 +65,17 @@ _MAX_MARKER_SHARE = 0.7
 #: exemption stops applying here — above it the normal rules decide.
 _MAX_MARKER_REPORT_WORDS = 120
 
-#: The message returned when a completion leaks tool-protocol markup.
-#:
-#: Exported so a caller can recognise *this specific* refusal without matching
-#: the string: the DeepInfra diagnostic fires only for this outcome, and a
-#: literal comparison elsewhere would silently stop matching if the wording
-#: ever changed.
 LEAK_MARKUP_ERROR = "The model's reply leaked tool-protocol markup and was not posted."
+REPEATING_REPLY_ERROR = "The model returned a reply that kept repeating itself."
+
+
+def malformed_reply_kind(content: object) -> str | None:
+    """Recognize the two observed transport-output failures outside code quotes."""
+    if _leaks_tool_protocol(content):
+        return "dsml_leak"
+    if isinstance(content, str) and _has_bare_angle_flood(content):
+        return "bare_angle_flood"
+    return None
 
 
 def completion_error(
@@ -96,41 +85,17 @@ def completion_error(
     if finish_reason == "length":
         return "The model reached its output limit before completing the reply."
 
-    # Leaked markup is checked whether or not the completion carries tool calls.
-    # A model that writes protocol markup into its prose has lost track of the
-    # protocol, so its structured calls cannot be trusted either: the turn fails
-    # *before* anything is dispatched. Markup quoted in a fence or a span is
-    # content, so it does not block dispatch.
-    if _leaks_tool_protocol(content):
+    kind = malformed_reply_kind(content)
+    if kind == "dsml_leak":
         return LEAK_MARKUP_ERROR
+    if kind == "bare_angle_flood":
+        return REPEATING_REPLY_ERROR
 
     if not has_tool_calls:
-        # These judge the *prose* of a final reply, so they only apply when the
-        # completion is prose. A structured call is dispatched from `tool_calls`,
-        # and an empty or repetitive text block beside it is not the reply.
         if not isinstance(content, str) or not content.strip():
             return "The model stopped without producing a final reply."
         if _has_repetitive_reply_tail(content):
-            return "The model returned a reply that kept repeating itself."
-        # The bare-``<`` flood is a separate shape from a phrase loop, and it is
-        # the one that reached the user: hundreds of lines of a single character,
-        # with ordinary preambles in between. Judged on the prose outside any
-        # fence, so a quoted example does not excuse it.
-        if _has_dominant_repetition(content):
-            return "The model returned a reply that kept repeating itself."
-        return None
-
-    # A flood that a structured call rode along with is still a flood. The call
-    # is dispatched on its own terms, but the flooded text block would otherwise
-    # be saved into the session beside it and replayed on every later turn, so
-    # it is judged here too.
-    #
-    # The narrower phrase-loop checks deliberately do *not* run here: a preamble
-    # beside a real call is not the reply, and an emphasised phrase in it is not
-    # a loop. What is not a matter of emphasis is a run of one non-word token
-    # hundreds of lines long, and that is what this checks.
-    if isinstance(content, str) and _has_dominant_repetition(content):
-        return "The model returned a reply that kept repeating itself."
+            return REPEATING_REPLY_ERROR
     return None
 
 
@@ -150,11 +115,15 @@ def _leaks_tool_protocol(content: object) -> bool:
     """
     if not isinstance(content, str) or not content:
         return False
-    regions = _quoted_regions(content)
+    regions = None
     for pattern in _LEAK_PATTERNS:
         for match in pattern.finditer(content):
+            if regions is None:
+                regions = _quoted_regions(content)
             if not _inside(match.start(), regions):
-                return True
+                prefix = content[content.rfind("\n", 0, match.start()) + 1:match.start()]
+                if not (prefix.startswith(("    ", "\t")) or prefix.lstrip().startswith(">")):
+                    return True
     return False
 
 
@@ -221,85 +190,50 @@ _dsml_closing_tag = re.compile(
 #: Every pattern that marks leaked protocol markup in a reply's own prose.
 _LEAK_PATTERNS = (_opening_tag, _closing_tag, _closing_invoke_tag, _dsml_closing_tag)
 
-#: Delimiters that open a quotation region, longest first so a triple fence is
-#: matched before the single backtick it contains.
-_RUN_FENCES = ("```", "~~~")
+#: Match line-oriented fences before looking for inline spans in the gaps.
+_FENCE_LINE = re.compile(r"(?m)^ {0,3}(`{3,}|~{3,})([^\r\n]*)")
+_INLINE_TICKS = re.compile(r"`+")
 
 
 def _quoted_regions(text: str) -> list[tuple[int, int]]:
-    """Half-open ``[start, end)`` spans of ``text`` that quote markup as content.
-
-    Two kinds of region count: a fenced block delimited by a matched pair of
-    triple fences, and an inline span delimited by a matched pair of single
-    backticks. An unmatched delimiter is a literal character, not a region
-    opener, so an unclosed fence does not swallow the rest of the reply.
-    """
-    regions: list[tuple[int, int]] = []
-
-    # Fenced blocks first; inline spans are looked for only in the gaps between
-    # them, so a fence's own backticks cannot be mistaken for inline spans.
-    gaps: list[tuple[int, int]] = []
-    cursor = 0
-    open_at: int | None = None
-    open_fence = ""
-    index = 0
-    while index < len(text):
-        fence = next((f for f in _RUN_FENCES if text.startswith(f, index)), None)
-        if fence is None:
-            index += 1
-            continue
-        if open_at is None:
-            gaps.append((cursor, index))
-            open_at, open_fence = index, fence
-        elif fence == open_fence:
-            regions.append((open_at, index + len(fence)))
-            cursor = index + len(fence)
-            open_at = None
-        index += len(fence)
-    if open_at is None:
-        gaps.append((cursor, len(text)))
-
-    for gap_start, gap_end in gaps:
-        opened: int | None = None
-        for index in range(gap_start, gap_end):
-            if text[index] != "`":
-                continue
-            if opened is None:
-                opened = index
+    """Matched Markdown fences and same-length inline backtick spans."""
+    regions = _fenced_regions(text)
+    gaps = list(zip([0, *(end for _, end in regions)],
+                    [*(start for start, _ in regions), len(text)]))
+    inline = []
+    for start, end in gaps:
+        ticks = list(_INLINE_TICKS.finditer(text, start, end))
+        closing_by_length = {}
+        links = {}
+        for index in range(len(ticks) - 1, -1, -1):
+            size = len(ticks[index].group())
+            links[index] = closing_by_length.get(size)
+            closing_by_length[size] = index
+        index = 0
+        while index < len(ticks):
+            closing = links[index]
+            if closing is None:
+                index += 1
             else:
-                regions.append((opened, index + 1))
-                opened = None
-
-    return regions
+                inline.append((ticks[index].start(), ticks[closing].end()))
+                index = closing + 1
+    return sorted([*regions, *inline])
 
 
 def _fenced_regions(text: str) -> list[tuple[int, int]]:
-    """Half-open ``[start, end)`` spans of ``text`` inside matched code fences.
-
-    The fenced half of :func:`_quoted_regions`, on its own. Only *fenced* blocks
-    are returned: an inline span is code the sentence is built around, not a
-    block the sentence is set aside from, so it stays part of the prose that
-    repetition is judged on. Stripping inline spans left the comparison reading
-    ``"and"``, ``"and"``, ``"."`` in place of the identifiers they had wrapped.
-
-    As in :func:`_quoted_regions`, an unmatched fence delimiter is a literal
-    character and opens nothing.
-    """
-    regions: list[tuple[int, int]] = []
-    open_at: int | None = None
-    open_fence = ""
-    index = 0
-    while index < len(text):
-        fence = next((f for f in _RUN_FENCES if text.startswith(f, index)), None)
-        if fence is None:
-            index += 1
-            continue
-        if open_at is None:
-            open_at, open_fence = index, fence
-        elif fence == open_fence:
-            regions.append((open_at, index + len(fence)))
-            open_at = None
-        index += len(fence)
+    """Keep matched fences, including longer fences that contain shorter ones."""
+    regions = []
+    opening = None
+    for match in _FENCE_LINE.finditer(text):
+        delimiter, suffix = match.groups()
+        if opening is None:
+            if delimiter[0] != "`" or "`" not in suffix:
+                opening = match
+        else:
+            expected = opening.group(1)
+            if delimiter[0] == expected[0] and len(delimiter) >= len(expected) and not suffix.strip():
+                regions.append((opening.start(), match.end()))
+                opening = None
     return regions
 
 
@@ -371,21 +305,13 @@ def _units(content: str) -> list[str]:
     unit: ``## Auth`` is what separates one verdict from the next, and it must
     not be discarded.
 
-    A line that starts with punctuation but carries words stays out, as it
-    always has: a table row, a rule, a bullet. A line that is *only* punctuation
-    is different. A run of bare ``<`` lines is the flood shape, and dropping it
-    made a 700-line run invisible to every repetition measure. Those lines are
-    kept as a single comparison token so the run itself is what breaks the reply.
+    Punctuation-only lines belong to the flood check, separate from prose.
     """
     units: list[str] = []
     for raw in _SENTENCE_SPLIT.split(content):
         text = _LEADING_PUNCTUATION.sub("", raw.strip())
         if text and text[0].isalpha() and len(text) <= _MAX_UNIT_CHARS:
             units.append(text.casefold())
-            continue
-        symbol = raw.strip()
-        if symbol and _SYMBOL_LINE.match(symbol):
-            units.append(symbol[:_SYMBOL_UNIT_MAX_CHARS])
     return units
 
 
@@ -513,81 +439,31 @@ def _has_repetitive_reply_tail(content: str) -> bool:
     return run >= _MIN_CONTIGUOUS_REPEATS and run / len(units) >= _MIN_LOOP_UNIT_SHARE
 
 
-#: How long a single run of identical units must be before it is a flood in its
-#: own right, independent of how much of the reply it is.
-#:
-#: ``_MIN_CONTIGUOUS_REPEATS`` (6) is the bar for "repeated emphasis"; it is far
-#: too low for a flood, because seven identical lines inside a long report are
-#: still a report. This is the bar for the other shape entirely: a stretch of the
-#: reply that is one token, over and over, for long enough that no user could be
-#: reading it as prose.
-_DOMINANT_RUN_UNITS = 20
-
-#: A run of this many *words* of a single non-prose token is a flood with no
-#: further argument. Bare ``<`` lines are one word each, so a several-hundred
-#: line run lands far above this however the units are counted.
-_DOMINANT_RUN_WORDS = 100
+_MIN_BARE_ANGLE_LINES = 100
+_MIN_BARE_ANGLE_RUN = 20
+_BARE_ANGLE_LINE = re.compile(r"(?m)^ {0,3}<[ \t]*\r?$")
 
 
-def _has_dominant_repetition(content: str) -> bool:
-    """Detect a flood by the size of its longest run, not its share of the reply.
-
-    This is the check that holds when the reply is mostly *preamble* sentences:
-    "Let me write the module", then 120 bare ``<`` lines, then "Now let me
-    edit", and so on. A share-of-the-whole-reply measure cannot see that: the
-    preambles are real sentences, so the run is a small fraction of the units
-    even when it is hundreds of lines of a single character.
-
-    Two independent bars, either of which is sufficient:
-
-    * a run of ``_DOMINANT_RUN_UNITS`` identical units in a row, or
-    * a run whose units are a single token repeated for ``_DOMINANT_RUN_WORDS``
-      words — the bare ``<`` shape, where every unit is one word.
-
-    Fenced blocks are excluded from the measurement, not from the reply. A
-    repeated log block inside a fence is data the user asked for, so it must not
-    count toward a flood; but the prose *outside* the fence is still judged. The
-    previous version returned early whenever a fence appeared anywhere, so a
-    short valid example at the top of a reply waived the check for everything
-    after it — one fenced line excused a thousand bare ``<`` lines below.
-
-    It is applied to a completion that carries tool calls as well, because the
-    flooded text is saved beside the call.
-    """
-    if len(content.split()) < _MIN_LOOP_WORDS:
+def _has_bare_angle_flood(content: str) -> bool:
+    """Count sustained runs of bare '<' lines outside Markdown code quotes."""
+    if content.count("<") < _MIN_BARE_ANGLE_LINES:
         return False
-
-    prose = _without_fenced_blocks(content)
-    if len(prose.split()) < _MIN_LOOP_WORDS:
-        return False
-
-    units = _units(prose)
-    if len(units) < _DOMINANT_RUN_UNITS:
-        return False
-
-    run_length = _longest_contiguous_run(units)
-    if run_length < _DOMINANT_RUN_UNITS:
-        return False
-
-    # A long run is only a flood when the thing being repeated is not prose.
-    # A model looping on a full sentence already fails the phrase-loop check
-    # above; here the target is the other shape entirely — a single non-word
-    # token, like a bare ``<``, emitted by the hundred into a reply whose
-    # remaining sentences are perfectly ordinary.
-    run_token = _longest_run_token(units)
-    if not _SYMBOL_LINE.match(run_token):
-        return False
-    return run_length * len(run_token.split()) >= _DOMINANT_RUN_WORDS
-
-
-def _longest_run_token(units: list[str]) -> str:
-    """The unit value of the longest run of neighbouring identical units."""
-    longest_token, longest, current, current_token = "", 0, 1, units[0] if units else ""
-    for index in range(1, len(units)):
-        if units[index] == units[index - 1]:
-            current += 1
-        else:
-            current, current_token = 1, units[index]
-        if current > longest:
-            longest, longest_token = current, current_token
-    return longest_token or (units[0] if units else "")
+    regions = iter(_quoted_regions(content))
+    start, end = next(regions, (len(content), len(content)))
+    run = 0
+    completed = 0
+    previous_end = 0
+    for match in _BARE_ANGLE_LINE.finditer(content):
+        while match.start() >= end:
+            start, end = next(regions, (len(content), len(content)))
+        quoted = match.start() < end and match.end() > start
+        if quoted or content[previous_end:match.start()].strip():
+            if run >= _MIN_BARE_ANGLE_RUN:
+                completed += run
+            run = 0
+        if not quoted:
+            run += 1
+            if run >= _MIN_BARE_ANGLE_RUN and completed + run >= _MIN_BARE_ANGLE_LINES:
+                return True
+        previous_end = match.end()
+    return False

@@ -63,7 +63,8 @@ from runners.base import (
     PlatformConfig, TaskInterrupted, check_blocked,
     _describe_ask_user_question, _resolve_ask_user_answer, _describe_tool_call,
 )
-from runners.open_model_response import LEAK_MARKUP_ERROR, completion_error
+from runners.open_model_response import completion_error, malformed_reply_kind
+from runners.deepinfra_history import request_history
 from runners.deepinfra_diagnostics import (
     RequestAttempt, SendCounter, describe_attempt, emit_leak_event, leak_event,
 )
@@ -354,10 +355,12 @@ class DeepInfraAgentClient:
         skill_session=None,
         usage_sink=None,
         capture_store=None,
+        diagnostic_sink: Callable[[str, str, dict], None] | None = None,
     ):
         self.model = model
         self.context_window = context_window
         self._usage_sink = usage_sink
+        self._diagnostic_sink = diagnostic_sink
         # Description of the request attempt that produced the most recent
         # completion, set by ``_call_deepinfra``. ``None`` until a call returns;
         # the leak diagnostic reads it to name the attempt that actually won.
@@ -619,14 +622,14 @@ class DeepInfraAgentClient:
         return snapshot if snapshot is not None else self._take_injection_snapshot()
 
     def _render_request(self, messages: list[dict], injections: dict) -> list[dict]:
-        """Insert captured injections into a candidate projection.
+        """Validate a candidate projection and insert the captured injections.
 
         Placement mirrors ``_build_outgoing_messages``: skill messages first,
         then the ephemeral block, both immediately before the newest user turn.
         Skill content keeps its lower-trust USER role and is never promoted to
         system.
         """
-        rendered = list(messages)
+        rendered = request_history(messages)
         skills = injections.get("skills") or []
         ephemeral = injections.get("ephemeral")
         if not (skills or ephemeral):
@@ -698,7 +701,10 @@ class DeepInfraAgentClient:
         return getattr(self, "_budget", None)
 
     def _emit_dsml_leak_event(self, data: dict, *, tool_call_count: int) -> None:
-        """Record the one diagnostic event for a DSML leak.
+        self._emit_malformed_reply_event(data, "dsml_leak", tool_call_count=tool_call_count)
+
+    def _emit_malformed_reply_event(self, data: dict, kind: str, *, tool_call_count: int) -> None:
+        """Record the request and response metadata for one malformed completion.
 
         Emitted only when the guard fires. Every field is an identifier, a flag
         or a count — the prompt, the reply, any tool arguments and the API key
@@ -720,7 +726,7 @@ class DeepInfraAgentClient:
             attempt = self._last_request_attempt or RequestAttempt(
                 attempt=0, tools_present=None, tool_count=None, route="unknown",
             )
-            emit_leak_event(leak_event(
+            event = leak_event(
                 attempt=attempt,
                 # The client holds the resolved model id as a plain string
                 # (``model=self._model.model_id`` at construction); ``_model``
@@ -730,7 +736,11 @@ class DeepInfraAgentClient:
                 finish_reason=(data.get("choices") or [{}])[0].get("finish_reason"),
                 tool_call_count=tool_call_count,
                 session_id=self.session_id,
-            ))
+                event_type=kind,
+            )
+            emit_leak_event(event)
+            if self._diagnostic_sink is not None:
+                self._diagnostic_sink(self.session_id, kind, event)
         except Exception:
             pass
 
@@ -921,6 +931,7 @@ class DeepInfraAgentClient:
                     raise
                 # The retry drops the cache kwargs; everything else, including
                 # the tools array, is resent unchanged.
+                cache_kwargs = {}
                 attempt = sends.next(kwargs, route="cache_key_retry")
                 completion = await self._client.chat.completions.create(**kwargs)
         except Exception as exc:
@@ -931,7 +942,7 @@ class DeepInfraAgentClient:
                 # provider and recover by escalating reduction — never by
                 # raising the configured limit, which would be inventing
                 # capacity we do not have.
-                completion, attempt = await self._recover_from_context_limit(
+                completion, attempt, kwargs = await self._recover_from_context_limit(
                     exc, kwargs, cache_kwargs, snapshot=snapshot, sends=sends,
                 )
             else:
@@ -948,7 +959,29 @@ class DeepInfraAgentClient:
         self._record_reasoning(data)
         self._emit_usage(data)
         self._last_request_attempt = attempt
-        return data
+        choice = data["choices"][0]
+        message = choice["message"]
+        if choice.get("finish_reason") != "stop" or message.get("tool_calls"):
+            return data
+        kind = malformed_reply_kind(message.get("content"))
+        if kind is None:
+            return data
+
+        # The failed completion has not entered history or reached tool dispatch.
+        # Reuse the exact winning request so earlier tool results and one-time
+        # injections remain available. A rejection of the retry returns the first
+        # failure and cannot restart tool execution or start another retry.
+        retry_attempt = sends.next(kwargs, route="malformed_reply_retry")
+        try:
+            retry = await self._client.chat.completions.create(**kwargs, **cache_kwargs)
+            retry_data = retry.model_dump(exclude_none=True)
+        except Exception:
+            return data
+        self._emit_malformed_reply_event(data, kind, tool_call_count=0)
+        self._record_reasoning(retry_data)
+        self._emit_usage(retry_data)
+        self._last_request_attempt = retry_attempt
+        return retry_data
 
     async def _recover_from_context_limit(self, exc, kwargs: dict, cache_kwargs: dict,
                                           snapshot=None, *, sends: SendCounter | None = None):
@@ -963,8 +996,8 @@ class DeepInfraAgentClient:
         the archive and re-measured by the same gate before transport, so a
         recovery attempt cannot itself ship an unmeasured request.
 
-        Returns ``(completion, attempt)``: the completion and a description of
-        the send that produced it. ``attempt`` is taken from ``sends``, the same
+        Returns the completion, its send metadata, and the winning request body.
+        ``attempt`` is taken from ``sends``, the same
         counter the caller used for the original request, so the number reflects
         real provider sends only — a candidate the budget gate rejects never
         increments it. Recovery preserves the ``tools`` array from ``kwargs``
@@ -1017,7 +1050,7 @@ class DeepInfraAgentClient:
                     completion = await self._client.chat.completions.create(
                         **retry_kwargs, **cache_kwargs
                     )
-                    return completion, attempt
+                    return completion, attempt, retry_kwargs
                 except Exception as retry_exc:
                     if not _is_context_limit_error(retry_exc):
                         raise
@@ -1407,12 +1440,12 @@ class DeepInfraAgentClient:
             if error:
                 # Preserve the user's turn and any tools that already completed.
                 self.session_store.save(self.session_id, self.messages)
-                if error == LEAK_MARKUP_ERROR:
-                    # The DSML guard fired: this is the natural occurrence the
-                    # diagnostic exists for. Emit once, before returning the
-                    # failure, so the record names the response and the request
-                    # attempt that produced it. Contentless by construction.
+                kind = (malformed_reply_kind(content)
+                        if choice.get("finish_reason") != "length" else None)
+                if kind == "dsml_leak":
                     self._emit_dsml_leak_event(data, tool_call_count=len(tool_calls))
+                elif kind:
+                    self._emit_malformed_reply_event(data, kind, tool_call_count=len(tool_calls))
                 yield ResultMessage(session_id=self.session_id, is_error=True, result=error)
                 return
 
@@ -2076,6 +2109,7 @@ class DeepInfraRunner:
             skills_context=skills_ctx if skills_ctx.enabled else None,
             skill_session=skill_session,
             usage_sink=self._usage_sink,
+            diagnostic_sink=getattr(store, "append_audit_log", None),
         )
         # CLM: resolve the model's context limit and attach the hard gate. A
         # failure to resolve propagates immediately — that is the fix for the
