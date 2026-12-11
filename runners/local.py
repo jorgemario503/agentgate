@@ -1103,6 +1103,8 @@ class LocalRunner:
             summary_max_tokens=settings.summary_max_tokens or 2048,
         )
 
+    supports_tool_policy_veto = True
+
     def set_tool_policy(self, policy) -> None:
         """Install (or clear) a scoped ToolPolicy for this runner.
 

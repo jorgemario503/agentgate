@@ -1816,6 +1816,8 @@ class DeepInfraRunner:
         # through recall as well as through its configured selection.
         self._guidance_filtered: bool | None = None
 
+    supports_tool_policy_veto = True
+
     def set_tool_policy(self, policy) -> None:
         """Install (or clear) a scoped ToolPolicy for this runner.
 

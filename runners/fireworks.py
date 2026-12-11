@@ -1085,6 +1085,8 @@ class FireworksRunner:
         # Optional per-agent tool scope; None keeps the existing approval ladder.
         self._tool_policy = None
 
+    supports_tool_policy_veto = True
+
     def set_tool_policy(self, policy) -> None:
         """Install (or clear) a scoped ToolPolicy for this runner.
 

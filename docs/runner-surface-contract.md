@@ -55,6 +55,7 @@ agentgate's defaults.
 
 ### 2.4 `ToolPolicy` — scoped tool approval
 
+A runner advertises veto support with `supports_tool_policy_veto = True`.
 Install a policy on a fresh open-model runner with `set_tool_policy(policy)` before its
 first turn. The runner binds the policy when it creates the session client. The
 `ToolPolicy` protocol provides `allows(tool_name, input_data)` to grant pre-approval.
