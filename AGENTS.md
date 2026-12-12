@@ -187,15 +187,16 @@ Never put prompt strings back in a runner.
 | Surface | File | Fallback constant |
 |---|---|---|
 | base instructions | `prompts/base.md` | `FALLBACK_BASE` |
+| Codex instructions | `prompts/codex.md` | `FALLBACK_CODEX` |
 | hard rules | `prompts/hard_rules.md` | `FALLBACK_HARD_RULES` |
 | resume block opening | `prompts/resume.md` | `FALLBACK_RESUME` |
 | compaction summariser | `prompts/summary.md` | `FALLBACK_SUMMARY` |
 
 Rules:
 
-- **All four runners read these files**, Claude included. `hard_rules.md` is
-  appended to Claude's preset prompt and folded into the open-model base
-  prompt, so one edit reaches every backend.
+- **Every runner reads `hard_rules.md`.** Claude appends it to its preset prompt,
+  the open-model runners fold it into the base prompt, and Codex includes it
+  in its developer instructions.
 - **Section headings are structural.** They live in `SECTION_HEADINGS` and are
   injected by the builder; a prompt file must not repeat one. Changing a
   heading is a contract change, not a wording change.

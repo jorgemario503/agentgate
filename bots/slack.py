@@ -2,7 +2,7 @@
 Slack entrypoint — @mention-only bot that remote-controls a local agent
 session per thread, with runtime tool approvals relayed to Slack.
 
-Run from a shell with `claude` on PATH (or with --deepinfra/--fireworks/--ollama/--mlx):
+Run from a shell with `claude` on PATH (or with --codex/--deepinfra/--fireworks/--ollama/--mlx):
     python -m bots.slack
     python -m bots.slack --ollama --model qwen3:14b
 """
@@ -31,6 +31,7 @@ from core.skills import skills_context_from_config, skills_startup_report
 from core.sessions import (
     SessionStore, classify_session, idle_notified_at, wants_claude_settings,
 )
+from runners.factory import select_runner
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
 
 CHUNK = 3800  # Slack hard limit is 4000; leave headroom
@@ -62,32 +63,6 @@ def make_platform() -> tuple[PlatformConfig, SessionStore]:
 # Set in main() so the /reasoning command can report backend + model.
 REASONING_BACKEND: str = "claude"
 REASONING_MODEL: str = ""
-
-
-async def select_runner(backend: str, model: str | None = None):
-    if backend in ("ollama", "mlx", "local"):
-        from runners.local import LocalRunner
-        runner = LocalRunner.from_env(backend)
-        active = runner.set_model(model)
-        print(f"[{backend}] active model: {active}")
-        return runner
-
-    if backend == "deepinfra":
-        from runners.deepinfra import DeepInfraRunner
-        runner = DeepInfraRunner.from_env(model=model)
-        active = await runner.set_model(model)
-        print(f"[deepinfra] active model: {active.model_id}")
-        return runner
-
-    if backend == "fireworks":
-        from runners.fireworks import FireworksRunner
-        runner = FireworksRunner()
-        active = await runner.set_model(model)
-        print(f"[fireworks] active model: {active}")
-        return runner
-
-    from runners.claude import ClaudeRunner
-    return ClaudeRunner()
 
 
 # ---------------------------------------------------------------------------
@@ -438,6 +413,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--claude", dest="backend", action="store_const", const="claude",
                        help="Use the Claude Agent SDK backend (default).")
+    group.add_argument("--codex", dest="backend", action="store_const", const="codex",
+                       help="Use the Codex CLI backend.")
     group.add_argument("--deepinfra", dest="backend", action="store_const", const="deepinfra",
                        help="Use the DeepInfra backend.")
     group.add_argument("--fireworks", dest="backend", action="store_const", const="fireworks",
@@ -447,7 +424,7 @@ if __name__ == "__main__":
     group.add_argument("--mlx", dest="backend", action="store_const", const="mlx",
                        help="Use a local MLX server.")
     parser.add_argument("--model", dest="model", default=None,
-                        help="Model name override (for --deepinfra/--fireworks/--ollama/--mlx).")
+                        help="Model name override (for --codex/--deepinfra/--fireworks/--ollama/--mlx).")
     parser.set_defaults(backend="claude")
     args = parser.parse_args()
     asyncio.run(main(args.backend, args.model))

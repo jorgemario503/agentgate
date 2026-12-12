@@ -1,0 +1,127 @@
+import asyncio
+import json
+import os
+import sys
+
+import pytest
+
+from run import parse_argv
+from runners.base import Runner, TaskInterrupted
+from runners.factory import select_runner
+
+
+SESSION_ID = "0199a213-81c0-7800-8aa1-bbab2a035a53"
+
+
+@pytest.fixture
+def fake_codex(tmp_path, monkeypatch):
+    codex = tmp_path / "codex"
+    codex.write_text(f"#!{sys.executable}\n" + """
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+prompt = sys.stdin.read()
+invocation = Path("invocation.tmp")
+invocation.write_text(json.dumps({
+    "argv": sys.argv[1:], "prompt": prompt, "pid": os.getpid(),
+}))
+invocation.replace("invocation.json")
+if prompt == "wait":
+    time.sleep(60)
+if prompt == "fail":
+    print("private upstream error", file=sys.stderr)
+    sys.exit(5)
+events = [
+    {"type": "thread.started", "thread_id": "0199a213-81c0-7800-8aa1-bbab2a035a53"},
+    {"type": "item.completed", "item": {"type": "agent_message", "text": "Working"}},
+    {"type": "item.completed", "item": {"type": "agent_message", "text": "Done"}},
+    {"type": "turn.completed"},
+]
+for event in events:
+    if prompt == "incomplete" and event["type"] == "turn.completed":
+        break
+    print(json.dumps(event))
+""")
+    codex.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
+    return tmp_path / "invocation.json"
+
+
+@pytest.mark.parametrize("platform", ["slack", "telegram", "whatsapp"])
+def test_launcher_accepts_codex(platform):
+    positional = ["codex", "personal", "example-model"] if platform == "telegram" else [
+        "codex", "example-model",
+    ]
+    specs, _, _ = parse_argv([f"--{platform}", *positional])
+    assert specs[0].script_argv()[:3] == ["-m", f"bots.{platform}", "--codex"]
+    assert specs[0].script_argv()[3:5] == ["--model", "example-model"]
+
+
+def test_codex_uses_stdin_and_resumes_only_its_own_session(fake_codex):
+    async def scenario():
+        runner = await select_runner("codex", "example-model")
+        assert isinstance(runner, Runner)
+        assert runner.current_model_id == "example-model"
+        prompt = "--flag-like text\nsecond line with café"
+        workspace = str(fake_codex.parent)
+        answer, session = await runner.run_prompt("chat", workspace, prompt, SESSION_ID, None)
+        invocation = json.loads(fake_codex.read_text())
+        assert invocation["prompt"] == prompt
+        argv = invocation["argv"]
+        assert argv[:6] == ["-a", "never", "exec", "--sandbox", "read-only", "--ignore-user-config"]
+        assert {"shell_tool", "hooks", "plugins", "apps"} <= set(argv)
+        assert argv[-3:] == ["--model", "example-model", "-"]
+        assert "resume" not in argv
+        assert (answer, session) == ("Done", f"codex:{SESSION_ID}")
+        assert runner.has_client("chat")
+        await runner.close_all()
+        assert not runner.has_client("chat")
+
+        restarted = await select_runner("codex")
+        assert await restarted.run_prompt("chat", workspace, "again", session, None) == (answer, session)
+        argv = json.loads(fake_codex.read_text())["argv"]
+        assert argv[-5:] == ["resume", "--json", "--skip-git-repo-check", SESSION_ID, "-"]
+
+    asyncio.run(scenario())
+
+
+def test_codex_errors_stay_in_the_runner_boundary(fake_codex):
+    async def scenario():
+        runner = await select_runner("codex")
+        workspace = str(fake_codex.parent)
+        with pytest.raises(RuntimeError, match="blocked"):
+            await runner.run_prompt("chat", workspace, "git reset --hard", None, None)
+        assert not fake_codex.exists()
+        with pytest.raises(RuntimeError, match="exited with status 5") as exc:
+            await runner.run_prompt("chat", workspace, "fail", None, None)
+        assert "private upstream error" not in str(exc.value)
+        with pytest.raises(RuntimeError, match="did not return a complete reply"):
+            await runner.run_prompt("chat", workspace, "incomplete", None, None)
+        assert not runner.has_client("chat")
+
+    asyncio.run(scenario())
+
+
+def test_codex_cancel_reaps_the_child(fake_codex):
+    async def scenario():
+        runner = await select_runner("codex")
+        workspace = str(fake_codex.parent)
+        turn = asyncio.create_task(runner.run_prompt("chat", workspace, "wait", None, None))
+        async with asyncio.timeout(3):
+            while not fake_codex.exists():
+                await asyncio.sleep(0.01)
+        with pytest.raises(RuntimeError, match="already running"):
+            await runner.run_prompt("chat", workspace, "overlap", None, None)
+        assert await runner.cancel("chat")
+        with pytest.raises(TaskInterrupted):
+            await asyncio.wait_for(turn, timeout=3)
+        pid = json.loads(fake_codex.read_text())["pid"]
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+        assert not runner.has_client("chat")
+        assert not await runner.cancel("chat")
+
+    asyncio.run(scenario())

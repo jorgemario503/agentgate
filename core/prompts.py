@@ -38,6 +38,7 @@ PROMPT_ENV = "AGENTGATE_PROMPTS_DIR"
 
 #: Override file names, one per surface.
 BASE_FILE = "base.md"
+CODEX_FILE = "codex.md"
 HARD_RULES_FILE = "hard_rules.md"
 RESUME_FILE = "resume.md"
 SUMMARY_FILE = "summary.md"
@@ -65,6 +66,12 @@ FALLBACK_BASE = (
     "lookup_directory / remember_directory. Prefer Read/Glob/Grep for inspection "
     "and Edit for surgical changes; use Bash for everything else. When you refer to "
     "a directory by name, call lookup_directory first before searching."
+)
+
+FALLBACK_CODEX = (
+    "You are a coding assistant responding through AgentGate. Work from the "
+    "conversation and supplied context. Offer explanations or proposed changes "
+    "when a request needs shell access or workspace edits."
 )
 
 #: Fallback hard rules. The authoritative copy is prompts/hard_rules.md; this
@@ -170,6 +177,12 @@ def build_hard_rules() -> str:
     file means one edit reaches all of them.
     """
     return _section(HARD_RULES_FILE, FALLBACK_HARD_RULES)
+
+
+def build_codex_instructions() -> str:
+    """Instructions for the read-only Codex CLI integration."""
+    base = _section(CODEX_FILE, FALLBACK_CODEX)
+    return f"{_heading('base')}\n{base}\n\n{_heading('hard_rules')}\n{build_hard_rules()}"
 
 
 def build_summary_prompt() -> str:

@@ -33,6 +33,7 @@ Sessions are isolated per platform and per thread, stored under
 | Backend | Flag | Requires |
 |---|---|---|
 | Claude (default) | `--claude` | `claude` CLI logged in |
+| Codex | `--codex` | `codex` CLI on PATH and authenticated |
 | Fireworks | `--fireworks` | `FIREWORKS_API_KEY` + `FIREWORKS_MODEL` |
 | DeepInfra | `--deepinfra` | `DEEPINFRA_API_KEY` + `DEEPINFRA_MODEL` |
 | Ollama | `--ollama` | Ollama server running, `OLLAMA_MODEL` |
@@ -69,6 +70,7 @@ python run.py --whatsapp
 
 python run.py --slack --telegram                        # several at once
 python run.py --slack deepinfra                         # non-default backend
+python run.py --slack codex                             # Codex CLI
 python run.py --telegram ollama surfer qwen3:14b        # runner, bot_id, model
 python run.py --list-bots                               # configured identities
 ```
@@ -84,7 +86,7 @@ Positional arguments differ per channel, because only Telegram has bot identitie
 | `--whatsapp` | `[runner] [model]` |
 | `--telegram` | `[runner] [bot_id] [model]` |
 
-`runner` is one of `claude` (default), `deepinfra`, `fireworks`, `ollama`, `mlx`.
+`runner` is one of `claude` (default), `codex`, `deepinfra`, `fireworks`, `ollama`, `mlx`.
 
 Bots can also be started directly:
 
@@ -92,7 +94,23 @@ Bots can also be started directly:
 python -m bots.telegram --claude
 python -m bots.telegram --ollama --model qwen3:14b --bot personal
 python -m bots.slack --deepinfra
+python -m bots.telegram --codex
 ```
+
+### Codex CLI
+
+Install Codex CLI and run `codex login` as the OS user that runs AgentGate.
+Select `codex` for Slack, Telegram, or WhatsApp. The usual model argument
+sets the Codex model. When omitted, the CLI selects it. AgentGate records a
+Codex conversation ID per bot thread so replies can resume after a restart.
+Codex keeps the transcript in its local session store.
+
+The integration uses `codex exec` for conversations and proposed code changes.
+Shell execution, workspace edits, and user-configured extensions are disabled
+because the non-interactive CLI has no AgentGate tool-approval handshake.
+The chat-level `autoapprove` setting has no effect on Codex permissions.
+Codex owns conversation memory for this backend.
+[Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 ---
 
