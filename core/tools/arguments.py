@@ -361,6 +361,9 @@ class ExecutionRecord:
     #: False when validation refused the call, so no handler ran. This is the
     #: distinction the old prose-parsing could not make.
     executed: bool = True
+    artifact_id: str = ""
+    result_transforms: tuple[str, ...] = ()
+    source_request_id: str | None = None
 
 
 class ExecutionLog:
@@ -382,6 +385,15 @@ class ExecutionLog:
 
     def last(self) -> Optional[ExecutionRecord]:
         return self._records[-1] if self._records else None
+
+    def snapshot(self) -> tuple[ExecutionRecord, ...]:
+        """Return the bounded receipt history for callers joining a batch."""
+        return tuple(self._records)
+
+    def record_for(self, tool_call_id: str) -> Optional[ExecutionRecord]:
+        """Return a receipt only when the call ID identifies one record."""
+        matches = [record for record in self._records if record.tool_call_id == tool_call_id]
+        return matches[0] if len(matches) == 1 else None
 
     def outcome_for(self, tool_call_id: str) -> Optional[bool]:
         """Whether the call with this id failed: ``True``/``False``, or ``None``.
@@ -434,10 +446,9 @@ class ExecutionLog:
             return None
         if transcript_occurrences is not None and transcript_occurrences > 1:
             return None
-        matches = [r for r in self._records if r.tool_call_id == key]
-        if len(matches) != 1:
+        record = self.record_for(key)
+        if record is None:
             return None
-        record = matches[0]
         if not record.executed or record.status == "skipped":
             return "skipped"
         if record.status in ("ok", "failed"):

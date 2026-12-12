@@ -86,6 +86,8 @@ class Occurrence:
     outcome: dict = field(default_factory=dict)
     call: Optional[dict] = None
     result_message: Optional[dict] = None
+    result_transforms: tuple[str, ...] = ()
+    source_request_id: str | None = None
 
     def as_dict(self) -> dict:
         body = {
@@ -100,6 +102,8 @@ class Occurrence:
             body["failure_kind"] = self.failure_kind
         if self.artifact_id:
             body["artifact_id"] = self.artifact_id
+        if self.source_request_id:
+            body["source_request_id"] = self.source_request_id
         return body
 
 
@@ -151,6 +155,8 @@ class CaptureBuffer:
                 "result": result,
                 "observation": {
                     **occurrence.as_dict(), "message_index": index, "outcome": occurrence.outcome,
+                    **({"result_transforms": list(occurrence.result_transforms)}
+                       if occurrence.result_transforms else {}),
                 },
             })
         return entries
@@ -520,6 +526,8 @@ def observe_tool_call(
     outcome: Optional[dict] = None,
     call: Optional[dict] = None,
     result_message: Optional[dict] = None,
+    result_transforms: tuple[str, ...] = (),
+    source_request_id: str | None = None,
 ) -> None:
     """Record one operation. Never raises; never blocks the tool path.
 
@@ -539,6 +547,8 @@ def observe_tool_call(
             outcome=dict(outcome or {}),
             call=call,
             result_message=result_message,
+            result_transforms=result_transforms,
+            source_request_id=source_request_id,
         ))
     except Exception as e:  # observation must never break a turn
         print(f"[memory] observation error: {e}")

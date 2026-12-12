@@ -156,6 +156,7 @@ async def _run_and_reply(runner, platform, thread_id, channel, prompt, workspace
             platform.session_store.update_session_id(thread_id, session_id)
             status = "white_check_mark"
 
+        reply_kind = status
         try:
             await _deliver(channel, thread_id, response or "")
         except Exception as exc:
@@ -163,6 +164,16 @@ async def _run_and_reply(runner, platform, thread_id, channel, prompt, workspace
             # transport failure). Reposting the reply could duplicate them.
             print(f"[slack] Reply delivery unconfirmed for message {message_ts}: {type(exc).__name__}")
             status = "warning"
+        if getattr(runner, "name", None) == "deepinfra":
+            try:
+                platform.session_store.append_audit_log(thread_id, "reply_delivery", {
+                    "message_id": message_ts,
+                    "reply_kind": {"white_check_mark": "answer", "x": "error",
+                                   "octagonal_sign": "cancelled"}[reply_kind],
+                    "delivery": "unconfirmed" if status == "warning" else "accepted",
+                })
+            except Exception:
+                pass
         await _add_reaction(channel, message_ts, status)
     finally:
         watchdog.cancel()

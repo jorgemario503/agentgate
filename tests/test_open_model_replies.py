@@ -1,6 +1,7 @@
 """Reply validation through each open-model runner and Slack delivery."""
 
 import asyncio
+import json
 import random
 from types import SimpleNamespace
 
@@ -330,6 +331,13 @@ def test_slack_delivery_for_open_model_completion(
     assert model_status == [{slack.THINKING_EMOJI}] * expected_sends
     assert delivery_status
     assert all(slack.THINKING_EMOJI in status for status in delivery_status)
+    if backend == "deepinfra":
+        audit = tmp_path / "sessions" / "thread" / "audit.log"
+        events = [json.loads(line) for line in audit.read_text().splitlines()]
+        delivery, = [event for event in events if event["event"] == "reply_delivery"]
+        assert delivery["message_id"] == "message"
+        assert delivery["reply_kind"] == ("error" if error else "answer")
+        assert delivery["delivery"] == ("unconfirmed" if failed_post else "accepted")
     history = JsonFileHistoryStore.for_runner(session_store.base, runner.name).load("thread")
     assert any(message.get("content") == prompt for message in history)
     if error:
