@@ -1,6 +1,6 @@
 # SPEC-007 — handoff to a new agent
 
-**Written:** 2026-12-07 · **Spec version:** 1.0 · **State:** M01 prototype accepted, M02 merged, M03 cleanup implemented locally, M04 open
+**Updated:** 2026-12-10 · **Spec version:** 1.0 · **State:** M01 prototype accepted, M02 first live capture verified, M03 cleanup merged with rollout unverified, M04 open
 **Entry point for a fresh agent:** `docs/spec/SPEC-007-agentdb-governed-memory/spec.md`
 
 > **Read in this order:** this file → `status.md` → `spec.md` (contracts and amendments) →
@@ -14,27 +14,26 @@
 | Milestone | State | Evidence |
 |---|---|---|
 | **M01** contracts + writer + dry-run | **ACCEPTED as a prototype only** — not as the memory model | `milestones/M01-contracts-and-writer/attempts/attempt-001/implementation-report.md` |
-| **M02** passive structured observation | **MERGED** — AgentGate PR #66, merge SHA `05ad0d2` | `milestones/M02-passive-observation/attempt-001-consolidated.md` |
-| **M03** subtraction | **Cleanup implemented locally** | [plan](plan.md) and [status](status.md) |
-| **M04** discovery + overhead | **Offline pilot verified** | [DeepInfra restart replay](plan.md#m04-offline-pilot). Live scoped discovery and evaluation remain open. |
+| **M02** passive structured observation | **Merged.** Capture verified in one live Slack/DeepInfra session. | [Operational assessment](M02-operational-assessment.md) |
+| **M03** subtraction | **Cleanup merged.** Live rollout validation pending. | [Plan](plan.md) and [status](status.md) |
+| **M04** discovery + overhead | **DeepInfra pilots verified locally** | [Restart replay](plan.md#m04-offline-pilot) and [scoped knowledge discovery](plan.md#m04-scoped-knowledge-discovery-pilot). Live binding and evaluation remain open. |
 
 **Upstream:** `agentdatabase==0.11.0` published to PyPI from agentdb commit `c4e4a6b` / tag
 `v0.11.0` (PR #26). MCP metadata issue tracked for **0.11.1**.
 
 ## 2. Pending operational validation (the human owns this)
 
-M02 is merged and its **automated** validation is complete (`1706 passed, 6 skipped` at the
-merged tree; the published package was verified from PyPI by artifact hash). What is **not** done:
+The first live sample verified one experience record for each of nine tool
+turns and complete evidence in their archives. Tests verified restart and
+redelivery with an isolated AgentDB store. The next operational checks are:
 
-1. **Deployment is unverified.** Confirm the running bot includes the current permissions and
-   recall exclusion.
-2. **First-turn persistence is unverified in production.** After a real tool turn, look for
-   `memory/experience/<session-slug>/turn-<turn-id>`, one live record for that key and agent,
-   and an unchanged conflict count. Resolve a sampled reference through the record's `archive_ref`.
-3. **Production retention is unverified.** The temporary-store measurements were about
-   584 B logical and 1,085 B file growth per archived version. The capture writer provides
-   no pruning policy.
-4. **Claude runner is uncovered** — no structured `ToolResult` boundary; deferred.
+1. Confirm the running bot includes PR #75 and the current recall exclusion and
+   write policy. Check that a file-heavy turn produces one live record, stays
+   within the 1 KiB target, and has resolvable evidence.
+2. Close that session and check the M03 work summary and directory tracker
+   against confirmed file operations in the archive.
+3. Measure storage growth and latency over more traffic and sample the other
+   open-model runners used in the deployment. Claude coverage is deferred.
 
 The bundled policy grants experience writes. Custom scopes must grant
 `memory/experience/` explicitly to enable capture. Every runner excludes the namespace
@@ -59,8 +58,8 @@ their tables). The ones a new agent is most likely to violate:
 |---|---|
 | **AC-05** | **OPEN, carried to M03–M04.** Baseline 3 reproducible / 10 deferred / 5 out-of-scope of the 18 reconstructed assets. Any future claim of fixture coverage must quote all three numbers. Exact reproduction target (≥14/18) remains **unmet**. |
 | AC-03 | broader default-path bypass is deferred until there is evidence it helps an existing consumer. |
-| AC-07 | scoped discovery belongs to M04. The offline replay verified one same-session fixture with an explicit read grant. |
-| AC-08 | structured work metadata replaces the prose producers locally. Scripted tests verify session summaries, outcomes, and conflicts. |
+| AC-07 | The DeepInfra discovery fixture passes across two repositories and multiple tasks with a trusted host binding. |
+| AC-08 | Structured work metadata replaces the prose producers on main. Scripted tests verify session summaries, outcomes, and conflicts. Live rollout validation is pending. |
 | AC-01, AC-02, AC-04, AC-06, AC-09…AC-14 | covered by the M01/M02 validation. See `spec.md` §B6 and the consolidated report. |
 
 ## 5. Subtraction already delivered

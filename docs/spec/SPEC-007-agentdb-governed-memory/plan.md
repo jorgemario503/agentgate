@@ -11,7 +11,7 @@ capture from structured tool results.
 | M01 | Contracts, writer, and dry run | The prototype builds candidate knowledge assets from archive evidence and validates them in a temporary store. |
 | M02 | Passive capture | DeepInfra, Fireworks, and Local observe structured tool outcomes and atomically persist a bounded turn record under `memory/experience/`. Capture uses no model calls or automatic promotion. |
 | M03 | Subtraction | Replace prose-derived work metadata with confirmed file-tool results and share turn finalization across open-model runners. Broader changes to existing AgentDB retrieval and lifecycle policies are deferred pending a demonstrated need. |
-| M04 | Discovery and overhead | The first pilot compares DeepInfra's `failure_index` before restart, after restart, and with offline replay of the saved evidence. Repository- and task-scoped discovery still needs a trusted work item and a consumer. Measure runtime overhead before a rollout. |
+| M04 | Discovery and overhead | DeepInfra has an offline `failure_index` restart replay and a scripted repository- and task-scoped discovery pilot. Production integration needs a trusted work item and representative evaluation. Measure runtime overhead before rollout. |
 
 ## Dependency order
 
@@ -48,7 +48,83 @@ fixture identity read access to experience records. Production integration needs
 a trusted logical-session binding and authorized reads. A thread address can be
 reused, so matching transcript text or tool IDs alone cannot establish that
 binding. The pilot leaves task improvement, archive growth in production, lookup
-overhead, and scoped discovery unmeasured. AC-05 and AC-07 stay open.
+overhead, and scoped knowledge discovery unmeasured.
+
+## M04 scoped knowledge discovery pilot
+
+DeepInfra uses the host's verified repository and task for the current turn. It
+queries AgentDB with the platform agent's own identity and places up to five
+matching trigger/action pairs in the existing per-turn memory block. AgentDB 0.11.0
+lists only records authored by and readable to that identity. The generic
+recall exclusion applies to `memory/knowledge/` on all runners.
+
+The scripted runner test uses two repositories and changes the task within one
+thread. It verifies the provider request for each turn, including one with no
+binding and records that are unreadable or withdrawn.
+
+```bash
+python -m pytest -q tests/test_memory_end_to_end.py::test_deepinfra_discovers_only_authorized_knowledge_for_the_current_work_item
+```
+
+A warm lookup microbenchmark on AgentDB 0.11.0 used eight matching assets and
+100 repetitions per trial. At 8 total rows, lookup took 0.016 ms p50 and
+0.017 ms p95. At 1,008 total rows, it took 0.069 ms p50 and 0.074 ms p95.
+These figures cover the synchronous lookup in an isolated store. They exclude
+runner scheduling and provider latency. AgentDB's `find()` scans stored records,
+so the five-result cap bounds prompt size and production scale still needs
+measurement.
+
+The standard bot has no trusted work-item binding. Live evaluation, relation
+traversal, and structured `failure_index` recovery after restart remain open.
+
+## Slack replay closeout
+
+Two saved DeepInfra sessions were replayed with scripted provider responses
+and temporary stores.
+
+| Replay | Result |
+|---|---|
+| Spec implementation review | The review request used the transcript up to the review checkpoint. The scoped arm received one reminder backed by an earlier successful `unittest` invocation. The baseline received zero. |
+| Output-limit incident | The initial turn and two plain retries received scripted `length` responses. All 11 completed tool results remained in history once each. A later scripted short reply passed the reply check. |
+
+The replay verifies prompt assembly and preservation of completed work.
+After the bot restart, Slack reported DeepInfra output cutoffs at **4,096**
+and **8,192** completion tokens. Each matched the cap AgentGate sent. A
+three-bullet checkpoint later completed without tools in the same thread.
+The subsequent implementation request hit the 8,192-token cap before any
+tool call was saved. The archive cannot distinguish tokens spent on reasoning
+from tokens spent drafting a tool call or reply.
+
+The user removed the AgentGate output cap and retried the implementation in
+the same Slack thread. The saved turn finished with a final reply and 22
+tool calls, all recorded as successful. The evidence archive matched its
+digest. This verifies that the task could complete with the provider's limit
+and closes the live check for the cap change. Automatic recovery when a
+provider cuts off generation remains unverified.
+
+A separate read-only check traced the two original DSML tagged replies to
+their immediately preceding tool results. An `Edit` reported success and a
+Bash source inspection returned the requested text. The old transcripts lack
+structured exit status, outbound tool-schema presence, and completion IDs.
+Neither tagged reply carried a structured call. In a scan of 39 saved Slack
+transcripts, 36 replies matched the current DSML detector. Of those, 35
+immediately followed a tool result. Fourteen results reported a successful
+edit or write, and the other 21 had no saved status or explicit failure marker.
+These are retrospective matches. They establish the sequence of events and
+leave the cause of the protocol leak open.
+
+The hand-seeded review reminder demonstrated delivery of a scoped asset. Its
+paired live review is deferred because it would measure the value of a
+hand-written instruction. M04 proceeds without a maintainer-curated registry.
+
+The next evaluation uses automatically captured tool outcomes. Replay
+representative saved turns after restart and compare the existing
+`failure_index` transcript fallback with an evidence-backed index. Check
+missed failures, false positives, successful retry resolution, and lookup
+latency against the saved tool outcomes. Exercise authorized reads and
+missing evidence in the replay. A trusted logical-session binding remains
+required before any runtime lookup. Keep the repository/task fixture for
+AC-07 and report the fixture coverage tracked by AC-05 separately.
 
 ## Validation dataset
 

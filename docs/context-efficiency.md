@@ -206,6 +206,12 @@ Phase-1 guarantees, enforced by `core/context/*` and its tests:
   own status and failure kind structurally rather than leaving it to be re-derived from prose
   (`core/tools/arguments.py`, `core/tools/registry.py`). See below.
 
+For DeepInfra, the default 4,096-token reservation leaves room for generation
+when measuring input. With no configured `MAX_TOKENS` or
+`DEEPINFRA_MAX_TOKENS`, the runner omits `max_tokens` and DeepInfra applies the
+model's output limit within the context window. An explicit setting both
+reserves that many tokens and caps the request.
+
 Module map: `budget`, `limits`, `estimation`, `projection`, `dedup`, `recall_exclusion`,
 `managed_guidance`, `repo_map`, `tool_pipeline`, `tool_compression`, `artifacts`, `cache_key`,
 `dir_evidence`, `dir_validation`, `model_limits_generated`, `orientation`.

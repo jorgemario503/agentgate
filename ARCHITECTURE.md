@@ -63,6 +63,7 @@ would also need belongs in `core/`.
 | `commands.py` | `CommandSpec` registry, `parse_command`, `dispatch`, and every command implementation. |
 | `agentdb.py` | Governed-memory startup, enabled by default, and shared runner delegation. |
 | `memory/` | Structured tool observation, durable turn records, and parent-asset contracts. |
+| `handoff/usage.py` | Provider usage normalization and inference-attempt identity for the existing usage sink. |
 | `reasoning/` | Static registry of per-model reasoning parameter shapes plus resolution. |
 
 Nothing in `core/` may import from `bots/`. Runners are reached through the
@@ -87,6 +88,21 @@ override, so neither needs a vendor SDK. `local.py` deliberately keeps raw
 `httpx`: it targets arbitrary OpenAI-compatible servers of varying strictness,
 and the reasoning payload already passes `extra_body` as a plain body key,
 which would collide with the SDK's own `extra_body` parameter.
+
+### DeepInfra execution evidence
+
+The request ID joins the SDK attempt in `UsageRecord` to any protocol
+rejection and to tool receipts produced in response. A later rejected request
+also identifies the tool results it actually sent, their transformations,
+and the tool schema fingerprints. Slack records delivery separately, keyed
+by the incoming message ID. Tool execution, protocol acceptance, and
+delivery each have their own outcome.
+
+The usage sink handles accounting for managed runners. Standalone DeepInfra
+sessions use the session audit. The tool evidence archive holds detailed
+receipts, and the incident audit carries references, verdicts, and counts.
+See the [operator procedure](docs/runner-surface-contract.md#trace-a-deepinfra-incident)
+and [harness backlog](docs/open-model-harness-reliability-and-optimization.md#phased-backlog-and-acceptance).
 
 ### Prompt assembly
 
@@ -198,6 +214,7 @@ stores a record kind, including `derived_canonical` and `turn_experience`.
 | `memory/compaction/summary/<sid>` | handover note | excluded from generic recall. A resume uses its retained transcript handoff when available. |
 | `memory/compaction/checkpoint/<sid>` | tombstone | carries no content — verified against a real store, where all 16 rows were pure `{"type": "checkpoint"}` stubs |
 | `memory/experience/<session-slug>/turn-<turn-id>` | passive tool-outcome record | written after tool evidence is saved on DeepInfra, Fireworks, and Local. Excluded from generic recall on all four runners. |
+| `memory/knowledge/<repository>/<kind>/<slug>` | reusable knowledge with evidence references | excluded from generic recall. The DeepInfra pilot delivers authorized records to the per-turn memory block when the host verifies the repository and task. |
 
 The platform session base, runner, thread, and transport message ID identify
 an incoming turn. Hosts without a message ID get a generated turn ID. Each

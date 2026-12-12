@@ -130,6 +130,15 @@ distinct headings is not a loop; the headings break the stretch. A failed turn
 posts one notice and keeps the work that already completed in the session
 history.
 
+On DeepInfra, AgentGate sends an output cap only when one is configured through
+`DEEPINFRA_MAX_TOKENS` or `MAX_TOKENS`. Otherwise DeepInfra chooses the output
+limit. An output-limit notice shows any cap AgentGate sent and the
+completion-token count when DeepInfra supplies it. The bot log records both
+in an `output_limit` diagnostic, separately from malformed-reply events.
+For protocol tags or repeated replies, the
+[DeepInfra incident procedure](docs/runner-surface-contract.md#trace-a-deepinfra-incident)
+shows how to follow the model request, tool outcome, retry, and Slack delivery.
+
 ### Telegram
 
 Create a bot with [@BotFather](https://t.me/BotFather) and set
