@@ -26,6 +26,7 @@ from core.context.cache_key import cache_key_kwargs, retry_without_cache_key
 from core.context.budget import ContextBudgetExceeded
 from core.context.projection import ProjectionPolicy, project, smallest_fitting_level
 from core.history import JsonFileHistoryStore
+from core.memory.assets import discover_parent_assets
 from core.memory.observe import begin_turn_capture, flush_turn_experience, observe_tool_call
 from core.prompts import (
     apply_system_prompt,
@@ -1881,10 +1882,7 @@ class DeepInfraRunner:
         # install constructs the middleware exactly as before rather than raising.
         from core.context.recall_exclusion import exclusion_is_active, middleware_kwargs
 
-        # One exclusion list covers everything that must never be recalled: managed
-        # guidance (delivered through its selection) and compaction summaries (bound
-        # to the session that wrote them). Applied at construction so it is in place
-        # before prepare_turn_async renders a memory block.
+        # Configure the shared namespace exclusions before recall renders any records.
         self._agentdb_middleware = AgentDBMiddleware(
             db=db, agent_id=platform.agent_id, capabilities=CAPABILITIES,
             **middleware_kwargs(AgentDBMiddleware),
@@ -2117,14 +2115,11 @@ class DeepInfraRunner:
         return candidates or None
 
     def _managed_guidance_text(
-        self, thread_id: str, workspace_path: str, store_base: str,
+        self, binding: tuple[str, str] | None,
     ) -> str:
         """Resolve the one maintainer instruction for this turn, or ``""``.
 
-        Scope is resolved from trusted runtime state — the repository this session
-        has evidence for, and the task type the host has configured — never from
-        the prompt itself. An unresolved repository yields nothing: a mapping is
-        only meaningful for the repository and task a maintainer wrote it for.
+        The binding identifies the current work item's repository and task.
 
         This runs on **every** request, not once per session, so a withdrawal or a
         scope switch takes effect immediately and a resumed session cannot replay a
@@ -2136,7 +2131,7 @@ class DeepInfraRunner:
             from core.context.managed_guidance import ResolvedScope, resolve_managed_guidance
 
             selections, _problems = _c.managed_guidance_selections()
-            if not selections or self._agentdb is None:
+            if not selections or self._agentdb is None or binding is None:
                 return ""
 
             # Managed guidance needs an agentdb that can answer "is this key
@@ -2152,25 +2147,6 @@ class DeepInfraRunner:
             if self._guidance_filtered is not True:
                 return ""
 
-            # Requirement: deliver selected guidance only when the host can
-            # establish the current work item's repository and task.
-            #
-            # This runtime cannot. The host supplies the scratch workspace path
-            # (what `build_tools` binds tool cwds to) and the ADDITIONAL_DIRS
-            # registry; neither says which repository *this* work item is for. A
-            # process-wide configured binding is not that either: it would send one
-            # repository's instruction to every thread on a shared bot.
-            #
-            # So selected guidance is inactive here, deliberately and visibly,
-            # rather than approximated. `_verified_work_item_binding()` is the seam a
-            # runtime with a real per-session binding overrides; until one exists,
-            # nothing is delivered. The recall exclusion below still applies, so a
-            # managed record cannot arrive by the other path either.
-            binding = self._verified_work_item_binding(
-                thread_id, workspace_path, store_base,
-            )
-            if binding is None:
-                return ""
             work_repo, work_task = binding
 
             scope = ResolvedScope(
@@ -2214,7 +2190,8 @@ class DeepInfraRunner:
 
         Overriding this in a runtime that *does* have a per-session binding is the
         intended extension point: return the verified pair and selected guidance
-        becomes active, still gated on an exact match and on ``select_unique``.
+        and parent asset discovery become active within that scope and the caller's
+        AgentDB permissions.
 
         ``managed_guidance_unavailable_reason(filtered=..., bound=False)`` reports
         this state.
@@ -2327,9 +2304,22 @@ class DeepInfraRunner:
                         m["content"] for m in _messages
                         if m.get("role") in ("system", "user") and m["content"] != prompt
                     ]
-                _managed_text = self._managed_guidance_text(
-                    thread_id, workspace_path, platform.session_store.base,
-                )
+                binding = None
+                scoped_memory_parts = []
+                if self._agentdb is not None and self._guidance_filtered is True:
+                    try:
+                        binding = self._verified_work_item_binding(
+                            thread_id, workspace_path, platform.session_store.base,
+                        )
+                        if binding is not None:
+                            scoped_memory_parts = await asyncio.to_thread(
+                                discover_parent_assets, self._agentdb,
+                                agent_id=self._agent_id, binding=binding,
+                            )
+                    except Exception:
+                        # Scoped memory is optional. A failed lookup contributes no records.
+                        pass
+                _managed_text = self._managed_guidance_text(binding)
 
                 _injections = build_turn_injections(
                     _state,
@@ -2344,6 +2334,7 @@ class DeepInfraRunner:
                         if _state is not SessionState.SESSION_WARM else None
                     ),
                     agentdb_memory_parts=_memory_parts,
+                    scoped_memory_parts=scoped_memory_parts,
                     # Resolved on every request, not at the session boundary: a
                     # withdrawal or scope switch must take effect on the next
                     # turn, and a resume must not replay a stale instruction.

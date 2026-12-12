@@ -10,8 +10,8 @@ These namespaces are reserved for explicit delivery or inspection.
   wording is exactly the cross-session leak the continuity work must prevent. The copy
   retained in the compacted transcript stays available, because that copy is bound to
   the session that produced it.
-* ``memory/experience/`` — passive turn records reserved for inspection until
-  scoped discovery is implemented.
+* ``memory/experience/`` — passive turn records reserved for inspection.
+* ``memory/knowledge/`` — parent assets reserved for repository- and task-scoped discovery.
 
 This module owns the list so the runners do not each assemble it, and so adding a
 namespace is a one-line change with a test rather than a hunt through three files.
@@ -26,6 +26,7 @@ from __future__ import annotations
 import inspect
 from typing import Any, Sequence
 
+from core.memory import KNOWLEDGE_PREFIX
 from core.memory.observe import EXPERIENCE_PREFIX
 
 #: Maintainer-managed instructions. Delivered only through their configured selection.
@@ -40,6 +41,7 @@ EXCLUDED_RECALL_PREFIXES: tuple[str, ...] = (
     GUIDANCE_KEY_PREFIX,
     COMPACTION_SUMMARY_KEY_PREFIX,
     EXPERIENCE_PREFIX,
+    KNOWLEDGE_PREFIX,
 )
 
 
@@ -97,7 +99,7 @@ def middleware_kwargs(middleware: Any, *, include_guidance: bool = True) -> dict
     ``include_guidance`` is False for runners where selected guidance is not
     delivered. The maintained-guidance policy is DeepInfra's (see #50); every runner
     that injects generic recall still excludes compaction summaries and passive
-    turn experience records.
+    turn experience records and scoped knowledge.
     """
     if not prefix_exclusion_supported(middleware):
         return {}

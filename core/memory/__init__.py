@@ -42,9 +42,7 @@ from typing import Optional
 #: wrote a record and when the contract changed.
 PRODUCER = "agentgate.passive.v1"
 
-#: Key namespace for K assets. A separate namespace keeps them out of
-#: ``memory/episodic/`` and ``memory/compaction/`` families, so existing
-#: recall filters cannot silently pick them up.
+#: Key namespace for K assets, reserved for scoped discovery.
 KNOWLEDGE_PREFIX = "memory/knowledge/"
 
 #: Compactness target for the *summary* fields only (SPEC-007 Q-04). Evidence
@@ -85,6 +83,11 @@ def slugify(text: str, *, limit: int = 48) -> str:
     base = base[:limit].strip("-") or "asset"
     digest = hashlib.sha256((text or "").encode("utf-8")).hexdigest()[:8]
     return f"{base}-{digest}"
+
+
+def knowledge_repository_prefix(repository_id: str) -> str:
+    repo = slugify(repository_id, limit=32) if repository_id else "unscoped"
+    return f"{KNOWLEDGE_PREFIX}{repo}/"
 
 
 @dataclass(frozen=True)
@@ -183,8 +186,7 @@ class ParentAsset:
         stay distinct through the evidence list and, when the caller wants
         them, through an explicit ``relate()`` — not by duplicating the asset.
         """
-        repo = slugify(self.repository_id, limit=32) if self.repository_id else "unscoped"
-        return f"{KNOWLEDGE_PREFIX}{repo}/{self.kind}/{self.slug}"
+        return f"{knowledge_repository_prefix(self.repository_id)}{self.kind}/{self.slug}"
 
     def value(self) -> dict:
         """The stored body. ``evidence`` is kept whole, never truncated."""

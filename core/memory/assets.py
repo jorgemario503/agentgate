@@ -1,4 +1,4 @@
-"""Write a :class:`~core.memory.ParentAsset` through AgentDB's neutral API.
+"""Write and discover parent assets through AgentDB's neutral API.
 
 Why not ``AgentDB.write`` directly
 ---------------------------------
@@ -36,11 +36,58 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from core.memory import EvidenceError, ParentAsset
+from core.memory import (
+    MAX_ACTION_CHARS,
+    MAX_TRIGGER_CHARS,
+    PRODUCER,
+    EvidenceError,
+    ParentAsset,
+    knowledge_repository_prefix,
+)
+
+_MAX_DISCOVERED_ASSETS = 5
 
 
 class AssetWriteError(RuntimeError):
     """Raised when a parent asset could not be written. Never fatal to a turn."""
+
+
+def discover_parent_assets(
+    db: Any, *, agent_id: str, binding: tuple[str, str],
+) -> list[str]:
+    """Return bounded trigger/action text for a verified repository and task."""
+    repository_id, task_type = binding
+    if not agent_id or not repository_id.strip() or not task_type.strip():
+        return []
+
+    matches: list[str] = []
+    for record in db.assets.find(
+        prefix=knowledge_repository_prefix(repository_id),
+        agent_id=agent_id,
+        include_expired=False,
+    ):
+        value = record.value
+        if not isinstance(value, dict) or value.get("producer") != PRODUCER:
+            continue
+        scope = value.get("scope")
+        if (
+            not isinstance(scope, dict)
+            or scope.get("repository_id") != repository_id
+            or scope.get("task_type") != task_type
+            or record.metadata.get("repository_id") != repository_id
+            or not value.get("evidence")
+        ):
+            continue
+        trigger, action = value.get("trigger"), value.get("action")
+        if (
+            not isinstance(trigger, str) or not 0 < len(trigger.strip()) <= MAX_TRIGGER_CHARS
+            or not isinstance(action, str) or not 0 < len(action.strip()) <= MAX_ACTION_CHARS
+        ):
+            continue
+        matches.append(f"- When {' '.join(trigger.split())}: {' '.join(action.split())}")
+        if len(matches) == _MAX_DISCOVERED_ASSETS:
+            break
+    return matches
 
 
 def put_parent_asset(
