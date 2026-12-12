@@ -11,7 +11,7 @@
 | M01 contracts + writer + dry-run | **ACCEPTED as failure-extraction / asset-contract prototype** | `ef3270d` (code `84731dd`) |
 | M02 passive structured observation | **Merged.** First live Slack/DeepInfra sample verified capture and evidence integrity. The summary budget fix merged in PR #75 (`e36d117`). | [M02 operational assessment](M02-operational-assessment.md) |
 | M03 | Structured work metadata and shared finalization merged in PR #74 (`7ef6341`). | Rollout unverified |
-| M04 | DeepInfra restart replay and scoped knowledge discovery tested locally | live binding, evaluation, and rollout open |
+| M04 | DeepInfra restart and scoped discovery pilots verified locally | representative replay, trusted runtime bindings, relation traversal and rollout open |
 
 ## Release readiness (closed)
 
@@ -33,7 +33,7 @@
 
 | Item | Owner |
 |---|---|
-| **AC-05** — 3 reproducible / 10 deferred / 5 out-of-scope | M03–M04 |
+| **AC-05** — 3 reproducible / 10 deferred / 5 out-of-scope | Track the three-way fixture report in M04. The historical 14/18 exact-reproduction target remains unmet. |
 | AC-03 broader default-path bypass | deferred pending a demonstrated need |
 | AC-07 scoped discovery | Two-repository fixture passes on DeepInfra with a trusted host binding. Live rollout is open. |
 | Claude runner coverage | deferred |
@@ -72,6 +72,8 @@ completed in the same thread with 22 successful tool calls and a verified
 evidence archive. Automatic cutoff recovery remains open. The hand-seeded
 review verified scoped delivery. The next M04 evaluation uses automatically
 captured outcomes to assess `failure_index` after restart.
+The [remaining M04 work](plan.md#m04-remaining-work-and-harness-dependencies)
+separates that replay from production binding and the harness rollout.
 
 Open-model runners now report successful file operations to the existing AgentDB work
 log and directory tracker. Session summaries and turn outcomes keep their existing

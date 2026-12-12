@@ -117,14 +117,36 @@ The hand-seeded review reminder demonstrated delivery of a scoped asset. Its
 paired live review is deferred because it would measure the value of a
 hand-written instruction. M04 proceeds without a maintainer-curated registry.
 
-The next evaluation uses automatically captured tool outcomes. Replay
-representative saved turns after restart and compare the existing
-`failure_index` transcript fallback with an evidence-backed index. Check
-missed failures, false positives, successful retry resolution, and lookup
-latency against the saved tool outcomes. Exercise authorized reads and
-missing evidence in the replay. A trusted logical-session binding remains
-required before any runtime lookup. Keep the repository/task fixture for
-AC-07 and report the fixture coverage tracked by AC-05 separately.
+## M04 remaining work and harness dependencies
+
+1. **Replay the evidence offline.** Use representative, automatically captured
+   tool outcomes from authorized copies of saved sessions. Compare the
+   restarted `failure_index` transcript fallback with an evidence-backed
+   index. Report missed failures, false positives, successful retry
+   resolution, unknown outcomes, and lookup latency. Exercise denied,
+   missing, and ambiguous evidence. Archive durability under AC-13 supplies
+   the input to this replay. It leaves runtime recovery as a separate check.
+2. **Verify both runtime bindings before rollout.** Evidence recovery requires
+   an authorized read and a trusted logical-session identity. Knowledge
+   discovery requires a trusted work-item repository and task, as exercised
+   by the two-repository AC-07 fixture. A thread address or tool-call ID alone
+   cannot attest a logical session. Treat pre-correlation records as
+   missing source-request metadata when applicable, and keep the transcript
+   fallback when structured evidence is unavailable or ambiguous. Measure
+   lookup overhead before deciding on storage changes.
+3. **Report fixture and relation coverage separately.** AC-05 tracks the
+   18-fixture three-way classification, currently 3 reproducible, 10 deferred,
+   and 5 out of scope. The historical 14/18 exact-reproduction target remains
+   unmet. Scoped lookup does not establish recurrence discovery through
+   relations. Relation traversal remains open, with recurrence used as
+   evidence rather than an automatic promotion trigger under Q-07.
+
+Reuse the existing turn archive and receipts across this work and the
+[harness roadmap](../../open-model-harness-reliability-and-optimization.md#relationship-to-spec-007).
+M04 can run the offline replay ahead of live tag validation, broader
+provider metering, or a router or controller. Harness Phase 3 can use the
+same replay findings to identify which receipts support a later
+decision. That phase has its own behavioral-equivalence and cost criteria.
 
 ## Validation dataset
 

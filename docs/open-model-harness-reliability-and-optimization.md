@@ -94,6 +94,25 @@ Begin with a DeepInfra seam and extract shared controller code under `core/` whe
 | Incorrect completion | Give protocol, execution, security, and completion guards separate verdicts. A transport-accepted response or successful command is insufficient for task success. Test missing outputs, stale evidence, malformed replies, and valid but incomplete responses. |
 | Data and strategy leakage | Hold plan state within the authorized work item. Use references and content hashes for diagnostics, and enforce existing read permissions before resolution. Freeze candidate artifacts and evaluate offline. Production enablement requires approval of a version and a rollback path. |
 
+## Relationship to SPEC-007
+
+The two plans share the turn evidence archive, governed reads, request and
+receipt IDs where available, and offline replay data. Keep one evidence path
+and assess each outcome against the criteria for the work that owns it.
+
+| Shared work | SPEC-007 acceptance | Harness acceptance |
+|---|---|---|
+| Tool outcomes and incident evidence | M03 verifies live work metadata against confirmed file operations. M04 compares restart-time failure discovery with saved structured outcomes. | Phase 1 links an actual blocked completion to its request, sent results, guard, retry, usage and delivery. A natural tag incident validates that path independently. |
+| Trusted scope | M04 needs a trusted logical-session binding for evidence recovery and a verified repository/task binding for knowledge discovery. | Routing checks provider eligibility for a trusted work item. A route decision does not establish either M04 binding. |
+| Offline evaluation | M04 owns AC-05 fixture accounting, AC-07 scoped discovery and lookup measurements. Relation traversal remains open. | Phase 3 reuses relevant replay evidence to estimate opportunities and verify unchanged behavior. Phases 4–6 measure actual bypasses, authorization and task correctness against their own baselines. |
+
+Start the M04 offline replay with existing authorized evidence. It can
+proceed before the next live tag incident or any control-plane expansion.
+The harness may reuse the replay and scope contracts without making scoped
+memory a prerequisite for every execution path. Candidate strategy
+evaluation stays offline and explicit promotion remains a separate decision.
+[M04 remaining work](spec/SPEC-007-agentdb-governed-memory/plan.md#m04-remaining-work-and-harness-dependencies)
+
 ## Phased backlog and acceptance
 
 | Phase | Dependency | Acceptance and regression tests |
