@@ -207,7 +207,7 @@ async def _dispatch(runner, chat_id, thread_id, context, prompt, message_id):
     await _post(
         context, chat_id,
         f"{start_msg}...\n"
-        f"When the agent needs permission (e.g. git commit/push), you'll be asked "
+        f"When the agent needs permission, reply "
         f"`yes` / `no` right here.",
     )
 

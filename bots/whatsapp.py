@@ -182,7 +182,7 @@ async def handle_message(phone: str, text: str, message_id: str | None = None):
     ).opener(idle_notified=idle_notified_at(meta) is not None)
     await send_whatsapp(
         phone,
-        f"{start_msg}...\nWhen the agent needs permission (e.g. git commit), reply `yes` or `no`.",
+        f"{start_msg}...\nWhen the agent needs permission, reply `yes` or `no`.",
     )
 
     workspace_path = _whatsapp_store.ensure_workspace(

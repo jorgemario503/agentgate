@@ -129,7 +129,7 @@ async def autoapprove_reply(
                 thread_id, "auto_approve_toggle", {"state": "off", "user_id": user_id}
             )
         if backend == "codex":
-            return "🔒 New Codex turns in this chat will use read-only permissions."
+            return "🔒 New Codex turns in this chat require approval for workspace edits."
         return "🔒 Auto-approval disabled for this session."
     state = "on" if approvals.is_auto_approved(thread_id) else "off"
     return f"Usage: autoapprove on|off (currently {state})"

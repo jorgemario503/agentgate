@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
@@ -14,6 +15,7 @@ from core.commands import reasoning_state_for
 from core.config import BLOCKED_PATTERNS
 from core.prompts import build_codex_instructions
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
+from runners.codex_permissions import approval_bridge
 
 
 def _thread_id(value: str | None) -> str | None:
@@ -98,21 +100,24 @@ class CodexRunner:
 
     def _argv(
         self, resume_id: str | None, workspace: Path, *,
-        auto_approved: bool, reasoning_effort: str | None = None,
+        auto_approved: bool, reasoning_effort: str | None = None, approval_hook: bool = False,
     ) -> list[str]:
         sandbox = "workspace-write" if auto_approved else "read-only"
-        # exec cannot relay a shell command for approval before it starts.
+        policy = "on-request" if approval_hook else "never"
+        # PermissionRequest only sees commands Codex already wants to escalate.
         argv = [
             self._executable, "exec",
             "--sandbox", sandbox, "--ignore-user-config", "--cd", str(workspace),
-            "-c", 'approval_policy="never"',
+            "-c", f'approval_policy="{policy}"',
+            "-c", 'approvals_reviewer="user"',
             "-c", "sandbox_workspace_write.writable_roots=[]",
             "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
             "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
             "-c", "sandbox_workspace_write.network_access=false",
             "--disable", "shell_tool", "--disable", "shell_snapshot",
             "--disable", "request_permissions_tool",
-            "--disable", "hooks", "--disable", "plugins", "--disable", "apps",
+            "--enable" if approval_hook else "--disable", "hooks",
+            "--disable", "plugins", "--disable", "apps",
             "--disable", "image_generation", "--disable", "skill_mcp_dependency_install",
             "--disable", "multi_agent", "--disable", "multi_agent_v2",
             "-c", 'web_search="disabled"',
@@ -130,15 +135,15 @@ class CodexRunner:
         return [*argv, "-"]
 
     async def _invoke(
-        self, turn: _Turn, workspace_path: str, prompt: str, resume_id: str | None,
-        *, auto_approved: bool, reasoning_effort: str | None,
+        self, turn: _Turn, workspace: Path, prompt: str, resume_id: str | None,
+        *, auto_approved: bool, reasoning_effort: str | None, approval_env: dict | None,
     ) -> bytes:
         try:
-            workspace = Path(workspace_path).resolve()
             process = await asyncio.create_subprocess_exec(
                 *self._argv(
                     resume_id, workspace, auto_approved=auto_approved, reasoning_effort=reasoning_effort,
-                ), cwd=workspace,
+                    approval_hook=approval_env is not None,
+                ), cwd=workspace, env={**os.environ, **approval_env} if approval_env else None,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -190,11 +195,20 @@ class CodexRunner:
         effort = reasoning.level if reasoning.explicit_level else None
         turn = self._active[thread_id] = _Turn()
         try:
-            output = await self._invoke(
-                turn, workspace_path, prompt, resume_id,
-                auto_approved=is_auto_approved(thread_id),
-                reasoning_effort="none" if effort == "off" else effort,
-            )
+            workspace = Path(workspace_path).resolve()
+            auto_approved = is_auto_approved(thread_id)
+            bridge = nullcontext(None)
+            if not auto_approved and platform is not None and post_fn is not None:
+                bridge = approval_bridge(thread_id, workspace, platform, post_fn)
+            try:
+                async with bridge as approval_env:
+                    output = await self._invoke(
+                        turn, workspace, prompt, resume_id, auto_approved=auto_approved,
+                        reasoning_effort="none" if effort == "off" else effort,
+                        approval_env=approval_env,
+                    )
+            except OSError:
+                raise RuntimeError("Could not open the Codex approval socket.") from None
             if turn.interrupt.is_set():
                 raise TaskInterrupted()
             try:

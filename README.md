@@ -108,11 +108,43 @@ Codex keeps the transcript in its local session store.
 The integration uses `codex exec`, the CLI's non-interactive mode. For Codex,
 Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` grant Codex
 permission to edit files in the session workspace on subsequent turns.
-Admins can switch the next turn back to read-only with `autoapprove off`.
-Read-only is also the default after a bot restart. Shell execution and
-user-configured extensions are disabled because `codex exec` cannot relay
-tool approval requests through AgentGate.
+Admins can use `autoapprove off` to require confirmation for workspace edits
+on subsequent turns. The bot starts in this mode after a restart. With the
+managed hook below, native patch approvals use the regular `yes` / `no` replies
+in the originating chat. Shell execution stays disabled because Codex can
+execute in-sandbox commands without raising a permission request.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+
+To enable these prompts, install [the hook helper](scripts/codex_permission_hook.py)
+in a host-admin-owned directory and register it in the bot host's Codex managed
+requirements. On Linux and macOS, merge this into `/etc/codex/requirements.toml`
+with the host administrator. Use the absolute paths to the installed
+helper and Python interpreter. Set the hook timeout longer than the bot's
+`APPROVAL_TIMEOUT_SECONDS` (14,400 seconds by default).
+
+```toml
+allow_managed_hooks_only = true
+allowed_approvals_reviewers = ["user"]
+
+[features]
+shell_tool = false
+
+[hooks]
+managed_dir = "/etc/codex/hooks"
+
+[[hooks.PermissionRequest]]
+matcher = "^apply_patch$"
+
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "/usr/bin/python3 /etc/codex/hooks/codex_permission_hook.py"
+timeout = 14430
+```
+
+Only the AgentGate hook should grant patch approvals on the bot host.
+Without a working hook, Codex's non-interactive session denies the edit
+when auto-approval is off.
+[Codex managed hook setup](https://learn.chatgpt.com/docs/hooks#managed-hooks-from-requirementstoml)
 
 Use `/reasoning low|medium|high` in Telegram or `@bot reasoning low|medium|high`
 in Slack to request the same reasoning effort that Codex exposes under

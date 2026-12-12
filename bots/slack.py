@@ -295,7 +295,7 @@ def _register_handlers(platform: PlatformConfig):
             await _post(
                 channel, thread_id,
                 f"{start_msg}...\n"
-                f"When the agent needs permission (e.g. git commit/push), you'll be asked "
+                f"When the agent needs permission, reply "
                 f"`@bot yes` / `@bot no` right here.\n"
                 f"Tag me in this thread to continue.\n"
                 f"Commands: `@bot stop session` · `@bot session status`",

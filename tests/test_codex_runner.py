@@ -2,10 +2,11 @@ import asyncio
 import json
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
-from core.approvals import disable_auto_approve
+from core.approvals import disable_auto_approve, has_pending, try_resolve
 from core.commands import CommandContext, dispatch, reset_reasoning_state
 from core.sessions import SessionStore
 from run import parse_argv
@@ -23,6 +24,7 @@ def fake_codex(tmp_path, monkeypatch):
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
 
@@ -37,10 +39,27 @@ if prompt == "wait":
 if prompt == "fail":
     print("private upstream error", file=sys.stderr)
     sys.exit(5)
+answer = "Done"
+if prompt.startswith("patch "):
+    target = prompt.removeprefix("patch ")
+    patch = f"*** Begin Patch\\n*** Add File: {target}\\n+test\\n*** End Patch"
+    event = {
+        "hook_event_name": "PermissionRequest",
+        "tool_name": "apply_patch",
+        "cwd": os.getcwd(),
+        "tool_input": {"command": patch},
+    }
+    hook = subprocess.run(
+        [sys.executable, os.environ["TEST_CODEX_HOOK"]], input=json.dumps(event),
+        text=True, capture_output=True, check=True,
+    )
+    answer = json.loads(hook.stdout)["hookSpecificOutput"]["decision"]["behavior"]
+    if answer == "allow":
+        Path(target).write_text("test")
 events = [
     {"type": "thread.started", "thread_id": "0199a213-81c0-7800-8aa1-bbab2a035a53"},
     {"type": "item.completed", "item": {"type": "agent_message", "text": "Working"}},
-    {"type": "item.completed", "item": {"type": "agent_message", "text": "Done"}},
+    {"type": "item.completed", "item": {"type": "agent_message", "text": answer}},
     {"type": "turn.completed"},
 ]
 for event in events:
@@ -50,6 +69,8 @@ for event in events:
 """)
     codex.chmod(0o755)
     monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
+    hook = Path(__file__).resolve().parents[1] / "scripts" / "codex_permission_hook.py"
+    monkeypatch.setenv("TEST_CODEX_HOOK", str(hook))
     return tmp_path / "invocation.json"
 
 
@@ -138,7 +159,7 @@ def test_admin_autoapprove_changes_only_this_chats_next_codex_turn(fake_codex):
             assert "workspace edits enabled" in await dispatch("/autoapprove on", admin)
             assert "resume" in await run_turn(admin.thread_id, "workspace-write")
             await run_turn("other-chat", "read-only")
-            assert "read-only" in await dispatch("autoapprove off", admin)
+            assert "require approval" in await dispatch("autoapprove off", admin)
             assert "resume" in await run_turn(admin.thread_id, "read-only")
         finally:
             disable_auto_approve(admin.thread_id)
@@ -193,5 +214,63 @@ def test_codex_cancel_reaps_the_child(fake_codex):
             os.kill(pid, 0)
         assert not runner.has_client("chat")
         assert not await runner.cancel("chat")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("response", ["yes", "no"])
+def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
+    async def scenario():
+        runner = await select_runner("codex")
+        workspace = fake_codex.parent
+        platform = PlatformConfig(session_store=SessionStore(workspace / "sessions"))
+        posted = asyncio.Event()
+
+        async def post(text):
+            assert "Add File: result.txt" in text
+            posted.set()
+
+        turn = asyncio.create_task(runner.run_prompt(
+            "chat", str(workspace), "patch result.txt", None, post, platform=platform,
+        ))
+        await asyncio.wait_for(posted.wait(), timeout=5)
+        assert "approval_policy=\"on-request\"" in json.loads(fake_codex.read_text())["argv"]
+        assert has_pending("chat")
+        assert not (workspace / "result.txt").exists()
+        assert try_resolve("chat", response)
+        answer, _ = await asyncio.wait_for(turn, timeout=5)
+        assert answer == ("allow" if response == "yes" else "deny")
+        assert (workspace / "result.txt").exists() == (response == "yes")
+        assert not has_pending("chat")
+
+    asyncio.run(scenario())
+
+
+def test_codex_hook_cancels_pending_approval_and_rejects_outside_edits(fake_codex):
+    async def scenario():
+        runner = await select_runner("codex")
+        workspace = fake_codex.parent
+        platform = PlatformConfig(session_store=SessionStore(workspace / "sessions"))
+        posting = asyncio.Event()
+
+        async def post(text):
+            posting.set()
+            await asyncio.Event().wait()
+
+        answer, _ = await asyncio.wait_for(runner.run_prompt(
+            "chat", str(workspace), "patch ../outside.txt", None, post, platform=platform,
+        ), timeout=5)
+        assert answer == "deny"
+        assert not posting.is_set()
+
+        turn = asyncio.create_task(runner.run_prompt(
+            "chat", str(workspace), "patch cancelled.txt", None, post, platform=platform,
+        ))
+        await asyncio.wait_for(posting.wait(), timeout=5)
+        assert await runner.cancel("chat")
+        with pytest.raises(TaskInterrupted):
+            await asyncio.wait_for(turn, timeout=5)
+        assert not has_pending("chat")
+        assert not (workspace / "cancelled.txt").exists()
 
     asyncio.run(scenario())
