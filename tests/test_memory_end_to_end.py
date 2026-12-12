@@ -430,6 +430,81 @@ def test_failure_index_restart_pilot_replays_saved_evidence(tmp_path, monkeypatc
     assert len(provider.sent) == len(responses) + 1
 
 
+def test_deepinfra_discovers_only_authorized_knowledge_for_the_current_work_item(
+    tmp_path, monkeypatch,
+):
+    from core import config
+    from core.memory import ParentAsset, knowledge_repository_prefix
+    from core.memory.assets import put_parent_asset
+    from core.sessions import SessionStore
+    from runners import deepinfra
+    from runners.base import PlatformConfig
+    from tests.test_tool_dispatch_integrity import Scripted, text_reply
+
+    monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
+    monkeypatch.setattr(config, "managed_guidance_selections", lambda: ([], []))
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "fixture")
+    repo_a = knowledge_repository_prefix("repo-a")
+    repo_b = knowledge_repository_prefix("repo-b")
+    db = _store(tmp_path, policy=(
+        "default_policy: deny\n"
+        "agents:\n"
+        "  a:\n"
+        f"    can_read: ['{repo_a}tool_lesson/', '{repo_b}tool_lesson/']\n"
+        "    can_write: ['memory/knowledge/']\n"
+    ))
+    for repo, task, kind, action in [
+        ("repo-a", "bug_fix", "tool_lesson", "USE THE A FIX"),
+        ("repo-a", "review", "tool_lesson", "USE THE A REVIEW"),
+        ("repo-b", "bug_fix", "tool_lesson", "USE THE B FIX"),
+        ("repo-a", "bug_fix", "file_fact", "RESTRICTED FACT"),
+        ("repo-a", "bug_fix", "tool_lesson", "WITHDRAWN FACT"),
+    ]:
+        stored = put_parent_asset(db, ParentAsset(
+            kind=kind, trigger=f"migration checklist for {repo} {task} {kind} {action.lower()}",
+            action=action, repository_id=repo, task_type=task, tool="Read",
+            evidence=[EvidenceRef("evidence-session", 2, "call")],
+        ), agent_id="a")
+        if action == "WITHDRAWN FACT":
+            assert db.assets.expire(stored.key, agent_id="a")
+
+    readable = db.assets.find(prefix=repo_a, agent_id="a")
+    assert {asset.value["action"] for asset in readable} == {"USE THE A FIX", "USE THE A REVIEW"}
+
+    bindings = [("repo-a", "bug_fix"), ("repo-b", "bug_fix"), ("repo-a", "review"), None]
+    provider = Scripted([text_reply("Done.")] * len(bindings))
+    monkeypatch.setattr(deepinfra, "AsyncOpenAI", lambda *a, **kw: provider)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    sessions = SessionStore(base=str(tmp_path / "sessions"))
+    sessions.register_session("thread", "test", str(workspace))
+    platform = PlatformConfig(session_store=sessions, agent_id="a")
+    runner = deepinfra.DeepInfraRunner(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")
+    runner.init_agentdb(db, platform)
+    pending = iter(bindings)
+    runner._verified_work_item_binding = lambda *args: next(pending)
+
+    async def post(_text):
+        pass
+
+    async def run():
+        for index in range(len(bindings)):
+            await runner.run_prompt(
+                "thread", str(workspace), "Check the migration checklist.",
+                None, post, f"m{index}", platform,
+            )
+        await runner.close_client("thread")
+
+    asyncio.run(run())
+    expected = ["USE THE A FIX", "USE THE B FIX", "USE THE A REVIEW", None]
+    assert len(provider.sent) == len(expected)
+    for request, action in zip(provider.sent, expected):
+        sent = json.dumps(request["messages"])
+        for marker in (*expected[:-1], "RESTRICTED FACT", "WITHDRAWN FACT"):
+            assert sent.count(marker) == int(marker == action)
+        assert "evidence-session" not in sent
+
+
 def test_persistence_is_observable_after_a_restart(tmp_path):
     db = _store(tmp_path)
     if not can_write_durably(db):

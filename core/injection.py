@@ -483,6 +483,7 @@ def build_turn_injections(
     additional_dirs: Optional[Iterable[str]] = None,
     repo_candidates: Optional[list[str]] = None,
     agentdb_memory_parts: Optional[Iterable[str]] = None,
+    scoped_memory_parts: Iterable[str] = (),
     managed_guidance_text: str = "",
     nudge: str = "",
 ) -> TurnInjections:
@@ -516,14 +517,12 @@ def build_turn_injections(
         # most specific thing a turn can carry, so it precedes recalled memory.
         injections.add(managed_guidance_injection(managed_guidance_text))
 
-    if agentdb_memory_parts:
-        per_turn, resume_only, _discarded = split_memory_parts(agentdb_memory_parts)
-        injections.add(memory_records_injection(per_turn))
-        # A compaction summary is the session's handover note: it belongs to a
-        # resume, where the transcript may be gone. Repeating it on every turn of
-        # a live session would be the same noise as the checkpoint stubs.
-        if resume_only and InjectionScope.SESSION_RESUME.applies(state):
-            injections.add(compaction_summary_injection(resume_only))
+    per_turn, resume_only, _discarded = split_memory_parts(agentdb_memory_parts or ())
+    injections.add(memory_records_injection([*per_turn, *scoped_memory_parts]))
+    # A compaction summary is the session's handover note: it belongs to a
+    # resume, where the transcript may be gone.
+    if resume_only and InjectionScope.SESSION_RESUME.applies(state):
+        injections.add(compaction_summary_injection(resume_only))
 
     if (nudge or "").strip():
         injections.add(Injection(

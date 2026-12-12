@@ -422,12 +422,14 @@ def test_the_runner_wires_the_summary_exclusion(runner_name, tmp_path, monkeypat
     runner.init_agentdb(store, platform)
 
     from core.context.recall_exclusion import summary_exclusion_is_active
+    from core.memory import KNOWLEDGE_PREFIX
 
     middleware = runner._agentdb_middleware
     assert middleware is not None, f"{runner_name} did not build a middleware"
     assert summary_exclusion_is_active(middleware), (
         f"{runner_name} does not exclude compaction summaries from generic recall"
     )
+    assert KNOWLEDGE_PREFIX in middleware.excluded_key_prefixes()
 
 
 @pytest.mark.parametrize("runner_name", ALL_RUNNERS)

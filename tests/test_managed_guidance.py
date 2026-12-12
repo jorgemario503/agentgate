@@ -429,7 +429,7 @@ def test_an_older_agentdb_omits_guidance_rather_than_guessing(monkeypatch):
         config, "managed_guidance_selections",
         lambda: (parse_selections(f"{REPO}:{TASK}:{GUIDANCE_KEY}"), []),
     )
-    assert runner._managed_guidance_text("t1", "/ws", "/tmp") == ""
+    assert runner._managed_guidance_text((REPO, TASK)) == ""
 
 
 # ---------------------------------------------------------------------------

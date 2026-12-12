@@ -6,7 +6,8 @@ directory for reference. Current setup and runtime behavior live in `README.md`,
 
 | Spec | Status | Entry point |
 |---|---|---|
-| SPEC-007 — AgentDB governed memory (parent assets, passive observation, discovery) | **M01 prototype accepted, M02 merged, M03 cleanup implemented locally, M04 open** | [`SPEC-007-agentdb-governed-memory/status.md`](SPEC-007-agentdb-governed-memory/status.md) |
+| SPEC-007 — AgentDB governed memory (parent assets, passive observation, discovery) | **M01 prototype accepted, M02 first live sample verified, M03 merged, M04 scoped discovery tested locally** | [`SPEC-007-agentdb-governed-memory/status.md`](SPEC-007-agentdb-governed-memory/status.md) |
+| Open-model harness reliability and execution optimization | **DeepInfra reliability diagnostics tested locally. Controller proposed.** | [Assessment and phased backlog](../open-model-harness-reliability-and-optimization.md) |
 
 ## Evidence inputs (not specifications)
 

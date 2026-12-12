@@ -7,6 +7,13 @@ project's release practice.
 ## [Unreleased]
 
 ### Added
+- **DeepInfra incident tracing and request metering.** Rejection events link
+  sent tool schemas, tool-result references, guard verdicts, retries, and
+  Slack delivery. Each runner-issued SDK attempt contributes one usage
+  record, including failures, cancellations, recovery, and summaries.
+- **Scoped AgentDB discovery pilot.** DeepInfra can surface authorized
+  knowledge when a host supplies a verified repository and task. Generic
+  recall excludes that namespace.
 - **AgentDB 0.11.0 passive turn capture.** DeepInfra, Fireworks, and Local write
   bounded tool-outcome records using atomic replacement. The bundled policy
   grants writes to `memory/experience/`. Reads require separate authorization.
@@ -41,6 +48,9 @@ project's release practice.
   contradicts it raises rather than letting the table become a lie.
 
 ### Fixed
+- **DeepInfra honors the provider's output limit by default.** The runner
+  leaves room for output in its context budget and sends a generation cap
+  only when one is configured.
 - **Passive turn evidence survives runner restarts and history reduction.** A
   platform message keeps its turn key across redelivery. Tool references point
   to files that remain available after the active conversation is trimmed or

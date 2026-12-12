@@ -9,9 +9,9 @@
 | ID | State | Candidate |
 |---|---|---|
 | M01 contracts + writer + dry-run | **ACCEPTED as failure-extraction / asset-contract prototype** | `ef3270d` (code `84731dd`) |
-| M02 passive structured observation | **MERGED** — AgentGate PR #66, merge SHA `05ad0d2` | `d7a6291` (validated candidate) |
-| M03 | structured work metadata and shared finalization implemented locally | rollout unverified |
-| M04 | offline DeepInfra `failure_index` pilot verified | live discovery open |
+| M02 passive structured observation | **Merged.** First live Slack/DeepInfra sample verified capture and evidence integrity. The summary budget fix merged in PR #75 (`e36d117`). | [M02 operational assessment](M02-operational-assessment.md) |
+| M03 | Structured work metadata and shared finalization merged in PR #74 (`7ef6341`). | Rollout unverified |
+| M04 | DeepInfra restart and scoped discovery pilots verified locally | representative replay, trusted runtime bindings, relation traversal and rollout open |
 
 ## Release readiness (closed)
 
@@ -33,9 +33,9 @@
 
 | Item | Owner |
 |---|---|
-| **AC-05** — 3 reproducible / 10 deferred / 5 out-of-scope | M03–M04 |
+| **AC-05** — 3 reproducible / 10 deferred / 5 out-of-scope | Track the three-way fixture report in M04. The historical 14/18 exact-reproduction target remains unmet. |
 | AC-03 broader default-path bypass | deferred pending a demonstrated need |
-| AC-07 scoped discovery | M04 |
+| AC-07 scoped discovery | Two-repository fixture passes on DeepInfra with a trusted host binding. Live rollout is open. |
 | Claude runner coverage | deferred |
 | Retention policy | **consumer-defined by design** |
 
@@ -43,7 +43,11 @@
 
 The default bot policy grants write access to `memory/experience/`. The runners
 exclude the prefix from generic recall, including with a custom read grant.
-Production rollout and the first live persistence check remain unverified.
+The first live Slack/DeepInfra sample verified all nine tool turns and their
+archives. An offline rebuild verified the revised summary sizes. Confirm the
+running bot includes PR #75, then repeat the capture and archive checks on a
+file-heavy turn. Live coverage on Fireworks and Local, storage growth, and
+latency remain unmeasured.
 
 The turn-history follow-up uses platform message identity and a separate tool evidence
 archive. Scripted runner tests cover restart, redelivery, Local trimming, Fireworks
@@ -52,10 +56,29 @@ the evidence archive.
 
 The [M04 pilot](plan.md#m04-offline-pilot) reproduced and corrected one false
 positive and one missed failure after restart. The live runner still falls back
-to transcript text after restart. Runtime discovery remains gated on a trusted
-logical-session binding, authorized reads, and evaluation with representative tasks.
+to transcript text after restart. Runtime evidence recovery remains gated on a
+trusted logical-session binding. The
+[scoped knowledge pilot](plan.md#m04-scoped-knowledge-discovery-pilot) uses
+authorized reads and passes with a scripted host. Production still needs a trusted
+work-item binding and evaluation with representative tasks.
+
+The [Slack replay closeout](plan.md#slack-replay-closeout) records the completed
+offline comparison and output-limit replay. Live Slack replies exhausted both
+the 4,096- and 8,192-token caps. The three-bullet checkpoint succeeded in the
+same thread, and the subsequent implementation turn again exhausted 8,192
+tokens before any tool call was saved. The runner now sends a cap only when
+one is configured. With the AgentGate cap cleared, the implementation turn
+completed in the same thread with 22 successful tool calls and a verified
+evidence archive. Automatic cutoff recovery remains open. The hand-seeded
+review verified scoped delivery. The next M04 evaluation uses automatically
+captured outcomes to assess `failure_index` after restart.
+The [remaining M04 work](plan.md#m04-remaining-work-and-harness-dependencies)
+separates that replay from production binding and the harness rollout.
 
 Open-model runners now report successful file operations to the existing AgentDB work
 log and directory tracker. Session summaries and turn outcomes keep their existing
 lifecycle. Capture records a repository when its configured workspace is a Git root.
 Scratch paths inside another checkout leave the repository unknown.
+For the M03 rollout check, close the sampled session and compare its generated
+work summary and directory entries with the confirmed file operations in the
+same session's evidence archive.

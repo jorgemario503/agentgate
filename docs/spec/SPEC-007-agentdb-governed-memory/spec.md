@@ -1,6 +1,6 @@
 # SPEC-007 — AgentDB governed memory (parent assets, passive observation, discovery)
 
-**Status:** M01 prototype accepted, M02 merged, M03 cleanup implemented locally, M04 open. See [current status](status.md).
+**Status:** M01 prototype accepted, M02 merged with first live capture verified on DeepInfra, M03 cleanup merged with rollout unverified, M04 open. See [current status](status.md).
 **Evidence base:** [`../agentdb-runtime-assessment.md`](../agentdb-runtime-assessment.md) @ `b59cb3f`.
 **Supersedes as governing input:** [`../agentdb-scoped-learned-knowledge.md`](../agentdb-scoped-learned-knowledge.md)
 (not deleted; its deferred milestones are re-scoped here, its open questions stay open on its own record).
@@ -129,7 +129,10 @@ Routing is **data**, not branches: adding a row must not require touching a runn
 
 ### 4.5 Discovery (DEC-910)
 
-Scoped discovery is M04 work.
+The M04 pilot selects parent assets through authorized `db.assets.find(prefix=…)`
+using a trusted work-item repository and task. It delivers matching trigger/action
+pairs through the existing `memory_records` injection. Generic recall excludes
+`memory/knowledge/`. See the [pilot results](plan.md#m04-scoped-knowledge-discovery-pilot).
 
 `db.assets.find(prefix=…)` + `related()` — insertion order, no ranking, no embedding, no LLM.
 AgentGate surfaces candidates to the model through the **existing** `memory_records` asset in
@@ -525,7 +528,8 @@ a retry with different results keeps both sets of evidence addressable.
 Repository and environment are stored as metadata. `AGENTGATE_ENV` labels runner
 captures and defaults to `local`. The bundled policy allows experience writes.
 Inspection requires read authorization, and all four runners exclude this prefix
-from generic recall. M04 scoped discovery is deferred.
+from generic recall. The M04 scoped discovery pilot reads parent assets from
+`memory/knowledge/`. Experience records continue to support explicit inspection.
 
 The turn experience body includes:
 
@@ -545,6 +549,13 @@ The turn experience body includes:
   "inferred": false
 }
 ```
+
+The serialized turn record targets 1 KiB, including up to eight inline evidence
+references. If confirmed file paths would crowd out the first inline reference,
+the record leaves `files` empty and uses `file_counts` for exact counts of
+confirmed reads, writes, and edits with paths, including repeat operations.
+The full paths and outcomes are in the archive. See the
+[first live capture sample](M02-operational-assessment.md).
 
 ### B5.3 Broader scope preserved (owner requirement)
 
