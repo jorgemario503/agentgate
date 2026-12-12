@@ -105,11 +105,13 @@ sets the Codex model. When omitted, the CLI selects it. AgentGate records a
 Codex conversation ID per bot thread so replies can resume after a restart.
 Codex keeps the transcript in its local session store.
 
-The integration uses `codex exec` for conversations and proposed code changes.
-Shell execution, workspace edits, and user-configured extensions are disabled
-because the non-interactive CLI has no AgentGate tool-approval handshake.
-The chat-level `autoapprove` setting has no effect on Codex permissions.
-Codex owns conversation memory for this backend.
+The integration uses `codex exec`, the CLI's non-interactive mode. For Codex,
+Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` grant Codex
+permission to edit files in the session workspace on subsequent turns.
+Admins can switch the next turn back to read-only with `autoapprove off`.
+Read-only is also the default after a bot restart. Shell execution and
+user-configured extensions are disabled because `codex exec` cannot relay
+tool approval requests through AgentGate.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 ---

@@ -103,6 +103,7 @@ async def autoapprove_reply(
     *,
     user_id: Optional[str] = None,
     session_store=None,
+    backend: str = "",
 ) -> str:
     if not is_admin:
         return "🚫 Only admins can toggle auto-approval."
@@ -114,6 +115,9 @@ async def autoapprove_reply(
             session_store.append_audit_log(
                 thread_id, "auto_approve_toggle", {"state": "on", "user_id": user_id}
             )
+        if backend == "codex":
+            return ("✅ Codex workspace edits enabled for new turns in this chat "
+                    "until you turn them off or the bot restarts.")
         return ("✅ Auto-approval enabled for this chat until you turn it off or "
                 "the bot restarts. Blocked-pattern and settings.json deny rules "
                 "still apply.")
@@ -124,6 +128,8 @@ async def autoapprove_reply(
             session_store.append_audit_log(
                 thread_id, "auto_approve_toggle", {"state": "off", "user_id": user_id}
             )
+        if backend == "codex":
+            return "🔒 New Codex turns in this chat will use read-only permissions."
         return "🔒 Auto-approval disabled for this session."
     state = "on" if approvals.is_auto_approved(thread_id) else "off"
     return f"Usage: autoapprove on|off (currently {state})"
@@ -384,6 +390,7 @@ async def _cmd_autoapprove(ctx: CommandContext) -> str:
         is_admin=ctx.is_admin,
         user_id=ctx.user_id,
         session_store=_store(ctx),
+        backend=ctx.backend,
     )
 
 

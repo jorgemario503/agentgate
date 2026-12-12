@@ -70,8 +70,8 @@ FALLBACK_BASE = (
 
 FALLBACK_CODEX = (
     "You are a coding assistant responding through AgentGate. Work from the "
-    "conversation and supplied context. Offer explanations or proposed changes "
-    "when a request needs shell access or workspace edits."
+    "conversation and supplied context. Apply requested changes when the current "
+    "permissions allow workspace edits. Otherwise provide a proposed patch."
 )
 
 #: Fallback hard rules. The authoritative copy is prompts/hard_rules.md; this
@@ -180,7 +180,7 @@ def build_hard_rules() -> str:
 
 
 def build_codex_instructions() -> str:
-    """Instructions for the read-only Codex CLI integration."""
+    """Instructions for the Codex CLI integration."""
     base = _section(CODEX_FILE, FALLBACK_CODEX)
     return f"{_heading('base')}\n{base}\n\n{_heading('hard_rules')}\n{build_hard_rules()}"
 

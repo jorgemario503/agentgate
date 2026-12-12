@@ -6,8 +6,10 @@ import json
 import shutil
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from uuid import UUID
 
+from core.approvals import is_auto_approved
 from core.config import BLOCKED_PATTERNS
 from core.prompts import build_codex_instructions
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
@@ -93,13 +95,19 @@ class CodexRunner:
         threads = self._active.keys() | self._sessions.keys()
         await asyncio.gather(*(self.close_client(thread_id) for thread_id in threads))
 
-    def _argv(self, resume_id: str | None) -> list[str]:
-        # JSON events report tool execution after it starts. Keep native shell
-        # and extensions disabled and rely on the read-only sandbox for edits.
+    def _argv(self, resume_id: str | None, workspace: Path, *, auto_approved: bool) -> list[str]:
+        sandbox = "workspace-write" if auto_approved else "read-only"
+        # exec cannot relay a shell command for approval before it starts.
         argv = [
-            self._executable, "-a", "never", "exec",
-            "--sandbox", "read-only", "--ignore-user-config",
+            self._executable, "exec",
+            "--sandbox", sandbox, "--ignore-user-config", "--cd", str(workspace),
+            "-c", 'approval_policy="never"',
+            "-c", "sandbox_workspace_write.writable_roots=[]",
+            "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+            "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+            "-c", "sandbox_workspace_write.network_access=false",
             "--disable", "shell_tool", "--disable", "shell_snapshot",
+            "--disable", "request_permissions_tool",
             "--disable", "hooks", "--disable", "plugins", "--disable", "apps",
             "--disable", "image_generation", "--disable", "skill_mcp_dependency_install",
             "--disable", "multi_agent", "--disable", "multi_agent_v2",
@@ -117,10 +125,12 @@ class CodexRunner:
 
     async def _invoke(
         self, turn: _Turn, workspace_path: str, prompt: str, resume_id: str | None,
+        *, auto_approved: bool,
     ) -> bytes:
         try:
+            workspace = Path(workspace_path).resolve()
             process = await asyncio.create_subprocess_exec(
-                *self._argv(resume_id), cwd=workspace_path,
+                *self._argv(resume_id, workspace, auto_approved=auto_approved), cwd=workspace,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -170,7 +180,10 @@ class CodexRunner:
         resume_id = _thread_id(stored[len(prefix):]) if stored.startswith(prefix) else None
         turn = self._active[thread_id] = _Turn()
         try:
-            output = await self._invoke(turn, workspace_path, prompt, resume_id)
+            output = await self._invoke(
+                turn, workspace_path, prompt, resume_id,
+                auto_approved=is_auto_approved(thread_id),
+            )
             if turn.interrupt.is_set():
                 raise TaskInterrupted()
             try:

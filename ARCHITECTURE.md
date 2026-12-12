@@ -79,7 +79,7 @@ AgentDB methods). Every backend implements it:
 | Runner | Backend | Permission gate |
 |---|---|---|
 | `claude.py` | Claude Agent SDK (spawns the local `claude` CLI) | SDK `can_use_tool` callback |
-| `codex.py` | Local Codex CLI (`codex exec --json`) | Read-only sandbox with shell and extensions disabled |
+| `codex.py` | Local Codex CLI (`codex exec --json`) | Read-only by default, workspace writes with chat auto-approval |
 | `deepinfra.py` | DeepInfra (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `fireworks.py` | Fireworks (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `local.py` | Ollama / MLX / llama.cpp (raw `httpx`) | tool-call loop, before execution |
@@ -93,7 +93,8 @@ which would collide with the SDK's own `extra_body` parameter.
 Codex reads the prompt from stdin and returns the final agent message and
 conversation ID as JSON events. AgentGate tags the ID in its session registry
 and passes it back to Codex on resume. Codex stores the transcript and handles
-its own conversation history.
+its own conversation history. Each invocation selects a sandbox using the
+chat's current auto-approval state. Shell execution and extensions are disabled.
 
 ### DeepInfra execution evidence
 

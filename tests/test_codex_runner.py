@@ -5,8 +5,11 @@ import sys
 
 import pytest
 
+from core.approvals import disable_auto_approve
+from core.commands import CommandContext, dispatch
+from core.sessions import SessionStore
 from run import parse_argv
-from runners.base import Runner, TaskInterrupted
+from runners.base import PlatformConfig, Runner, TaskInterrupted
 from runners.factory import select_runner
 
 
@@ -71,7 +74,8 @@ def test_codex_uses_stdin_and_resumes_only_its_own_session(fake_codex):
         invocation = json.loads(fake_codex.read_text())
         assert invocation["prompt"] == prompt
         argv = invocation["argv"]
-        assert argv[:6] == ["-a", "never", "exec", "--sandbox", "read-only", "--ignore-user-config"]
+        assert argv[:4] == ["exec", "--sandbox", "read-only", "--ignore-user-config"]
+        assert 'approval_policy="never"' in argv
         assert {"shell_tool", "hooks", "plugins", "apps"} <= set(argv)
         assert argv[-3:] == ["--model", "example-model", "-"]
         assert "resume" not in argv
@@ -101,6 +105,43 @@ def test_codex_errors_stay_in_the_runner_boundary(fake_codex):
         with pytest.raises(RuntimeError, match="did not return a complete reply"):
             await runner.run_prompt("chat", workspace, "incomplete", None, None)
         assert not runner.has_client("chat")
+
+    asyncio.run(scenario())
+
+
+def test_admin_autoapprove_changes_only_this_chats_next_codex_turn(fake_codex):
+    async def scenario():
+        runner = await select_runner("codex")
+        workspace = fake_codex.parent
+        platform = PlatformConfig(
+            session_store=SessionStore(workspace / "sessions"),
+            admin_user_ids=frozenset({"admin"}),
+        )
+        admin = CommandContext(platform, "codex-chat", "admin", backend="codex")
+        guest = CommandContext(platform, admin.thread_id, "guest", backend="codex")
+
+        async def run_turn(thread_id, sandbox):
+            await runner.run_prompt(thread_id, str(workspace), "edit a file", None, None)
+            argv = json.loads(fake_codex.read_text())["argv"]
+            assert argv[argv.index("--sandbox") + 1] == sandbox
+            assert argv[argv.index("--cd") + 1] == str(workspace.resolve())
+            assert "--disable" in argv and "shell_tool" in argv
+            assert "sandbox_workspace_write.writable_roots=[]" in argv
+            assert "sandbox_workspace_write.exclude_slash_tmp=true" in argv
+            assert "sandbox_workspace_write.exclude_tmpdir_env_var=true" in argv
+            assert "sandbox_workspace_write.network_access=false" in argv
+            return argv
+
+        try:
+            assert "Only admins" in await dispatch("/autoapprove on", guest)
+            await run_turn(admin.thread_id, "read-only")
+            assert "workspace edits enabled" in await dispatch("/autoapprove on", admin)
+            assert "resume" in await run_turn(admin.thread_id, "workspace-write")
+            await run_turn("other-chat", "read-only")
+            assert "read-only" in await dispatch("autoapprove off", admin)
+            assert "resume" in await run_turn(admin.thread_id, "read-only")
+        finally:
+            disable_auto_approve(admin.thread_id)
 
     asyncio.run(scenario())
 
