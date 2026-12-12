@@ -114,6 +114,13 @@ user-configured extensions are disabled because `codex exec` cannot relay
 tool approval requests through AgentGate.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
+Use `/reasoning low|medium|high` in Telegram or `@bot reasoning low|medium|high`
+in Slack to request the same reasoning effort that Codex exposes under
+`/model`. The setting applies to subsequent turns, including resumed sessions.
+`reasoning off` requests the CLI's `none` effort. The selected model determines
+which levels it supports. `reasoning status` reports the requested level.
+[Codex model and reasoning controls](https://learn.chatgpt.com/docs/developer-commands?surface=cli#switch-models-with-model)
+
 ---
 
 ## Platform setup

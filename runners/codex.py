@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import UUID
 
 from core.approvals import is_auto_approved
+from core.commands import reasoning_state_for
 from core.config import BLOCKED_PATTERNS
 from core.prompts import build_codex_instructions
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
@@ -95,7 +96,10 @@ class CodexRunner:
         threads = self._active.keys() | self._sessions.keys()
         await asyncio.gather(*(self.close_client(thread_id) for thread_id in threads))
 
-    def _argv(self, resume_id: str | None, workspace: Path, *, auto_approved: bool) -> list[str]:
+    def _argv(
+        self, resume_id: str | None, workspace: Path, *,
+        auto_approved: bool, reasoning_effort: str | None = None,
+    ) -> list[str]:
         sandbox = "workspace-write" if auto_approved else "read-only"
         # exec cannot relay a shell command for approval before it starts.
         argv = [
@@ -114,6 +118,8 @@ class CodexRunner:
             "-c", 'web_search="disabled"',
             "-c", "developer_instructions=" + json.dumps(build_codex_instructions(), ensure_ascii=False),
         ]
+        if reasoning_effort is not None:
+            argv.extend(("-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)))
         if resume_id:
             argv.append("resume")
         argv.extend(("--json", "--skip-git-repo-check"))
@@ -125,12 +131,14 @@ class CodexRunner:
 
     async def _invoke(
         self, turn: _Turn, workspace_path: str, prompt: str, resume_id: str | None,
-        *, auto_approved: bool,
+        *, auto_approved: bool, reasoning_effort: str | None,
     ) -> bytes:
         try:
             workspace = Path(workspace_path).resolve()
             process = await asyncio.create_subprocess_exec(
-                *self._argv(resume_id, workspace, auto_approved=auto_approved), cwd=workspace,
+                *self._argv(
+                    resume_id, workspace, auto_approved=auto_approved, reasoning_effort=reasoning_effort,
+                ), cwd=workspace,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -178,11 +186,14 @@ class CodexRunner:
         stored = self._sessions.get(thread_id, resume_session_id) or ""
         prefix = "codex:"
         resume_id = _thread_id(stored[len(prefix):]) if stored.startswith(prefix) else None
+        reasoning = reasoning_state_for(thread_id)
+        effort = reasoning.level if reasoning.explicit_level else None
         turn = self._active[thread_id] = _Turn()
         try:
             output = await self._invoke(
                 turn, workspace_path, prompt, resume_id,
                 auto_approved=is_auto_approved(thread_id),
+                reasoning_effort="none" if effort == "off" else effort,
             )
             if turn.interrupt.is_set():
                 raise TaskInterrupted()

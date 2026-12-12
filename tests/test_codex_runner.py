@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from core.approvals import disable_auto_approve
-from core.commands import CommandContext, dispatch
+from core.commands import CommandContext, dispatch, reset_reasoning_state
 from core.sessions import SessionStore
 from run import parse_argv
 from runners.base import PlatformConfig, Runner, TaskInterrupted
@@ -142,6 +142,35 @@ def test_admin_autoapprove_changes_only_this_chats_next_codex_turn(fake_codex):
             assert "resume" in await run_turn(admin.thread_id, "read-only")
         finally:
             disable_auto_approve(admin.thread_id)
+
+    asyncio.run(scenario())
+
+
+def test_codex_reasoning_command_passes_effort_to_new_and_resumed_turns(fake_codex):
+    async def scenario():
+        runner = await select_runner("codex")
+        workspace = fake_codex.parent
+        platform = PlatformConfig(session_store=SessionStore(workspace / "sessions"))
+        context = CommandContext(platform, "codex-reasoning-chat", "user", backend="codex")
+
+        async def run_turn(thread_id):
+            await runner.run_prompt(thread_id, str(workspace), "review this file", None, None)
+            return json.loads(fake_codex.read_text())["argv"]
+
+        try:
+            assert "selected by Codex" in await dispatch("/reasoning status", context)
+            assert "`high`" in await dispatch("/reasoning high", context)
+            argv = await run_turn(context.thread_id)
+            assert 'model_reasoning_effort="high"' in argv
+            assert "resume" not in argv
+            assert not any("model_reasoning_effort=" in arg for arg in await run_turn("other-chat"))
+
+            assert "`off`" in await dispatch("reasoning off", context)
+            argv = await run_turn(context.thread_id)
+            assert 'model_reasoning_effort="none"' in argv[:argv.index("resume")]
+        finally:
+            reset_reasoning_state(context.thread_id)
+            reset_reasoning_state("other-chat")
 
     asyncio.run(scenario())
 

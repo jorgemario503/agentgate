@@ -224,6 +224,20 @@ def reasoning_reply(
 
     arg = raw_args.strip().lower()
 
+    if backend == "codex":
+        if not arg or arg in ("status", "show"):
+            effort = f"`{state.level}` requested" if state.explicit_level else "selected by Codex"
+            return f"🧠 Codex reasoning effort: {effort}. Model: `{model_id or 'Codex default'}`."
+        if arg not in REASONING_LEVELS:
+            return "Usage: reasoning off|low|medium|high|status"
+        state.level = arg
+        state.explicit_level = True
+        if session_store is not None:
+            session_store.append_audit_log(
+                thread_id, "reasoning_level", {"level": arg, "backend": backend, "model": model_id}
+            )
+        return f"🧠 Codex reasoning effort requested: `{arg}`. Available levels depend on the model."
+
     if not arg or arg == "status":
         return _reasoning_status(backend, model_id, state)
 
