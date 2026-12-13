@@ -1,0 +1,237 @@
+"""Authorize native Codex shell commands and patches for the current turn."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import secrets
+import shlex
+import stat
+import tomllib
+from contextlib import asynccontextmanager, suppress
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from core import approvals
+from core.config import APPROVAL_TIMEOUT_SECONDS, BLOCKED_PATTERNS
+from runners.base import PlatformConfig, check_blocked
+
+
+_PATH_HEADERS = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
+_PROTECTED_DIRS = {".agents", ".codex", ".git"}
+_MAX_REQUEST_BYTES = 1024 * 1024
+_REQUIREMENTS = Path("/etc/codex/requirements.toml")
+_HOOK_SCRIPT = Path(__file__).resolve().parents[1] / "scripts/codex_permission_hook.py"
+
+
+def _trusted_file(path: Path) -> bool:
+    resolved = path.resolve(strict=True)
+    return resolved.is_file() and all(
+        (info := entry.stat()).st_uid == 0
+        and not info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)
+        for entry in {path, *path.parents, resolved, *resolved.parents}
+    )
+
+
+def require_managed_hook() -> None:
+    """Check the fail-closed host policy before exposing writable native tools."""
+    try:
+        if _trusted_file(_REQUIREMENTS):
+            config = tomllib.loads(_REQUIREMENTS.read_text())
+            features = config["features"]
+            hooks = config["hooks"]
+            managed_dir = Path(hooks["managed_dir"])
+            helper = managed_dir / _HOOK_SCRIPT.name
+            group, = hooks["PreToolUse"]
+            handler, = group["hooks"]
+            if (
+                config["allow_managed_hooks_only"] is True
+                and features["hooks"] is True
+                and features["shell_tool"] is True
+                and features["unified_exec"] is False
+                and group["matcher"] == "^(Bash|apply_patch)$"
+                and handler["type"] == "command"
+                and handler["onFailure"] == "block"
+                and handler.get("async", False) is False
+                and handler["timeout"] > APPROVAL_TIMEOUT_SECONDS
+                and managed_dir.is_absolute()
+                and shlex.split(handler["command"]) == ["/usr/bin/python3", "-I", str(helper)]
+                and _trusted_file(helper)
+                and helper.read_bytes() == _HOOK_SCRIPT.read_bytes()
+            ):
+                return
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, RuntimeError):
+        pass
+    raise RuntimeError("Codex needs the managed AgentGate PreToolUse hook. Follow the Codex setup in the README.")
+
+
+def _workspace_patch(event: dict, workspace: Path) -> str | None:
+    if Path(event["cwd"]).resolve() != workspace:
+        return None
+    patch = event["tool_input"]["command"]
+    if not isinstance(patch, str) or check_blocked(patch, BLOCKED_PATTERNS):
+        return None
+    # Codex's native patch grammar uses LF. Keep path checks aligned with that
+    # grammar instead of accepting extra line boundaries from str.splitlines.
+    lines = patch.strip("\n").split("\n")
+    if lines[0] != "*** Begin Patch" or lines[-1] != "*** End Patch" or "\r" in patch:
+        return None
+    headers = [line.strip() for line in lines[1:-1] if line.strip().startswith("*** ")]
+    if any(header != "*** End of File" and not header.startswith(_PATH_HEADERS) for header in headers):
+        return None
+    paths = [
+        Path(line[len(header):].strip())
+        for line in headers
+        for header in _PATH_HEADERS
+        if line.startswith(header)
+    ]
+    if not paths:
+        return None
+    for path in paths:
+        if path.is_absolute():
+            if not path.is_relative_to(workspace):
+                return None
+            path = path.relative_to(workspace)
+        parts = tuple(part.casefold() for part in path.parts)
+        if not parts or any(
+            part in _PROTECTED_DIRS or part in {"..", ".env"} or part.startswith(".env.")
+            for part in parts
+        ):
+            return None
+        target = workspace / path
+        if target.resolve() != target or (target.is_file() and target.stat().st_nlink > 1):
+            return None
+    return patch
+
+
+@asynccontextmanager
+async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformConfig, post_fn, *,
+                          additional_dirs: tuple[str, ...] = ()):
+    """Expose a private, turn-scoped endpoint to the trusted hook helper."""
+    token = secrets.token_urlsafe(32)
+    clients: set[asyncio.Task] = set()
+    roots = (workspace, *(Path(path).resolve() for path in additional_dirs))
+
+    async def handle(reader, writer):
+        task = asyncio.current_task()
+        clients.add(task)
+        reply = b"deny\n"
+        try:
+            async with asyncio.timeout(5):
+                request = json.loads(await reader.readline())
+            if secrets.compare_digest(request["token"], token):
+                event = request["event"]
+                if event["hook_event_name"] == "PreToolUse" and not event.get("tool_target_is_remote"):
+                    async def authorize(description, action):
+                        if approvals.is_auto_approved(thread_id):
+                            return True
+                        return await _ask_for_action(reader, thread_id, platform, post_fn, description, action)
+
+                    match event["tool_name"]:
+                        case "Bash":
+                            allowed = await _authorize_shell(event, roots, authorize, thread_id, platform)
+                        case "apply_patch":
+                            patch = _workspace_patch(event, workspace)
+                            allowed = (
+                                patch is not None
+                                and await authorize("Apply a Codex workspace patch?", patch)
+                                and _workspace_patch(event, workspace) is not None
+                            )
+                        case _:
+                            allowed = False
+                    if allowed:
+                        reply = b"allow\n"
+        except (KeyError, AttributeError, OSError, ValueError, TypeError, RuntimeError):
+            pass
+        finally:
+            try:
+                writer.write(reply)
+                with suppress(OSError):
+                    await writer.drain()
+            finally:
+                writer.close()
+                clients.discard(task)
+
+    with TemporaryDirectory(prefix="agentgate-codex-", dir="/tmp") as directory:
+        turn_dir = Path(directory).resolve()
+        scratch = turn_dir / "scratch"
+        scratch.mkdir()
+        path = str(turn_dir / "approval")
+        server = await asyncio.start_unix_server(handle, path, limit=_MAX_REQUEST_BYTES)
+        try:
+            yield ({
+                "AGENTGATE_CODEX_APPROVAL_SOCKET": path,
+                "AGENTGATE_CODEX_APPROVAL_TOKEN": token,
+            }, scratch)
+        finally:
+            server.close()
+            active = tuple(clients)
+            for task in active:
+                task.cancel()
+            await asyncio.gather(*active, return_exceptions=True)
+            await server.wait_closed()
+
+
+async def _ask_for_action(reader, thread_id, platform: PlatformConfig, post_fn,
+                          description: str, action: str) -> bool | None:
+    async def post_approval(message):
+        preview = action[:2000].replace("```", "``\u200b`")
+        suffix = "\n[Preview truncated]" if len(action) > 2000 else ""
+        await post_fn(f"{message}\n\n```\n{preview}{suffix}\n```")
+
+    return await _while_connected(reader, approvals.request(
+        thread_id, description, post_approval, platform.reply_hint,
+        session_store=platform.session_store,
+    ))
+
+
+async def _while_connected(reader, operation):
+    task = asyncio.create_task(operation)
+    disconnected = asyncio.create_task(reader.read(1))
+    try:
+        await asyncio.wait((task, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        return None if disconnected.done() else task.result()
+    finally:
+        task.cancel()
+        disconnected.cancel()
+        await asyncio.gather(task, disconnected, return_exceptions=True)
+
+
+async def _authorize_shell(event, roots, authorize, thread_id, platform: PlatformConfig) -> bool:
+    command = event["tool_input"]["command"]
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        return False
+
+    def audit(decision, reason=None):
+        payload = {
+            "tool": "Bash", "decision": decision,
+            "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
+        }
+        if reason is not None:
+            payload["reason"] = reason
+        platform.session_store.append_audit_log(thread_id, "tool_call", payload)
+
+    supplied = Path(event["cwd"])
+    cwd = supplied.resolve()
+    if (
+        check_blocked(command, BLOCKED_PATTERNS)
+        or not supplied.is_absolute()
+        or not any(cwd.is_relative_to(root) for root in roots)
+        or not cwd.is_dir()
+    ):
+        audit("blocked")
+        return False
+
+    action = f"Working directory: {cwd}\n{command}"
+    if len(action) > 2000:
+        audit("blocked")
+        return False
+    allowed = await authorize("Run a Codex shell command?", action)
+    if allowed is None:
+        audit("deny", "client_disconnected")
+        return False
+    if not allowed or supplied.resolve() != cwd or not cwd.is_dir():
+        audit("deny")
+        return False
+    audit("allow")
+    return True

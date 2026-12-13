@@ -66,6 +66,13 @@ ADDITIONAL_DIR_CHECKS = _validate_additional_dirs(
 #: snapshot and the orientation block cannot disagree about what is configured.
 ADDITIONAL_DIRS = [c.path for c in ADDITIONAL_DIR_CHECKS if c.usable]
 
+# Optional read-only runtime installations for Codex's command sandbox.
+CODEX_SHELL_READ_DIRS = [
+    check.path for check in _validate_additional_dirs(
+        _parse_additional_dirs(os.environ.get("CODEX_SHELL_READ_DIRS", ""))
+    ) if check.usable
+]
+
 
 def additional_dirs_report() -> list[str]:
     """Human-readable lines describing rejected or dangling entries.

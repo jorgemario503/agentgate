@@ -33,6 +33,7 @@ Sessions are isolated per platform and per thread, stored under
 | Backend | Flag | Requires |
 |---|---|---|
 | Claude (default) | `--claude` | `claude` CLI logged in |
+| Codex | `--codex` | `codex` CLI on PATH and authenticated |
 | Fireworks | `--fireworks` | `FIREWORKS_API_KEY` + `FIREWORKS_MODEL` |
 | DeepInfra | `--deepinfra` | `DEEPINFRA_API_KEY` + `DEEPINFRA_MODEL` |
 | Ollama | `--ollama` | Ollama server running, `OLLAMA_MODEL` |
@@ -69,6 +70,7 @@ python run.py --whatsapp
 
 python run.py --slack --telegram                        # several at once
 python run.py --slack deepinfra                         # non-default backend
+python run.py --slack codex                             # Codex CLI
 python run.py --telegram ollama surfer qwen3:14b        # runner, bot_id, model
 python run.py --list-bots                               # configured identities
 ```
@@ -84,7 +86,7 @@ Positional arguments differ per channel, because only Telegram has bot identitie
 | `--whatsapp` | `[runner] [model]` |
 | `--telegram` | `[runner] [bot_id] [model]` |
 
-`runner` is one of `claude` (default), `deepinfra`, `fireworks`, `ollama`, `mlx`.
+`runner` is one of `claude` (default), `codex`, `deepinfra`, `fireworks`, `ollama`, `mlx`.
 
 Bots can also be started directly:
 
@@ -92,7 +94,81 @@ Bots can also be started directly:
 python -m bots.telegram --claude
 python -m bots.telegram --ollama --model qwen3:14b --bot personal
 python -m bots.slack --deepinfra
+python -m bots.telegram --codex
 ```
+
+### Codex CLI
+
+Install Codex CLI 0.175.0 or later and run `codex login` as the OS user that runs AgentGate.
+Select `codex` for Slack, Telegram, or WhatsApp. The usual model argument
+sets the Codex model. When omitted, the CLI selects it. AgentGate records a
+Codex conversation ID per bot thread so replies can resume after a restart.
+Codex keeps the transcript in its local session store.
+
+Codex resolves known directories and reports the active Git branch through
+the read-only MCP tool `lookup_directory`. Native shell commands and patches
+use a managed `PreToolUse` hook. With auto-approval off, AgentGate posts each
+proposed action in the originating chat and waits for `yes` or `no` before
+Codex proceeds.
+
+Codex can write in the session workspace and inspect configured
+`ADDITIONAL_DIRS`. Its native tool sandbox disables network access. Use
+`CODEX_SHELL_READ_DIRS` for specific read-only toolchain installations outside
+the workspace, such as a local Node installation.
+
+Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` skip the chat
+prompt for upcoming Codex actions in that conversation, including during an
+active turn. Path and blocked-pattern checks still apply. `autoapprove off`
+restores prompts. A restart starts the bot with prompts enabled.
+[Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+
+Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
+from the same AgentGate checkout you run. For the configuration below:
+
+```bash
+sudo install -d -m 0755 /etc/codex/hooks
+sudo install -m 0644 scripts/codex_permission_hook.py /etc/codex/hooks/codex_permission_hook.py
+sudo -e /etc/codex/requirements.toml
+```
+
+Merge these settings, replacing the earlier AgentGate `PermissionRequest`
+hook and shell feature setting if present. Set the hook timeout above
+`APPROVAL_TIMEOUT_SECONDS` (14,400 seconds by default).
+
+```toml
+allow_managed_hooks_only = true
+allowed_approvals_reviewers = ["user"]
+
+[features]
+hooks = true
+shell_tool = true
+unified_exec = false
+
+[hooks]
+managed_dir = "/etc/codex/hooks"
+
+[[hooks.PreToolUse]]
+matcher = "^(Bash|apply_patch)$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/usr/bin/python3 -I /etc/codex/hooks/codex_permission_hook.py"
+timeout = 14430
+onFailure = "block"
+```
+
+Managed requirements apply host-wide. This configuration gates Bash and
+patches on the AgentGate approval bridge and uses one-shot shell execution.
+Restart AgentGate after deploying the branch and installing the hook. The
+runner checks the installed policy and helper before starting a chat turn.
+[Codex managed hook setup](https://learn.chatgpt.com/docs/hooks#managed-hooks-from-requirementstoml)
+
+Use `/reasoning low|medium|high` in Telegram or `@bot reasoning low|medium|high`
+in Slack to request the same reasoning effort that Codex exposes under
+`/model`. The setting applies to subsequent turns, including resumed sessions.
+`reasoning off` requests the CLI's `none` effort. The selected model determines
+which levels it supports. `reasoning status` reports the requested level.
+[Codex model and reasoning controls](https://learn.chatgpt.com/docs/developer-commands?surface=cli#switch-models-with-model)
 
 ---
 

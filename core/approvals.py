@@ -79,51 +79,50 @@ async def _await_reply(thread_id: str, description: str, post_fn, *, kind: str,
 
     queue = _pending.setdefault(thread_id, [])
     queue.append(item)
-    if len(queue) == 1:
-        activated.set()
-    else:
-        session_store.append_audit_log(thread_id, "approval", {
-            "description": description[:500], "decision": "queued", "kind": kind,
-        })
-
-    await activated.wait()
-    item["created_at"] = time.time()
-
-    print(f"[approvals] Pending {kind} created for thread {thread_id}")
-    session_store.append_audit_log(thread_id, "approval", {
-        "description": description[:500], "decision": "requested", "kind": kind,
-    })
-
     try:
-        await post_fn(prompt)
-    except Exception as e:
-        print(f"[approvals] FAILED to post {kind} prompt for {thread_id}: {e!r}")
-        session_store.append_audit_log(thread_id, "approval", {
-            "description": description[:500], "decision": "deny",
-            "reason": "post_failed", "error": str(e),
-        })
-        _advance_queue(thread_id, item)
-        return empty_result
+        if len(queue) == 1:
+            activated.set()
+        else:
+            session_store.append_audit_log(thread_id, "approval", {
+                "description": description[:500], "decision": "queued", "kind": kind,
+            })
+        await activated.wait()
+        item["created_at"] = time.time()
 
-    try:
-        result = await asyncio.wait_for(future, timeout=APPROVAL_TIMEOUT_SECONDS)
-        print(f"[approvals] Thread {thread_id} resolved ({kind}): {result!r}")
+        print(f"[approvals] Pending {kind} created for thread {thread_id}")
         session_store.append_audit_log(thread_id, "approval", {
-            "description": description[:500], "decision": "resolved",
-            "kind": kind, "reason": "user_reply",
+            "description": description[:500], "decision": "requested", "kind": kind,
         })
-        return result
-    except asyncio.TimeoutError:
-        print(f"[approvals] Thread {thread_id} timed out ({kind})")
-        session_store.append_audit_log(thread_id, "approval", {
-            "description": description[:500], "decision": "deny",
-            "kind": kind, "reason": "timeout",
-        })
+
         try:
-            await post_fn(timeout_message)
+            await post_fn(prompt)
         except Exception as e:
-            print(f"[approvals] Failed to post timeout notice: {e!r}")
-        return empty_result
+            print(f"[approvals] FAILED to post {kind} prompt for {thread_id}: {e!r}")
+            session_store.append_audit_log(thread_id, "approval", {
+                "description": description[:500], "decision": "deny",
+                "reason": "post_failed", "error": str(e),
+            })
+            return empty_result
+
+        try:
+            result = await asyncio.wait_for(future, timeout=APPROVAL_TIMEOUT_SECONDS)
+            print(f"[approvals] Thread {thread_id} resolved ({kind}): {result!r}")
+            session_store.append_audit_log(thread_id, "approval", {
+                "description": description[:500], "decision": "resolved",
+                "kind": kind, "reason": "user_reply",
+            })
+            return result
+        except asyncio.TimeoutError:
+            print(f"[approvals] Thread {thread_id} timed out ({kind})")
+            session_store.append_audit_log(thread_id, "approval", {
+                "description": description[:500], "decision": "deny",
+                "kind": kind, "reason": "timeout",
+            })
+            try:
+                await post_fn(timeout_message)
+            except Exception as e:
+                print(f"[approvals] Failed to post timeout notice: {e!r}")
+            return empty_result
     finally:
         _advance_queue(thread_id, item)
 

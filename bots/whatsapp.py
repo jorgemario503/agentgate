@@ -25,7 +25,7 @@ wppconnect-server API endpoints used by this file:
         { "event": "onmessage", "session": "...",
           "data": { "from": "5511999999999@c.us", "body": "...", "isGroupMsg": false } }
 
-Run from a shell with `claude` on PATH (or with --deepinfra/--fireworks/--ollama/--mlx):
+Run from a shell with `claude` on PATH (or with --codex/--deepinfra/--fireworks/--ollama/--mlx):
     python -m bots.whatsapp
     python -m bots.whatsapp --ollama --model qwen3:14b
     python -m bots.whatsapp --port 9090
@@ -47,6 +47,7 @@ from core.skills import skills_context_from_config, skills_startup_report
 from core.sessions import (
     SessionStore, classify_session, idle_notified_at, wants_claude_settings,
 )
+from runners.factory import select_runner
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
 
 PORT = int(os.environ.get("WHATSAPP_LINKED_PORT", 8081))
@@ -67,36 +68,6 @@ WHATSAPP_PLATFORM = PlatformConfig(
 
 _http: httpx.AsyncClient = None
 _runner = None  # set in lifespan
-
-
-# ---------------------------------------------------------------------------
-# Runner selection
-# ---------------------------------------------------------------------------
-
-async def select_runner(backend: str, model: str | None = None):
-    if backend in ("ollama", "mlx", "local"):
-        from runners.local import LocalRunner
-        runner = LocalRunner.from_env(backend)
-        active = runner.set_model(model)
-        print(f"[{backend}] active model: {active}")
-        return runner
-
-    if backend == "deepinfra":
-        from runners.deepinfra import DeepInfraRunner
-        runner = DeepInfraRunner.from_env(model=model)
-        active = await runner.set_model(model)
-        print(f"[deepinfra] active model: {active.model_id}")
-        return runner
-
-    if backend == "fireworks":
-        from runners.fireworks import FireworksRunner
-        runner = FireworksRunner()
-        active = await runner.set_model(model)
-        print(f"[fireworks] active model: {active}")
-        return runner
-
-    from runners.claude import ClaudeRunner
-    return ClaudeRunner()
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +182,7 @@ async def handle_message(phone: str, text: str, message_id: str | None = None):
     ).opener(idle_notified=idle_notified_at(meta) is not None)
     await send_whatsapp(
         phone,
-        f"{start_msg}...\nWhen the agent needs permission (e.g. git commit), reply `yes` or `no`.",
+        f"{start_msg}...\nWhen the agent needs permission, reply `yes` or `no`.",
     )
 
     workspace_path = _whatsapp_store.ensure_workspace(
@@ -321,6 +292,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--claude", dest="backend", action="store_const", const="claude",
                        help="Use the Claude Agent SDK backend (default).")
+    group.add_argument("--codex", dest="backend", action="store_const", const="codex",
+                       help="Use the Codex CLI backend.")
     group.add_argument("--deepinfra", dest="backend", action="store_const", const="deepinfra",
                        help="Use the DeepInfra backend.")
     group.add_argument("--fireworks", dest="backend", action="store_const", const="fireworks",
@@ -330,7 +303,7 @@ if __name__ == "__main__":
     group.add_argument("--mlx", dest="backend", action="store_const", const="mlx",
                        help="Use a local MLX server.")
     parser.add_argument("--model", dest="model", default=None,
-                        help="Model name override (for --deepinfra/--fireworks/--ollama/--mlx).")
+                        help="Model name override (for --codex/--deepinfra/--fireworks/--ollama/--mlx).")
     parser.add_argument("--port", dest="port", type=int, default=PORT,
                         help=f"Port this bot's webhook server listens on (default: {PORT}). "
                              f"Also changes the default webhook URL advertised to "

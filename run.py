@@ -37,7 +37,7 @@ from pathlib import Path
 import yaml
 
 CHANNELS_NO_ARGS = ("slack", "whatsapp")
-VALID_RUNNERS = ("claude", "deepinfra", "fireworks", "ollama", "mlx")
+VALID_RUNNERS = ("claude", "codex", "deepinfra", "fireworks", "ollama", "mlx")
 
 
 @dataclass(frozen=True)
@@ -304,7 +304,7 @@ def main() -> int:
         print(
             "usage: run.py [--slack [runner [model]]] [--telegram [runner [bot_id [model]]]]\n"
             "              [--whatsapp [runner [model]]] | --list-bots\n"
-            "       runner: claude (default) | deepinfra | fireworks | ollama | mlx\n"
+            "       runner: claude (default) | codex | deepinfra | fireworks | ollama | mlx\n"
             "\n"
             "examples:\n"
             "  python run.py --slack\n"

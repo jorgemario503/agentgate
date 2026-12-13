@@ -79,6 +79,7 @@ AgentDB methods). Every backend implements it:
 | Runner | Backend | Permission gate |
 |---|---|---|
 | `claude.py` | Claude Agent SDK (spawns the local `claude` CLI) | SDK `can_use_tool` callback |
+| `codex.py` | Local Codex CLI (`codex exec --json`) | Managed native shell and patch hook |
 | `deepinfra.py` | DeepInfra (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `fireworks.py` | Fireworks (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `local.py` | Ollama / MLX / llama.cpp (raw `httpx`) | tool-call loop, before execution |
@@ -88,6 +89,18 @@ override, so neither needs a vendor SDK. `local.py` deliberately keeps raw
 `httpx`: it targets arbitrary OpenAI-compatible servers of varying strictness,
 and the reasoning payload already passes `extra_body` as a plain body key,
 which would collide with the SDK's own `extra_body` parameter.
+
+Codex reads the prompt from stdin and returns the final agent message and
+conversation ID as JSON events. AgentGate tags the ID in its session registry
+and passes it back to Codex on resume. Codex stores the transcript and handles
+its own conversation history. A managed `PreToolUse` hook relays native
+shell commands and workspace patches to AgentGate over an authenticated
+turn-scoped socket. AgentGate validates the proposed action and uses
+`core/approvals.py` to wait for the chat reply when auto-approval is off.
+Codex executes approved actions in a network-disabled sandbox. Its
+one-shot shell and native patch tools are exposed directly so waiting for
+approval keeps the turn open. The directory MCP server exposes the
+read-only `lookup_directory` tool.
 
 ### DeepInfra execution evidence
 
@@ -128,10 +141,10 @@ The text itself comes from `prompts/*.md` (`base.md`, `hard_rules.md`,
 `resume.md`, `summary.md`), relocatable via `AGENTGATE_PROMPTS_DIR`. Leading
 `#` comment lines are stripped and never reach the model. A missing, empty, or
 unreadable file falls back to a named `FALLBACK_*` constant — never to an empty
-prompt, which would silently drop the hard rules. **All four runners read these
-files**, Claude included: `hard_rules.md` is appended to Claude's preset prompt
-as well as folded into the open-model base prompt, so one edit reaches every
-backend.
+prompt, which would silently drop the hard rules. Every backend reads
+`hard_rules.md`. Claude appends it to its preset prompt, the open-model runners
+fold it into their base prompt, and Codex applies it through developer
+instructions alongside `prompts/codex.md`.
 
 ### Session state and resume
 
