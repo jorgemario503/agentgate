@@ -99,41 +99,40 @@ python -m bots.telegram --codex
 
 ### Codex CLI
 
-Install Codex CLI and run `codex login` as the OS user that runs AgentGate.
+Install Codex CLI 0.175.0 or later and run `codex login` as the OS user that runs AgentGate.
 Select `codex` for Slack, Telegram, or WhatsApp. The usual model argument
 sets the Codex model. When omitted, the CLI selects it. AgentGate records a
 Codex conversation ID per bot thread so replies can resume after a restart.
 Codex keeps the transcript in its local session store.
 
-Codex can resolve known directory names and report the active Git branch
-with its read-only `lookup_directory` tool. Lookups are scoped to the
-session workspace and configured `ADDITIONAL_DIRS`. The patch approval
-hook permits edits inside the session workspace.
+Codex resolves known directories and reports the active Git branch through
+the read-only MCP tool `lookup_directory`. Native shell commands and patches
+use a managed `PreToolUse` hook. With auto-approval off, AgentGate posts each
+proposed action in the originating chat and waits for `yes` or `no` before
+Codex proceeds.
 
-Codex uses AgentGate's `run_command` MCP tool for shell commands. With
-auto-approval off, it shows the command and working directory in the
-originating chat and waits for `yes` or `no`. Commands run in a Codex OS
-sandbox confined to the selected workspace or configured checkout, with
-network access disabled. Use `CODEX_SHELL_READ_DIRS` for runtime installations
-outside that checkout that commands need to read, such as a local Node
-installation. List specific toolchain directories rather than your home
-directory.
+Codex can write in the session workspace and inspect configured
+`ADDITIONAL_DIRS`. Its native tool sandbox disables network access. Use
+`CODEX_SHELL_READ_DIRS` for specific read-only toolchain installations outside
+the workspace, such as a local Node installation.
 
-The integration uses `codex exec`, the CLI's non-interactive mode. For Codex,
-Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` grant Codex
-permission to edit files in the session workspace on subsequent turns.
-Admins can use `autoapprove off` to require confirmation for workspace edits
-on subsequent turns. The bot starts in this mode after a restart. With the
-managed hook below, native patch approvals use the regular `yes` / `no` replies
-in the originating chat. Codex's built-in shell stays disabled because its
-permission hook only runs when Codex itself asks for approval.
+Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` skip the chat
+prompt for subsequent Codex turns in that conversation. Path and blocked-pattern
+checks still apply. `autoapprove off` restores prompts. A restart starts the bot
+with prompts enabled.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
-To enable these prompts, install [the hook helper](scripts/codex_permission_hook.py)
-in a host-admin-owned directory and register it in the bot host's Codex managed
-requirements. On Linux and macOS, merge this into `/etc/codex/requirements.toml`
-with the host administrator. Use the absolute paths to the installed
-helper and Python interpreter. Set the hook timeout longer than the bot's
+Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
+from the same AgentGate checkout you run. For the configuration below:
+
+```bash
+sudo install -d -m 0755 /etc/codex/hooks
+sudo install -m 0644 scripts/codex_permission_hook.py /etc/codex/hooks/codex_permission_hook.py
+sudo -e /etc/codex/requirements.toml
+```
+
+Merge these settings, replacing the earlier AgentGate `PermissionRequest`
+hook and shell feature setting if present. Set the hook timeout above
 `APPROVAL_TIMEOUT_SECONDS` (14,400 seconds by default).
 
 ```toml
@@ -141,23 +140,27 @@ allow_managed_hooks_only = true
 allowed_approvals_reviewers = ["user"]
 
 [features]
-shell_tool = false
+hooks = true
+shell_tool = true
+unified_exec = false
 
 [hooks]
 managed_dir = "/etc/codex/hooks"
 
-[[hooks.PermissionRequest]]
-matcher = "^apply_patch$"
+[[hooks.PreToolUse]]
+matcher = "^(Bash|apply_patch)$"
 
-[[hooks.PermissionRequest.hooks]]
+[[hooks.PreToolUse.hooks]]
 type = "command"
-command = "/usr/bin/python3 /etc/codex/hooks/codex_permission_hook.py"
+command = "/usr/bin/python3 -I /etc/codex/hooks/codex_permission_hook.py"
 timeout = 14430
+onFailure = "block"
 ```
 
-Only the AgentGate hook should grant patch approvals on the bot host.
-Without a working hook, Codex's non-interactive session denies the edit
-when auto-approval is off.
+Managed requirements apply host-wide. This configuration gates Bash and
+patches on the AgentGate approval bridge and uses one-shot shell execution.
+Restart AgentGate after deploying the branch and installing the hook. The
+runner checks the installed policy and helper before starting a chat turn.
 [Codex managed hook setup](https://learn.chatgpt.com/docs/hooks#managed-hooks-from-requirementstoml)
 
 Use `/reasoning low|medium|high` in Telegram or `@bot reasoning low|medium|high`

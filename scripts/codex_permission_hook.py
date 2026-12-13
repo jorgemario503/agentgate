@@ -1,4 +1,4 @@
-"""Codex managed PermissionRequest hook for AgentGate workspace edits."""
+"""Codex managed PreToolUse hook for AgentGate shell commands and patches."""
 import json
 import os
 import socket
@@ -6,27 +6,25 @@ import sys
 
 
 def main() -> None:
-    path = os.environ.get("AGENTGATE_CODEX_APPROVAL_SOCKET")
-    if not path:
-        return
-
-    allowed = False
+    output = {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": "AgentGate did not approve this operation.",
+    }
+    response = {"hookSpecificOutput": output}
     try:
         event = json.loads(sys.stdin.buffer.read(1024 * 1024))
         payload = {"token": os.environ["AGENTGATE_CODEX_APPROVAL_TOKEN"], "event": event}
         with socket.socket(socket.AF_UNIX) as client:
-            client.connect(path)
+            client.connect(os.environ["AGENTGATE_CODEX_APPROVAL_SOCKET"])
             client.sendall(json.dumps(payload).encode() + b"\n")
             with client.makefile("rb") as reply:
                 allowed = reply.readline(16) == b"allow\n"
-    except (KeyError, OSError, ValueError):
+        if allowed:
+            response = {"continue": True}
+    except (KeyError, OSError, ValueError, TypeError):
         pass
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "PermissionRequest",
-            "decision": {"behavior": "allow" if allowed else "deny"},
-        },
-    }))
+    print(json.dumps(response))
 
 
 if __name__ == "__main__":

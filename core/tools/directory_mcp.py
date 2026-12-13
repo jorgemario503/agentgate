@@ -1,9 +1,7 @@
-"""Workspace tools that Codex calls over MCP."""
+"""Read-only directory lookup that Codex calls over MCP."""
 from __future__ import annotations
 
 import argparse
-import asyncio
-import json
 import os
 import subprocess
 from pathlib import Path
@@ -74,24 +72,6 @@ def lookup_directory(name: str, store: SessionStore, roots: tuple[Path, ...]) ->
     return {"status": "found", "path": str(path), **_git_details(path, scope)}
 
 
-async def run_command(command: str, cwd: str = "") -> dict:
-    """Run a Bash command through AgentGate approval in the session workspace or a configured checkout."""
-    try:
-        path = os.environ["AGENTGATE_CODEX_APPROVAL_SOCKET"]
-        token = os.environ["AGENTGATE_CODEX_APPROVAL_TOKEN"]
-        reader, writer = await asyncio.open_unix_connection(path)
-        try:
-            request = {"token": token, "shell": {"command": command, "cwd": cwd}}
-            writer.write(json.dumps(request).encode() + b"\n")
-            await writer.drain()
-            return json.loads(await reader.readline())
-        finally:
-            writer.close()
-            await writer.wait_closed()
-    except (KeyError, OSError, ValueError):
-        return {"status": "error", "message": "AgentGate could not authorize or execute the command."}
-
-
 def main() -> None:
     try:
         from mcp.server.mcpserver import MCPServer
@@ -112,8 +92,6 @@ def main() -> None:
         """Find a known folder and inspect its Git checkout and active branch."""
         return lookup_directory(name, store, roots)
 
-    if os.environ.get("AGENTGATE_CODEX_APPROVAL_SOCKET"):
-        server.tool(annotations=ToolAnnotations(destructiveHint=True))(run_command)
     server.run(transport="stdio")
 
 

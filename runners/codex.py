@@ -13,11 +13,10 @@ from uuid import UUID
 
 from core.approvals import is_auto_approved
 from core.commands import reasoning_state_for
-from core.config import ADDITIONAL_DIRS, APPROVAL_TIMEOUT_SECONDS, BLOCKED_PATTERNS
+from core.config import ADDITIONAL_DIRS, BLOCKED_PATTERNS, CODEX_SHELL_READ_DIRS
 from core.prompts import build_codex_instructions
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
-from runners.codex_permissions import approval_bridge
-from runners.codex_shell import SHELL_TIMEOUT
+from runners.codex_permissions import approval_bridge, require_managed_hook
 
 
 def _thread_id(value: str | None) -> str | None:
@@ -49,6 +48,41 @@ def _read_result(output: bytes) -> tuple[str, str]:
     if not completed or not session_id or not isinstance(answer, str) or not answer.strip():
         raise RuntimeError("Codex did not return a complete reply and session ID.")
     return answer, session_id
+
+
+def _native_sandbox(workspace: Path, scratch: Path, executable: str) -> list[str]:
+    read_dirs = {Path(directory).resolve() for directory in (*CODEX_SHELL_READ_DIRS, *ADDITIONAL_DIRS)}
+    mac_tools = Path("/Library/Developer/CommandLineTools")
+    if sys.platform == "darwin" and mac_tools.is_dir():
+        read_dirs.add(mac_tools)
+    read_dirs.discard(workspace)
+    deny_env = '".env"="deny","**/.env"="deny",".env.*"="deny","**/.env.*"="deny"'
+    mounts = [
+        f'{json.dumps(str(directory), ensure_ascii=False)}={{"."="read",{deny_env}}}'
+        for directory in sorted(read_dirs)
+    ]
+    mounts.extend((
+        f'{json.dumps(str(workspace), ensure_ascii=False)}={{"."="write",{deny_env},'
+        '".agents"="read",".codex"="read",".git"="read"}',
+        f'{json.dumps(str(scratch), ensure_ascii=False)}="write"',
+    ))
+    # On Linux Codex starts its sandbox by re-executing the native binary.
+    binary = Path(executable).resolve()
+    launcher_binaries = {binary}
+    if binary.name == "codex.js":
+        launcher_binaries.update(binary.parents[2].glob("codex-*/vendor/*/bin/codex"))
+    mounts.extend(f'{json.dumps(str(path), ensure_ascii=False)}="read"' for path in sorted(launcher_binaries))
+    policy = 'permissions.agentgate={filesystem={":minimal"="read",' + ",".join(mounts)
+    policy += '},network={enabled=false}}'
+    return [
+        "-c", 'default_permissions="agentgate"', "-c", policy,
+        "-c", "allow_login_shell=false",
+        "-c", "shell_environment_policy.filters={PATH=\"include\",LANG=\"include\",LC_ALL=\"include\","
+        "LC_CTYPE=\"include\",TZ=\"include\",TMPDIR=\"include\"}",
+        "-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(scratch), ensure_ascii=False),
+        # Keep native tool calls attached to the turn while chat approval is pending.
+        "-c", 'features.code_mode.direct_only_tool_namespaces=["functions"]',
+    ]
 
 
 @dataclass
@@ -102,30 +136,33 @@ class CodexRunner:
 
     def _argv(
         self, resume_id: str | None, workspace: Path, *,
-        auto_approved: bool, reasoning_effort: str | None = None, approval_hook: bool = False,
-        platform: PlatformConfig | None = None, shell_bridge: bool = False,
+        reasoning_effort: str | None = None,
+        platform: PlatformConfig | None = None, scratch: Path | None = None,
     ) -> list[str]:
-        sandbox = "workspace-write" if auto_approved else "read-only"
-        policy = "on-request" if approval_hook else "never"
-        # PermissionRequest only sees commands Codex already wants to escalate.
+        sandbox = (
+            _native_sandbox(workspace, scratch, self._executable)
+            if scratch is not None else ["--sandbox", "read-only"]
+        )
         argv = [
-            self._executable, "exec",
-            "--sandbox", sandbox, "--ignore-user-config", "--cd", str(workspace),
-            "-c", f'approval_policy="{policy}"',
+            self._executable, "exec", *sandbox, "--ignore-user-config", "--ignore-rules", "--cd", str(workspace),
+            "-c", 'approval_policy="never"',
             "-c", 'approvals_reviewer="user"',
-            "-c", "sandbox_workspace_write.writable_roots=[]",
-            "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-            "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-            "-c", "sandbox_workspace_write.network_access=false",
-            "--disable", "shell_tool", "--disable", "shell_snapshot",
+            "--disable", "shell_snapshot",
             "--disable", "request_permissions_tool",
-            "--enable" if approval_hook else "--disable", "hooks",
             "--disable", "plugins", "--disable", "apps",
             "--disable", "image_generation", "--disable", "skill_mcp_dependency_install",
             "--disable", "multi_agent", "--disable", "multi_agent_v2",
             "-c", 'web_search="disabled"',
             "-c", "developer_instructions=" + json.dumps(build_codex_instructions(), ensure_ascii=False),
         ]
+        if scratch is None:
+            argv.extend((
+                "--disable", "shell_tool", "--disable", "hooks",
+                "-c", "sandbox_workspace_write.writable_roots=[]",
+                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
+                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                "-c", "sandbox_workspace_write.network_access=false",
+            ))
         if reasoning_effort is not None:
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)))
         if platform is not None:
@@ -139,19 +176,7 @@ class CodexRunner:
                 "-c", "mcp_servers.agentgate_directories.args=" + json.dumps(mcp_args),
                 "-c", "mcp_servers.agentgate_directories.cwd=" + json.dumps(str(project_root)),
             ))
-            if shell_bridge:
-                # This only admits the MCP RPC. The server waits for AgentGate
-                # approval before it starts the shell process.
-                argv.extend((
-                    "-c", 'mcp_servers.agentgate_directories.tools.run_command.approval_mode="approve"',
-                    # Code Mode can yield a long-running tool call and finish
-                    # the turn before the chat user has answered.
-                    "-c", 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]',
-                    "-c", "mcp_servers.agentgate_directories.env_vars="
-                    '["AGENTGATE_CODEX_APPROVAL_SOCKET","AGENTGATE_CODEX_APPROVAL_TOKEN"]',
-                    "-c", "mcp_servers.agentgate_directories.tool_timeout_sec="
-                    + str(APPROVAL_TIMEOUT_SECONDS + SHELL_TIMEOUT + 30),
-                ))
+            argv.extend(("-c", 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]'))
         if resume_id:
             argv.append("resume")
         argv.extend(("--json", "--skip-git-repo-check"))
@@ -163,15 +188,14 @@ class CodexRunner:
 
     async def _invoke(
         self, turn: _Turn, workspace: Path, prompt: str, resume_id: str | None,
-        *, auto_approved: bool, reasoning_effort: str | None, approval_env: dict | None,
-        platform: PlatformConfig | None,
+        *, reasoning_effort: str | None, approval_env: dict | None,
+        platform: PlatformConfig | None, scratch: Path | None,
     ) -> bytes:
         try:
             process = await asyncio.create_subprocess_exec(
                 *self._argv(
-                    resume_id, workspace, auto_approved=auto_approved, reasoning_effort=reasoning_effort,
-                    approval_hook=approval_env is not None and not auto_approved,
-                    platform=platform, shell_bridge=approval_env is not None,
+                    resume_id, workspace, reasoning_effort=reasoning_effort,
+                    platform=platform, scratch=scratch,
                 ), cwd=workspace, env={**os.environ, **approval_env} if approval_env else None,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -226,18 +250,19 @@ class CodexRunner:
         try:
             workspace = Path(workspace_path).resolve()
             auto_approved = is_auto_approved(thread_id)
-            bridge = nullcontext(None)
+            bridge = nullcontext((None, None))
             if platform is not None and post_fn is not None:
+                require_managed_hook()
                 bridge = approval_bridge(
                     thread_id, workspace, platform, post_fn,
-                    executable=self._executable, additional_dirs=tuple(ADDITIONAL_DIRS),
+                    auto_approved=auto_approved, additional_dirs=tuple(ADDITIONAL_DIRS),
                 )
             try:
-                async with bridge as approval_env:
+                async with bridge as (approval_env, scratch):
                     output = await self._invoke(
-                        turn, workspace, prompt, resume_id, auto_approved=auto_approved,
+                        turn, workspace, prompt, resume_id,
                         reasoning_effort="none" if effort == "off" else effort,
-                        approval_env=approval_env, platform=platform,
+                        approval_env=approval_env, platform=platform, scratch=scratch,
                     )
             except OSError:
                 raise RuntimeError("Could not open the Codex approval socket.") from None
