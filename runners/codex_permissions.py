@@ -116,7 +116,7 @@ async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformCon
 
 
 async def _ask_for_action(reader, thread_id, platform: PlatformConfig, post_fn,
-                          description: str, action: str) -> bool:
+                          description: str, action: str) -> bool | None:
     async def post_approval(message):
         preview = action[:2000].replace("```", "``\u200b`")
         suffix = "\n[Preview truncated]" if len(action) > 2000 else ""
@@ -144,11 +144,14 @@ async def _shell_request(request, reader, thread_id, platform, post_fn, executab
     command = request["command"]
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
         return {"status": "denied", "message": "Provide a nonempty shell command."}
-    def audit(decision):
-        platform.session_store.append_audit_log(thread_id, "tool_call", {
+    def audit(decision, reason=None):
+        payload = {
             "tool": "Bash", "decision": decision,
             "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
-        })
+        }
+        if reason is not None:
+            payload["reason"] = reason
+        platform.session_store.append_audit_log(thread_id, "tool_call", payload)
 
     if check_blocked(command, BLOCKED_PATTERNS):
         audit("blocked")
@@ -171,6 +174,9 @@ async def _shell_request(request, reader, thread_id, platform, post_fn, executab
         reader, thread_id, platform, post_fn, "Run a Codex shell command?",
         action,
     )
+    if allowed is None:
+        audit("deny", "client_disconnected")
+        return {"status": "denied", "message": "Codex ended its approval request before a reply arrived."}
     if not allowed or candidate.resolve() != cwd or not cwd.is_dir():
         audit("deny")
         return {"status": "denied", "message": "Command approval denied or working directory changed."}

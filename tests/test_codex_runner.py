@@ -281,7 +281,9 @@ def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
             "chat", str(workspace), "patch result.txt", None, post, platform=platform,
         ))
         await asyncio.wait_for(posted.wait(), timeout=5)
-        assert "approval_policy=\"on-request\"" in json.loads(fake_codex.read_text())["argv"]
+        argv = json.loads(fake_codex.read_text())["argv"]
+        assert 'approval_policy="on-request"' in argv
+        assert 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]' in argv
         assert has_pending("chat")
         assert not (workspace / "result.txt").exists()
         assert try_resolve("chat", response)
@@ -358,6 +360,20 @@ def test_codex_mcp_shell_requires_approval_and_always_checks_blocked_patterns(tm
                     assert try_resolve(thread, answer)
                     assert (await asyncio.wait_for(command, timeout=5))["status"] == outcome
                 assert calls == [("codex", "git status --short", project, project)]
+
+                request_posted.clear()
+                abandoned = asyncio.create_task(run_command("git status --short", str(project)))
+                await asyncio.wait_for(request_posted.wait(), timeout=5)
+                abandoned.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await abandoned
+                audit_file = tmp_path / "sessions" / thread / "audit.log"
+                async with asyncio.timeout(5):
+                    while '"reason": "client_disconnected"' not in audit_file.read_text():
+                        await asyncio.sleep(0.01)
+                assert not has_pending(thread)
+                assert not try_resolve(thread, "yes")
+                assert len(calls) == 1
 
                 request_posted.clear()
                 enable_auto_approve(thread)

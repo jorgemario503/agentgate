@@ -144,6 +144,9 @@ class CodexRunner:
                 # approval before it starts the shell process.
                 argv.extend((
                     "-c", 'mcp_servers.agentgate_directories.tools.run_command.approval_mode="approve"',
+                    # Code Mode can yield a long-running tool call and finish
+                    # the turn before the chat user has answered.
+                    "-c", 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]',
                     "-c", "mcp_servers.agentgate_directories.env_vars="
                     '["AGENTGATE_CODEX_APPROVAL_SOCKET","AGENTGATE_CODEX_APPROVAL_TOKEN"]',
                     "-c", "mcp_servers.agentgate_directories.tool_timeout_sec="
