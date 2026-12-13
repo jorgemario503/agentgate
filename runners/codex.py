@@ -13,10 +13,11 @@ from uuid import UUID
 
 from core.approvals import is_auto_approved
 from core.commands import reasoning_state_for
-from core.config import ADDITIONAL_DIRS, BLOCKED_PATTERNS
+from core.config import ADDITIONAL_DIRS, APPROVAL_TIMEOUT_SECONDS, BLOCKED_PATTERNS
 from core.prompts import build_codex_instructions
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
 from runners.codex_permissions import approval_bridge
+from runners.codex_shell import SHELL_TIMEOUT
 
 
 def _thread_id(value: str | None) -> str | None:
@@ -102,7 +103,7 @@ class CodexRunner:
     def _argv(
         self, resume_id: str | None, workspace: Path, *,
         auto_approved: bool, reasoning_effort: str | None = None, approval_hook: bool = False,
-        platform: PlatformConfig | None = None,
+        platform: PlatformConfig | None = None, shell_bridge: bool = False,
     ) -> list[str]:
         sandbox = "workspace-write" if auto_approved else "read-only"
         policy = "on-request" if approval_hook else "never"
@@ -138,6 +139,16 @@ class CodexRunner:
                 "-c", "mcp_servers.agentgate_directories.args=" + json.dumps(mcp_args),
                 "-c", "mcp_servers.agentgate_directories.cwd=" + json.dumps(str(project_root)),
             ))
+            if shell_bridge:
+                # This only admits the MCP RPC. The server waits for AgentGate
+                # approval before it starts the shell process.
+                argv.extend((
+                    "-c", 'mcp_servers.agentgate_directories.tools.run_command.approval_mode="approve"',
+                    "-c", "mcp_servers.agentgate_directories.env_vars="
+                    '["AGENTGATE_CODEX_APPROVAL_SOCKET","AGENTGATE_CODEX_APPROVAL_TOKEN"]',
+                    "-c", "mcp_servers.agentgate_directories.tool_timeout_sec="
+                    + str(APPROVAL_TIMEOUT_SECONDS + SHELL_TIMEOUT + 30),
+                ))
         if resume_id:
             argv.append("resume")
         argv.extend(("--json", "--skip-git-repo-check"))
@@ -156,7 +167,8 @@ class CodexRunner:
             process = await asyncio.create_subprocess_exec(
                 *self._argv(
                     resume_id, workspace, auto_approved=auto_approved, reasoning_effort=reasoning_effort,
-                    approval_hook=approval_env is not None, platform=platform,
+                    approval_hook=approval_env is not None and not auto_approved,
+                    platform=platform, shell_bridge=approval_env is not None,
                 ), cwd=workspace, env={**os.environ, **approval_env} if approval_env else None,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -212,8 +224,11 @@ class CodexRunner:
             workspace = Path(workspace_path).resolve()
             auto_approved = is_auto_approved(thread_id)
             bridge = nullcontext(None)
-            if not auto_approved and platform is not None and post_fn is not None:
-                bridge = approval_bridge(thread_id, workspace, platform, post_fn)
+            if platform is not None and post_fn is not None:
+                bridge = approval_bridge(
+                    thread_id, workspace, platform, post_fn,
+                    executable=self._executable, additional_dirs=tuple(ADDITIONAL_DIRS),
+                )
             try:
                 async with bridge as approval_env:
                     output = await self._invoke(

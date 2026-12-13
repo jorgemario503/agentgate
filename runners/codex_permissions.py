@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import secrets
 from contextlib import asynccontextmanager, suppress
@@ -11,6 +12,7 @@ from tempfile import TemporaryDirectory
 from core import approvals
 from core.config import BLOCKED_PATTERNS
 from runners.base import PlatformConfig, check_blocked
+from runners.codex_shell import run_shell
 
 
 _PATH_HEADERS = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
@@ -56,29 +58,40 @@ def _workspace_patch(event: dict, workspace: Path) -> str | None:
 
 
 @asynccontextmanager
-async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformConfig, post_fn):
+async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformConfig, post_fn, *,
+                          executable: str | None = None, additional_dirs: tuple[str, ...] = ()):
     """Expose a private, turn-scoped endpoint to the trusted hook helper."""
     token = secrets.token_urlsafe(32)
     clients: set[asyncio.Task] = set()
+    roots = (workspace, *(Path(path).resolve() for path in additional_dirs))
 
     async def handle(reader, writer):
         task = asyncio.current_task()
         clients.add(task)
-        approved = False
+        reply = b"deny\n"
         try:
             async with asyncio.timeout(5):
                 request = json.loads(await reader.readline())
             if secrets.compare_digest(request["token"], token):
-                event = request["event"]
-                patch = _workspace_patch(event, workspace)
-                if patch:
-                    approved = await _ask_for_patch(reader, thread_id, platform, post_fn, patch)
-                    approved = approved and _workspace_patch(event, workspace) is not None
+                if executable and "shell" in request:
+                    result = await _shell_request(
+                        request["shell"], reader, thread_id, platform, post_fn, executable, roots,
+                    )
+                    reply = json.dumps(result).encode() + b"\n"
+                elif "event" in request:
+                    event = request["event"]
+                    patch = _workspace_patch(event, workspace)
+                    if patch:
+                        approved = await _ask_for_action(
+                            reader, thread_id, platform, post_fn, "Apply a Codex workspace patch?", patch,
+                        )
+                        if approved and _workspace_patch(event, workspace) is not None:
+                            reply = b"allow\n"
         except (KeyError, AttributeError, OSError, ValueError, TypeError, RuntimeError):
-            approved = False
+            pass
         finally:
             try:
-                writer.write(b"allow\n" if approved else b"deny\n")
+                writer.write(reply)
                 with suppress(OSError):
                     await writer.drain()
             finally:
@@ -102,21 +115,65 @@ async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformCon
             await server.wait_closed()
 
 
-async def _ask_for_patch(reader, thread_id, platform: PlatformConfig, post_fn, patch: str) -> bool:
+async def _ask_for_action(reader, thread_id, platform: PlatformConfig, post_fn,
+                          description: str, action: str) -> bool:
     async def post_approval(message):
-        preview = patch[:2000].replace("```", "``\u200b`")
-        suffix = "\n[Patch preview truncated]" if len(patch) > 2000 else ""
+        preview = action[:2000].replace("```", "``\u200b`")
+        suffix = "\n[Preview truncated]" if len(action) > 2000 else ""
         await post_fn(f"{message}\n\n```\n{preview}{suffix}\n```")
 
-    decision = asyncio.create_task(approvals.request(
-        thread_id, "Apply a Codex workspace patch?", post_approval,
-        platform.reply_hint, session_store=platform.session_store,
+    return await _while_connected(reader, approvals.request(
+        thread_id, description, post_approval, platform.reply_hint,
+        session_store=platform.session_store,
     ))
+
+
+async def _while_connected(reader, operation):
+    task = asyncio.create_task(operation)
     disconnected = asyncio.create_task(reader.read(1))
     try:
-        await asyncio.wait((decision, disconnected), return_when=asyncio.FIRST_COMPLETED)
-        return not disconnected.done() and decision.result()
+        await asyncio.wait((task, disconnected), return_when=asyncio.FIRST_COMPLETED)
+        return None if disconnected.done() else task.result()
     finally:
-        decision.cancel()
+        task.cancel()
         disconnected.cancel()
-        await asyncio.gather(decision, disconnected, return_exceptions=True)
+        await asyncio.gather(task, disconnected, return_exceptions=True)
+
+
+async def _shell_request(request, reader, thread_id, platform, post_fn, executable, roots):
+    command = request["command"]
+    if not isinstance(command, str) or not command.strip() or "\x00" in command:
+        return {"status": "denied", "message": "Provide a nonempty shell command."}
+    def audit(decision):
+        platform.session_store.append_audit_log(thread_id, "tool_call", {
+            "tool": "Bash", "decision": decision,
+            "command_sha256": hashlib.sha256(command.encode()).hexdigest(),
+        })
+
+    if check_blocked(command, BLOCKED_PATTERNS):
+        audit("blocked")
+        return {"status": "denied", "message": "Command blocked by AgentGate policy."}
+
+    supplied = Path(request.get("cwd") or ".")
+    candidate = roots[0] / supplied
+    cwd = candidate.resolve()
+    matches = [root for root in roots if cwd.is_relative_to(root)]
+    if not matches or not cwd.is_dir():
+        audit("blocked")
+        return {"status": "denied", "message": "Choose a working directory inside the session workspace or ADDITIONAL_DIRS."}
+    scope = max(matches, key=lambda root: len(root.parts))
+
+    action = f"Working directory: {cwd}\n{command}"
+    if len(action) > 2000:
+        return {"status": "denied", "message": "Command and working directory are too long to show for approval."}
+    auto = approvals.is_auto_approved(thread_id)
+    allowed = auto or await _ask_for_action(
+        reader, thread_id, platform, post_fn, "Run a Codex shell command?",
+        action,
+    )
+    if not allowed or candidate.resolve() != cwd or not cwd.is_dir():
+        audit("deny")
+        return {"status": "denied", "message": "Command approval denied or working directory changed."}
+    audit("auto_allow" if auto else "allow")
+    result = await _while_connected(reader, run_shell(executable, command, cwd, scope))
+    return result or {"status": "cancelled"}

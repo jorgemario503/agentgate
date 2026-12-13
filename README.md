@@ -110,14 +110,23 @@ with its read-only `lookup_directory` tool. Lookups are scoped to the
 session workspace and configured `ADDITIONAL_DIRS`. The patch approval
 hook permits edits inside the session workspace.
 
+Codex uses AgentGate's `run_command` MCP tool for shell commands. With
+auto-approval off, it shows the command and working directory in the
+originating chat and waits for `yes` or `no`. Commands run in a Codex OS
+sandbox confined to the selected workspace or configured checkout, with
+network access disabled. Use `CODEX_SHELL_READ_DIRS` for runtime installations
+outside that checkout that commands need to read, such as a local Node
+installation. List specific toolchain directories rather than your home
+directory.
+
 The integration uses `codex exec`, the CLI's non-interactive mode. For Codex,
 Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` grant Codex
 permission to edit files in the session workspace on subsequent turns.
 Admins can use `autoapprove off` to require confirmation for workspace edits
 on subsequent turns. The bot starts in this mode after a restart. With the
 managed hook below, native patch approvals use the regular `yes` / `no` replies
-in the originating chat. Shell execution stays disabled because Codex can
-execute in-sandbox commands without raising a permission request.
+in the originating chat. Codex's built-in shell stays disabled because its
+permission hook only runs when Codex itself asks for approval.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 To enable these prompts, install [the hook helper](scripts/codex_permission_hook.py)

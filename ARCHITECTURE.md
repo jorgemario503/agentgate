@@ -79,7 +79,7 @@ AgentDB methods). Every backend implements it:
 | Runner | Backend | Permission gate |
 |---|---|---|
 | `claude.py` | Claude Agent SDK (spawns the local `claude` CLI) | SDK `can_use_tool` callback |
-| `codex.py` | Local Codex CLI (`codex exec --json`) | Native patch approval hook or workspace writes with chat auto-approval |
+| `codex.py` | Local Codex CLI (`codex exec --json`) | Native patch approval hook and AgentGate-gated MCP shell |
 | `deepinfra.py` | DeepInfra (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `fireworks.py` | Fireworks (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `local.py` | Ollama / MLX / llama.cpp (raw `httpx`) | tool-call loop, before execution |
@@ -97,8 +97,11 @@ its own conversation history. With auto-approval off, Codex starts read-only
 and a trusted `PermissionRequest` hook relays the proposed workspace patch to
 AgentGate over a private socket for that turn. AgentGate validates the patch
 targets and waits for a chat reply through `core/approvals.py`. With auto-approval
-on, Codex uses the workspace-write sandbox. Native shell execution and
-user-configured extensions are disabled.
+on, Codex uses the workspace-write sandbox. Codex's workspace MCP server
+uses the same turn socket for shell commands. AgentGate checks blocked patterns
+and the working directory before the approval decision, then runs the approved
+command in a separate OS sandbox. Codex's native shell and user-configured
+extensions are disabled.
 
 ### DeepInfra execution evidence
 

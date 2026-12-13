@@ -7,12 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from core.approvals import disable_auto_approve, has_pending, try_resolve
+from core.approvals import disable_auto_approve, enable_auto_approve, has_pending, try_resolve
 from core.commands import CommandContext, dispatch, reset_reasoning_state
 from core.sessions import SessionStore
-from core.tools.directory_mcp import lookup_directory
+from core.tools.directory_mcp import lookup_directory, run_command
 from run import parse_argv
 from runners.base import PlatformConfig, Runner, TaskInterrupted
+from runners.codex_permissions import approval_bridge
 from runners.factory import select_runner
 
 
@@ -318,5 +319,55 @@ def test_codex_hook_cancels_pending_approval_and_rejects_outside_edits(fake_code
             await asyncio.wait_for(turn, timeout=5)
         assert not has_pending("chat")
         assert not (workspace / "cancelled.txt").exists()
+
+    asyncio.run(scenario())
+
+
+def test_codex_mcp_shell_requires_approval_and_always_checks_blocked_patterns(tmp_path, monkeypatch):
+    async def scenario():
+        workspace = (tmp_path / "workspace").resolve()
+        project = (tmp_path / "project").resolve()
+        outside = tmp_path / "outside"
+        for directory in (workspace, project, outside):
+            directory.mkdir()
+        platform = PlatformConfig(session_store=SessionStore(tmp_path / "sessions"))
+        thread = "shell-chat"
+        request_posted = asyncio.Event()
+        calls = []
+
+        async def post(text):
+            assert str(project) in text and "git status --short" in text
+            request_posted.set()
+
+        async def fake_shell(executable, command, cwd, scope):
+            calls.append((executable, command, cwd, scope))
+            return {"status": "ok", "exit_code": 0, "output": "done"}
+
+        monkeypatch.setattr("runners.codex_permissions.run_shell", fake_shell)
+        try:
+            async with approval_bridge(
+                thread, workspace, platform, post, executable="codex", additional_dirs=(str(project),),
+            ) as env:
+                for key, value in env.items():
+                    monkeypatch.setenv(key, value)
+                for answer, outcome in (("no", "denied"), ("yes", "ok")):
+                    request_posted.clear()
+                    command = asyncio.create_task(run_command("git status --short", str(project)))
+                    await asyncio.wait_for(request_posted.wait(), timeout=5)
+                    assert not calls
+                    assert try_resolve(thread, answer)
+                    assert (await asyncio.wait_for(command, timeout=5))["status"] == outcome
+                assert calls == [("codex", "git status --short", project, project)]
+
+                request_posted.clear()
+                enable_auto_approve(thread)
+                assert (await run_command("git reset --hard", str(project)))["status"] == "denied"
+                assert (await run_command("git status", str(outside)))["status"] == "denied"
+                assert len(calls) == 1
+                assert (await run_command("git status --short", str(project)))["status"] == "ok"
+                assert len(calls) == 2
+                assert not request_posted.is_set()
+        finally:
+            disable_auto_approve(thread)
 
     asyncio.run(scenario())
