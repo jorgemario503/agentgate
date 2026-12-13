@@ -98,7 +98,9 @@ class CodexRunner:
         executable = shutil.which("codex")
         if executable is None:
             raise RuntimeError("Codex CLI is required. Install codex and put it on PATH.")
-        self._executable = executable
+        # Codex re-executes its own launcher inside the filesystem sandbox.
+        # Launch it by the same path that the sandbox permits.
+        self._executable = str(Path(executable).resolve())
         self._model = model
         self._active: dict[str, _Turn] = {}
         self._sessions: dict[str, str] = {}

@@ -35,7 +35,7 @@ import time
 prompt = sys.stdin.read()
 invocation = Path("invocation.tmp")
 invocation.write_text(json.dumps({
-    "argv": sys.argv[1:], "prompt": prompt, "pid": os.getpid(),
+    "argv": sys.argv[1:], "executable": sys.argv[0], "prompt": prompt, "pid": os.getpid(),
 }))
 invocation.replace("invocation.json")
 if prompt == "wait":
@@ -123,6 +123,21 @@ def test_codex_uses_stdin_and_resumes_only_its_own_session(fake_codex):
         assert argv[-5:] == ["resume", "--json", "--skip-git-repo-check", SESSION_ID, "-"]
 
     asyncio.run(scenario())
+
+
+def test_codex_launches_resolved_binary_when_path_has_a_symlink(fake_codex):
+    workspace = fake_codex.parent
+    launcher = workspace / "codex"
+    binary = launcher.rename(workspace / "codex-installed")
+    launcher.symlink_to(binary)
+
+    async def scenario():
+        runner = await select_runner("codex")
+        await runner.run_prompt("chat", str(workspace), "Hello", None, None)
+
+    asyncio.run(scenario())
+    invocation = json.loads(fake_codex.read_text())
+    assert Path(invocation["executable"]) == binary.resolve()
 
 
 def test_codex_registers_directory_lookup_on_new_and_resumed_turns(fake_codex, monkeypatch):
