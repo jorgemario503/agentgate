@@ -106,7 +106,7 @@ def _workspace_patch(event: dict, workspace: Path) -> str | None:
 
 @asynccontextmanager
 async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformConfig, post_fn, *,
-                          auto_approved: bool = False, additional_dirs: tuple[str, ...] = ()):
+                          additional_dirs: tuple[str, ...] = ()):
     """Expose a private, turn-scoped endpoint to the trusted hook helper."""
     token = secrets.token_urlsafe(32)
     clients: set[asyncio.Task] = set()
@@ -123,7 +123,7 @@ async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformCon
                 event = request["event"]
                 if event["hook_event_name"] == "PreToolUse" and not event.get("tool_target_is_remote"):
                     async def authorize(description, action):
-                        if auto_approved and approvals.is_auto_approved(thread_id):
+                        if approvals.is_auto_approved(thread_id):
                             return True
                         return await _ask_for_action(reader, thread_id, platform, post_fn, description, action)
 

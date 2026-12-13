@@ -11,7 +11,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID
 
-from core.approvals import is_auto_approved
 from core.commands import reasoning_state_for
 from core.config import ADDITIONAL_DIRS, BLOCKED_PATTERNS, CODEX_SHELL_READ_DIRS
 from core.prompts import build_codex_instructions
@@ -251,13 +250,12 @@ class CodexRunner:
         turn = self._active[thread_id] = _Turn()
         try:
             workspace = Path(workspace_path).resolve()
-            auto_approved = is_auto_approved(thread_id)
             bridge = nullcontext((None, None))
             if platform is not None and post_fn is not None:
                 require_managed_hook()
                 bridge = approval_bridge(
                     thread_id, workspace, platform, post_fn,
-                    auto_approved=auto_approved, additional_dirs=tuple(ADDITIONAL_DIRS),
+                    additional_dirs=tuple(ADDITIONAL_DIRS),
                 )
             try:
                 async with bridge as (approval_env, scratch):

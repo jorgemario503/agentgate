@@ -116,8 +116,8 @@ async def autoapprove_reply(
                 thread_id, "auto_approve_toggle", {"state": "on", "user_id": user_id}
             )
         if backend == "codex":
-            return ("✅ Codex shell commands and workspace edits will be auto-approved for new turns in this chat "
-                    "until you turn them off or the bot restarts.")
+            return ("✅ Upcoming Codex shell commands and workspace edits in this chat will be auto-approved "
+                    "until you turn auto-approval off or the bot restarts.")
         return ("✅ Auto-approval enabled for this chat until you turn it off or "
                 "the bot restarts. Blocked-pattern and settings.json deny rules "
                 "still apply.")
@@ -129,7 +129,7 @@ async def autoapprove_reply(
                 thread_id, "auto_approve_toggle", {"state": "off", "user_id": user_id}
             )
         if backend == "codex":
-            return "🔒 New Codex turns in this chat require approval for shell commands and workspace edits."
+            return "🔒 Upcoming Codex shell commands and workspace edits in this chat require approval."
         return "🔒 Auto-approval disabled for this session."
     state = "on" if approvals.is_auto_approved(thread_id) else "off"
     return f"Usage: autoapprove on|off (currently {state})"

@@ -117,9 +117,9 @@ Codex can write in the session workspace and inspect configured
 the workspace, such as a local Node installation.
 
 Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` skip the chat
-prompt for subsequent Codex turns in that conversation. Path and blocked-pattern
-checks still apply. `autoapprove off` restores prompts. A restart starts the bot
-with prompts enabled.
+prompt for upcoming Codex actions in that conversation, including during an
+active turn. Path and blocked-pattern checks still apply. `autoapprove off`
+restores prompts. A restart starts the bot with prompts enabled.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 Install [the hook helper](scripts/codex_permission_hook.py) on the bot host

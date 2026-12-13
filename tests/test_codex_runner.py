@@ -38,6 +38,10 @@ invocation.write_text(json.dumps({
     "argv": sys.argv[1:], "executable": sys.argv[0], "prompt": prompt, "pid": os.getpid(),
 }))
 invocation.replace("invocation.json")
+if prompt.startswith("hold "):
+    while not Path("continue-turn").exists():
+        time.sleep(0.01)
+    prompt = prompt.removeprefix("hold ")
 if prompt == "wait":
     time.sleep(60)
 if prompt == "fail":
@@ -235,6 +239,44 @@ def test_admin_autoapprove_changes_only_this_chats_next_codex_turn(fake_codex):
             assert "require approval" in await dispatch("autoapprove off", admin)
             assert "resume" in await run_turn(admin.thread_id, "deny")
         finally:
+            disable_auto_approve(admin.thread_id)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("setting,decision", [("on", "allow"), ("off", "deny")])
+def test_codex_uses_current_autoapproval_for_actions_in_a_running_turn(fake_codex, setting, decision):
+    async def scenario():
+        runner = await select_runner("codex")
+        workspace = fake_codex.parent
+        platform = PlatformConfig(
+            session_store=SessionStore(workspace / "sessions"),
+            admin_user_ids=frozenset({"admin"}),
+        )
+        admin = CommandContext(platform, "codex-chat", "admin", backend="codex")
+        posted = []
+
+        async def post(text):
+            posted.append(text)
+            assert try_resolve(admin.thread_id, "no")
+
+        if setting == "off":
+            enable_auto_approve(admin.thread_id)
+        turn = asyncio.create_task(runner.run_prompt(
+            admin.thread_id, str(workspace), "hold patch edit.txt", None, post, platform=platform,
+        ))
+        try:
+            async with asyncio.timeout(5):
+                while not fake_codex.exists():
+                    await asyncio.sleep(0.01)
+            assert await dispatch(f"autoapprove {setting}", admin)
+            (workspace / "continue-turn").touch()
+            answer, _ = await asyncio.wait_for(turn, timeout=5)
+            assert answer == decision
+            assert len(posted) == (1 if setting == "off" else 0)
+        finally:
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
             disable_auto_approve(admin.thread_id)
 
     asyncio.run(scenario())
