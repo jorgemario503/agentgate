@@ -105,6 +105,11 @@ sets the Codex model. When omitted, the CLI selects it. AgentGate records a
 Codex conversation ID per bot thread so replies can resume after a restart.
 Codex keeps the transcript in its local session store.
 
+Codex can resolve known directory names and report the active Git branch
+with its read-only `lookup_directory` tool. Lookups are scoped to the
+session workspace and configured `ADDITIONAL_DIRS`. The patch approval
+hook permits edits inside the session workspace.
+
 The integration uses `codex exec`, the CLI's non-interactive mode. For Codex,
 Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` grant Codex
 permission to edit files in the session workspace on subsequent turns.

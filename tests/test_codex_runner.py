@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 from core.approvals import disable_auto_approve, has_pending, try_resolve
 from core.commands import CommandContext, dispatch, reset_reasoning_state
 from core.sessions import SessionStore
+from core.tools.directory_mcp import lookup_directory
 from run import parse_argv
 from runners.base import PlatformConfig, Runner, TaskInterrupted
 from runners.factory import select_runner
@@ -111,6 +113,50 @@ def test_codex_uses_stdin_and_resumes_only_its_own_session(fake_codex):
         assert argv[-5:] == ["resume", "--json", "--skip-git-repo-check", SESSION_ID, "-"]
 
     asyncio.run(scenario())
+
+
+def test_codex_registers_directory_lookup_on_new_and_resumed_turns(fake_codex, monkeypatch):
+    async def scenario():
+        runner = await select_runner("codex")
+        workspace = fake_codex.parent.resolve()
+        project = workspace / "project"
+        project.mkdir()
+        monkeypatch.setattr("runners.codex.ADDITIONAL_DIRS", [str(project)])
+        platform = PlatformConfig(session_store=SessionStore(workspace / "sessions"))
+        for resume in (False, True):
+            await runner.run_prompt(
+                "lookup", str(workspace), "find the project folder", None, None, platform=platform,
+            )
+            argv = json.loads(fake_codex.read_text())["argv"]
+            option = next(arg for arg in argv if arg.startswith("mcp_servers.agentgate_directories.args="))
+            args = json.loads(option.split("=", 1)[1])
+            assert args == ["-m", "core.tools.directory_mcp", str(platform.session_store.base),
+                            str(workspace), str(project)]
+            assert ("resume" in argv) == resume
+
+    asyncio.run(scenario())
+
+
+def test_directory_lookup_verifies_git_branch_and_rejects_unconfigured_aliases(tmp_path):
+    workspace = (tmp_path / "workspace").resolve()
+    checkout = (tmp_path / "project").resolve()
+    outside = tmp_path / "other"
+    workspace.mkdir()
+    checkout.mkdir()
+    outside.mkdir()
+    subprocess.run(["git", "init", "-q", "-b", "test-branch", str(checkout)], check=True)
+    store = SessionStore(tmp_path / "sessions")
+    store.remember_directory("known-alias", str(checkout))
+    store.remember_directory("unconfigured", str(outside))
+    (workspace / "symlink").symlink_to(outside)
+    roots = (workspace, checkout)
+
+    expected = {"status": "found", "path": str(checkout),
+                "checkout": str(checkout), "branch": "test-branch"}
+    assert lookup_directory("known-alias", store, roots) == expected
+    assert lookup_directory("project", store, roots) == expected
+    assert lookup_directory("unconfigured", store, roots) == {"status": "not_found"}
+    assert lookup_directory("symlink", store, roots) == {"status": "not_found"}
 
 
 def test_codex_errors_stay_in_the_runner_boundary(fake_codex):

@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import shutil
+import sys
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -12,7 +13,7 @@ from uuid import UUID
 
 from core.approvals import is_auto_approved
 from core.commands import reasoning_state_for
-from core.config import BLOCKED_PATTERNS
+from core.config import ADDITIONAL_DIRS, BLOCKED_PATTERNS
 from core.prompts import build_codex_instructions
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
 from runners.codex_permissions import approval_bridge
@@ -101,6 +102,7 @@ class CodexRunner:
     def _argv(
         self, resume_id: str | None, workspace: Path, *,
         auto_approved: bool, reasoning_effort: str | None = None, approval_hook: bool = False,
+        platform: PlatformConfig | None = None,
     ) -> list[str]:
         sandbox = "workspace-write" if auto_approved else "read-only"
         policy = "on-request" if approval_hook else "never"
@@ -125,6 +127,17 @@ class CodexRunner:
         ]
         if reasoning_effort is not None:
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)))
+        if platform is not None:
+            mcp_args = [
+                "-m", "core.tools.directory_mcp", str(Path(platform.session_store.base).resolve()),
+                str(workspace), *ADDITIONAL_DIRS,
+            ]
+            project_root = Path(__file__).resolve().parents[1]
+            argv.extend((
+                "-c", "mcp_servers.agentgate_directories.command=" + json.dumps(sys.executable),
+                "-c", "mcp_servers.agentgate_directories.args=" + json.dumps(mcp_args),
+                "-c", "mcp_servers.agentgate_directories.cwd=" + json.dumps(str(project_root)),
+            ))
         if resume_id:
             argv.append("resume")
         argv.extend(("--json", "--skip-git-repo-check"))
@@ -137,12 +150,13 @@ class CodexRunner:
     async def _invoke(
         self, turn: _Turn, workspace: Path, prompt: str, resume_id: str | None,
         *, auto_approved: bool, reasoning_effort: str | None, approval_env: dict | None,
+        platform: PlatformConfig | None,
     ) -> bytes:
         try:
             process = await asyncio.create_subprocess_exec(
                 *self._argv(
                     resume_id, workspace, auto_approved=auto_approved, reasoning_effort=reasoning_effort,
-                    approval_hook=approval_env is not None,
+                    approval_hook=approval_env is not None, platform=platform,
                 ), cwd=workspace, env={**os.environ, **approval_env} if approval_env else None,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -205,7 +219,7 @@ class CodexRunner:
                     output = await self._invoke(
                         turn, workspace, prompt, resume_id, auto_approved=auto_approved,
                         reasoning_effort="none" if effort == "off" else effort,
-                        approval_env=approval_env,
+                        approval_env=approval_env, platform=platform,
                     )
             except OSError:
                 raise RuntimeError("Could not open the Codex approval socket.") from None
