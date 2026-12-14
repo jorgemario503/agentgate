@@ -66,6 +66,8 @@ ADDITIONAL_DIR_CHECKS = _validate_additional_dirs(
 #: snapshot and the orientation block cannot disagree about what is configured.
 ADDITIONAL_DIRS = [c.path for c in ADDITIONAL_DIR_CHECKS if c.usable]
 
+CODEX_SANDBOX_MODE = os.environ.get("CODEX_SANDBOX_MODE", "local").strip().lower() or "local"
+
 # Optional read-only runtime installations for Codex's command sandbox.
 CODEX_SHELL_READ_DIRS = [
     check.path for check in _validate_additional_dirs(

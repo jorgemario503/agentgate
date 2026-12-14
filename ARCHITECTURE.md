@@ -93,14 +93,13 @@ which would collide with the SDK's own `extra_body` parameter.
 Codex reads the prompt from stdin and returns the final agent message and
 conversation ID as JSON events. AgentGate tags the ID in its session registry
 and passes it back to Codex on resume. Codex stores the transcript and handles
-its own conversation history. A managed `PreToolUse` hook relays native
-shell commands and workspace patches to AgentGate over an authenticated
-turn-scoped socket. AgentGate validates the proposed action and uses
-`core/approvals.py` to wait for the chat reply when auto-approval is off.
-Codex executes approved actions in a network-disabled sandbox. Its
-one-shot shell and native patch tools are exposed directly so waiting for
-approval keeps the turn open. The directory MCP server exposes the
-read-only `lookup_directory` tool.
+its own conversation history. The directory MCP server exposes
+`lookup_directory`. In the default local mode it also relays terminal
+requests to AgentGate over an authenticated turn-scoped socket. AgentGate
+validates each command, applies the chat approval flow in `core/approvals.py`,
+and runs approved commands with the bot's OS permissions. In workspace mode
+a managed `PreToolUse` hook relays native shell and patch approvals over the
+same bridge, and Codex executes those tools in a network-disabled sandbox.
 
 ### DeepInfra execution evidence
 

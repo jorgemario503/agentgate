@@ -12,10 +12,13 @@ from pathlib import Path
 from uuid import UUID
 
 from core.commands import reasoning_state_for
-from core.config import ADDITIONAL_DIRS, BLOCKED_PATTERNS, CODEX_SHELL_READ_DIRS
+from core.config import (
+    ADDITIONAL_DIRS, APPROVAL_TIMEOUT_SECONDS, BLOCKED_PATTERNS,
+    CODEX_SANDBOX_MODE, CODEX_SHELL_READ_DIRS,
+)
 from core.prompts import build_codex_instructions
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
-from runners.codex_permissions import approval_bridge, require_managed_hook
+from runners.codex_permissions import TERMINAL_TIMEOUT_SECONDS, approval_bridge, require_managed_hook
 
 
 def _thread_id(value: str | None) -> str | None:
@@ -94,12 +97,15 @@ class CodexRunner:
     name = "codex"
 
     def __init__(self, model: str | None = None):
+        if CODEX_SANDBOX_MODE not in {"local", "workspace"}:
+            raise ValueError("CODEX_SANDBOX_MODE must be local or workspace.")
         executable = shutil.which("codex")
         if executable is None:
             raise RuntimeError("Codex CLI is required. Install codex and put it on PATH.")
         # Codex re-executes its own launcher inside the filesystem sandbox.
         # Launch it by the same path that the sandbox permits.
         self._executable = str(Path(executable).resolve())
+        self._local_terminal = CODEX_SANDBOX_MODE == "local"
         self._model = model
         self._active: dict[str, _Turn] = {}
         self._sessions: dict[str, str] = {}
@@ -139,10 +145,15 @@ class CodexRunner:
         self, resume_id: str | None, workspace: Path, *,
         reasoning_effort: str | None = None,
         platform: PlatformConfig | None = None, scratch: Path | None = None,
+        local_terminal: bool = False,
     ) -> list[str]:
         sandbox = (
             _native_sandbox(workspace, scratch, self._executable)
-            if scratch is not None else ["--sandbox", "read-only"]
+            if scratch is not None else [
+                # Managed requirements can force native shell tools on.
+                "-c", 'default_permissions="agentgate_no_native_tools"',
+                "-c", 'permissions.agentgate_no_native_tools={filesystem={"/"="deny"},network={enabled=false}}',
+            ]
         )
         argv = [
             self._executable, "exec", *sandbox, "--ignore-user-config", "--ignore-rules", "--cd", str(workspace),
@@ -159,10 +170,10 @@ class CodexRunner:
         if scratch is None:
             argv.extend((
                 "--disable", "shell_tool", "--disable", "hooks",
-                "-c", "sandbox_workspace_write.writable_roots=[]",
-                "-c", "sandbox_workspace_write.exclude_slash_tmp=true",
-                "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
-                "-c", "sandbox_workspace_write.network_access=false",
+                "-c", "allow_login_shell=false",
+                "-c", 'shell_environment_policy.inherit="none"',
+                # Parent repository files are outside the native-tool profile.
+                "-c", "project_doc_max_bytes=0",
             ))
         if reasoning_effort is not None:
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)))
@@ -171,6 +182,8 @@ class CodexRunner:
                 "-m", "core.tools.directory_mcp", str(Path(platform.session_store.base).resolve()),
                 str(workspace), *ADDITIONAL_DIRS,
             ]
+            if local_terminal:
+                mcp_args.append("--local-terminal")
             project_root = Path(__file__).resolve().parents[1]
             argv.extend((
                 "-c", "mcp_servers.agentgate_directories.command=" + json.dumps(sys.executable),
@@ -178,6 +191,14 @@ class CodexRunner:
                 "-c", "mcp_servers.agentgate_directories.cwd=" + json.dumps(str(project_root)),
             ))
             argv.extend(("-c", 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]'))
+            if local_terminal:
+                # AgentGate handles approval inside this tool. Pass the token through the environment.
+                argv.extend((
+                    "-c", 'mcp_servers.agentgate_directories.env_vars=["AGENTGATE_CODEX_APPROVAL_SOCKET","AGENTGATE_CODEX_APPROVAL_TOKEN"]',
+                    "-c", 'mcp_servers.agentgate_directories.tools.run_terminal.approval_mode="approve"',
+                    "-c", "mcp_servers.agentgate_directories.required=true",
+                    "-c", f"mcp_servers.agentgate_directories.tool_timeout_sec={APPROVAL_TIMEOUT_SECONDS + TERMINAL_TIMEOUT_SECONDS + 15}",
+                ))
         if resume_id:
             argv.append("resume")
         argv.extend(("--json", "--skip-git-repo-check"))
@@ -197,9 +218,10 @@ class CodexRunner:
                 *self._argv(
                     resume_id, workspace, reasoning_effort=reasoning_effort,
                     platform=platform, scratch=scratch,
+                    local_terminal=approval_env is not None and self._local_terminal,
                 ), cwd=workspace, env={**os.environ, **approval_env} if approval_env else None,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
         except OSError:
             raise RuntimeError("Could not start Codex CLI in the session workspace.") from None
@@ -210,8 +232,11 @@ class CodexRunner:
             await asyncio.wait((io, interrupt), return_when=asyncio.FIRST_COMPLETED)
             if turn.interrupt.is_set():
                 raise TaskInterrupted()
-            output, _ = io.result()
+            output, diagnostics = io.result()
             if process.returncode:
+                # Codex diagnostics can contain private paths and provider data.
+                if b"failed to load AGENTS.md instructions" in diagnostics:
+                    raise RuntimeError("Codex could not load project instructions for this session workspace.")
                 raise RuntimeError(
                     f"Codex CLI exited with status {process.returncode}. "
                     "Check Codex authentication, model access, and saved session availability."
@@ -252,17 +277,20 @@ class CodexRunner:
             workspace = Path(workspace_path).resolve()
             bridge = nullcontext((None, None))
             if platform is not None and post_fn is not None:
-                require_managed_hook()
+                if not self._local_terminal:
+                    require_managed_hook()
                 bridge = approval_bridge(
                     thread_id, workspace, platform, post_fn,
                     additional_dirs=tuple(ADDITIONAL_DIRS),
+                    local_terminal=self._local_terminal,
                 )
             try:
                 async with bridge as (approval_env, scratch):
                     output = await self._invoke(
                         turn, workspace, prompt, resume_id,
                         reasoning_effort="none" if effort == "off" else effort,
-                        approval_env=approval_env, platform=platform, scratch=scratch,
+                        approval_env=approval_env, platform=platform,
+                        scratch=None if self._local_terminal else scratch,
                     )
             except OSError:
                 raise RuntimeError("Could not open the Codex approval socket.") from None

@@ -105,22 +105,32 @@ sets the Codex model. When omitted, the CLI selects it. AgentGate records a
 Codex conversation ID per bot thread so replies can resume after a restart.
 Codex keeps the transcript in its local session store.
 
-Codex resolves known directories and reports the active Git branch through
-the read-only MCP tool `lookup_directory`. Native shell commands and patches
-use a managed `PreToolUse` hook. With auto-approval off, AgentGate posts each
-proposed action in the originating chat and waits for `yes` or `no` before
-Codex proceeds.
+Ask Codex to run commands in a normal chat message, for example
+`@bot run git status in my-repo`. Codex uses `lookup_directory` to find
+configured project directories and their active Git branches.
 
-Codex can write in the session workspace and inspect configured
-`ADDITIONAL_DIRS`. Its native tool sandbox disables network access. Use
-`CODEX_SHELL_READ_DIRS` for specific read-only toolchain installations outside
-the workspace, such as a local Node installation.
+- `CODEX_SANDBOX_MODE=local` (default) runs approved terminal commands on the
+  AgentGate host as the bot's OS user. The initial working directory can
+  be the session workspace or a directory in `ADDITIONAL_DIRS`. Commands use
+  the OS user's filesystem and network permissions, including access to local
+  checkouts and Git credentials. AgentGate handles approval directly in this
+  mode without the managed Codex hook.
+- `CODEX_SANDBOX_MODE=workspace` uses a network-disabled native sandbox.
+  Codex can write in the session workspace and inspect `ADDITIONAL_DIRS`.
+  Set `CODEX_SHELL_READ_DIRS` for external read-only toolchain directories.
+  Install the managed hook below to approve native shell commands and patches.
+
+AgentGate posts proposed actions in the originating chat and waits for
+`yes` or `no` when auto-approval is off. Set the mode in `.env` and restart
+AgentGate to change it.
 
 Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` skip the chat
 prompt for upcoming Codex actions in that conversation, including during an
 active turn. Path and blocked-pattern checks still apply. `autoapprove off`
 restores prompts. A restart starts the bot with prompts enabled.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+
+#### Managed hook for workspace mode
 
 Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
 from the same AgentGate checkout you run. For the configuration below:
@@ -160,7 +170,8 @@ onFailure = "block"
 Managed requirements apply host-wide. This configuration gates Bash and
 patches on the AgentGate approval bridge and uses one-shot shell execution.
 Restart AgentGate after deploying the branch and installing the hook. The
-runner checks the installed policy and helper before starting a chat turn.
+runner checks the installed policy and helper before starting a chat turn
+in workspace mode.
 [Codex managed hook setup](https://learn.chatgpt.com/docs/hooks#managed-hooks-from-requirementstoml)
 
 Use `/reasoning low|medium|high` in Telegram or `@bot reasoning low|medium|high`

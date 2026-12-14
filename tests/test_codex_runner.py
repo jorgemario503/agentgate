@@ -22,9 +22,11 @@ SESSION_ID = "0199a213-81c0-7800-8aa1-bbab2a035a53"
 
 @pytest.fixture
 def fake_codex(tmp_path, monkeypatch):
+    monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", "workspace")
     monkeypatch.setattr("runners.codex.require_managed_hook", lambda: None)
     codex = tmp_path / "codex"
     codex.write_text(f"#!{sys.executable}\n" + """
+import asyncio
 import json
 import os
 from pathlib import Path
@@ -44,10 +46,44 @@ if prompt.startswith("hold "):
     prompt = prompt.removeprefix("hold ")
 if prompt == "wait":
     time.sleep(60)
+if (
+    'default_permissions="agentgate_no_native_tools"' in sys.argv
+    and (Path.cwd().parent / "AGENTS.md").exists()
+    and "project_doc_max_bytes=0" not in sys.argv
+):
+    print("failed to load AGENTS.md instructions: private workspace path", file=sys.stderr)
+    sys.exit(1)
+if prompt == "fail-project-instructions":
+    print("failed to load AGENTS.md instructions: private workspace path", file=sys.stderr)
+    sys.exit(1)
 if prompt == "fail":
     print("private upstream error", file=sys.stderr)
     sys.exit(5)
 answer = "Done"
+if prompt.startswith("terminal "):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    config = dict(arg.split("=", 1) for arg in sys.argv if arg.startswith("mcp_servers.agentgate_directories."))
+    prefix = "mcp_servers.agentgate_directories."
+    assert json.loads(config[prefix + "tools.run_terminal.approval_mode"]) == "approve"
+    cwd, command = prompt.removeprefix("terminal ").split("|", 1)
+    if command == "generated blocked command":
+        command = "printf 'git reset --hard'"
+
+    async def call_terminal():
+        params = StdioServerParameters(
+            command=json.loads(config[prefix + "command"]),
+            args=json.loads(config[prefix + "args"]),
+            cwd=json.loads(config[prefix + "cwd"]),
+            env={name: os.environ[name] for name in json.loads(config[prefix + "env_vars"])},
+        )
+        async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
+            await client.initialize()
+            result = await client.call_tool("run_terminal", {"command": command, "cwd": cwd})
+            return json.loads(result.content[0].text)
+
+    answer = json.dumps(asyncio.run(call_terminal()))
 if prompt.startswith("shell "):
     cwd, command = prompt.removeprefix("shell ").split("|", 1)
     if command == "generated blocked command":
@@ -111,7 +147,10 @@ def test_codex_uses_stdin_and_resumes_only_its_own_session(fake_codex):
         invocation = json.loads(fake_codex.read_text())
         assert invocation["prompt"] == prompt
         argv = invocation["argv"]
-        assert argv[:4] == ["exec", "--sandbox", "read-only", "--ignore-user-config"]
+        assert argv[0] == "exec"
+        assert 'default_permissions="agentgate_no_native_tools"' in argv
+        assert 'permissions.agentgate_no_native_tools={filesystem={"/"="deny"},network={enabled=false}}' in argv
+        assert "--ignore-user-config" in argv
         assert 'approval_policy="never"' in argv
         assert {"shell_tool", "hooks", "plugins", "apps"} <= set(argv)
         assert argv[-3:] == ["--model", "example-model", "-"]
@@ -198,6 +237,10 @@ def test_codex_errors_stay_in_the_runner_boundary(fake_codex):
         with pytest.raises(RuntimeError, match="exited with status 5") as exc:
             await runner.run_prompt("chat", workspace, "fail", None, None)
         assert "private upstream error" not in str(exc.value)
+
+        with pytest.raises(RuntimeError, match="could not load project instructions") as exc:
+            await runner.run_prompt("chat", workspace, "fail-project-instructions", None, None)
+        assert "private workspace path" not in str(exc.value)
         with pytest.raises(RuntimeError, match="did not return a complete reply"):
             await runner.run_prompt("chat", workspace, "incomplete", None, None)
         assert not runner.has_client("chat")
@@ -432,6 +475,70 @@ def test_codex_native_shell_waits_for_chat_and_checks_policy_with_autoapproval(f
             assert (await invoke("git status", workspace.parent))[0] == "deny"
             assert (await invoke("git status --short"))[0] == "allow"
             assert not posted.is_set()
+        finally:
+            disable_auto_approve(thread)
+
+    asyncio.run(scenario())
+
+
+def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_codex, monkeypatch):
+    async def scenario():
+        root = fake_codex.parent.resolve()
+        workspace = root / "workspace"
+        workspace.mkdir()
+        (root / "AGENTS.md").write_text("Parent repository instructions.")
+        project = root / "project"
+        project.mkdir()
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        monkeypatch.setattr("runners.codex.ADDITIONAL_DIRS", [str(project)])
+        monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", "local")
+        monkeypatch.setenv("SLACK_BOT_TOKEN", "must-not-be-inherited")
+
+        def reject_managed_hook():
+            raise RuntimeError("No managed host policy")
+
+        monkeypatch.setattr("runners.codex.require_managed_hook", reject_managed_hook)
+        runner = await select_runner("codex")
+        platform = PlatformConfig(SessionStore(root / "sessions"))
+        posted = asyncio.Queue()
+        thread = "local-terminal"
+        command = 'test -z "$SLACK_BOT_TOKEN" && printf work > result.txt && git status --short'
+
+        async def invoke(args=command, cwd=project):
+            answer, _ = await runner.run_prompt(
+                thread, str(workspace), f"terminal {cwd}|{args}", None, posted.put, platform=platform,
+            )
+            return json.loads(answer)
+
+        for reply in ("no", "yes"):
+            task = asyncio.create_task(invoke())
+            approval = await asyncio.wait_for(posted.get(), timeout=10)
+            assert str(project) in approval and "git status --short" in approval
+            assert not (project / "result.txt").exists()
+            assert try_resolve(thread, reply)
+            result = await asyncio.wait_for(task, timeout=10)
+            if reply == "no":
+                assert "declined" in result["error"]
+            else:
+                assert result["exit_code"] == 0
+                assert "?? result.txt" in result["output"]
+        assert (project / "result.txt").read_text() == "work"
+        assert not (workspace / "result.txt").exists()
+
+        enable_auto_approve(thread)
+        try:
+            assert "blocked" in (await invoke("generated blocked command"))["error"]
+            assert "blocked" in (await invoke("pwd", root))["error"]
+            turn = asyncio.create_task(invoke("printf '%s' \"$$\" > shell.pid; sleep 20"))
+            async with asyncio.timeout(10):
+                while not (project / "shell.pid").is_file() or not (project / "shell.pid").stat().st_size:
+                    await asyncio.sleep(0.02)
+            pid = int((project / "shell.pid").read_text())
+            assert await runner.cancel(thread)
+            with pytest.raises(TaskInterrupted):
+                await asyncio.wait_for(turn, timeout=10)
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
         finally:
             disable_auto_approve(thread)
 
