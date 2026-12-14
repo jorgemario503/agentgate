@@ -4,6 +4,9 @@ This index lists open specifications. Earlier designs and milestone evidence rem
 directory for reference. Current setup and runtime behavior live in `README.md`,
 `ARCHITECTURE.md`, and the operator guides in `docs/`.
 
+Use [What to review](SPEC-007-agentdb-governed-memory/status.md#what-to-review)
+to find the milestone or harness phase that owns a change and its next acceptance check.
+
 | Spec | Status | Entry point |
 |---|---|---|
 | SPEC-007 — AgentDB governed memory (parent assets, passive observation, discovery) | **M01 prototype accepted, M02 first live sample verified, M03 merged, M04 scoped discovery tested locally** | [`SPEC-007-agentdb-governed-memory/status.md`](SPEC-007-agentdb-governed-memory/status.md) |

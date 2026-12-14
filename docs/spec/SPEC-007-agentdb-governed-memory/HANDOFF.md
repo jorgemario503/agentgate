@@ -3,6 +3,9 @@
 **Updated:** 2026-12-10 · **Spec version:** 1.0 · **State:** M01 prototype accepted, M02 first live capture verified, M03 cleanup merged with rollout unverified, M04 open
 **Entry point for a fresh agent:** `docs/spec/SPEC-007-agentdb-governed-memory/spec.md`
 
+For a quick review, start with [What to review](status.md#what-to-review).
+It maps each SPEC-007 milestone and harness workstream to its acceptance check.
+
 > **Read in this order:** this file → `status.md` → `spec.md` (contracts and amendments) →
 > `plan.md` → the milestone reports you need. Do not read the M02 attempt directory end to end;
 > §4 below says which files still carry unique evidence.

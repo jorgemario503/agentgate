@@ -26,11 +26,13 @@ and discovery criteria are tracked in the [handoff](HANDOFF.md).
 
 The test drives a DeepInfra runner through four scripted Read calls, closes it,
 reopens the AgentDB store and conversation, and queries the same `failure_index`
-handler. The replay arm verifies the evidence file digest and checks that each
-saved call and result matches a unique occurrence in the retained transcript.
-It then reconstructs the execution log for the existing classifier.
+handler. With an attested turn ID and exact archive reference supplied by the
+fixture host, the runner reads the AgentDB asset as its own agent identity,
+verifies the archive digest, and matches saved calls and results to unique
+transcript occurrences. The existing classifier consumes those receipts. The
+test also runs the original offline replay as an independent comparison.
 
-| Fixture outcome | Restarted runner | Offline replay |
+| Fixture outcome | Restarted runner without a binding | Bound runner and offline replay |
 |---|---|---|
 | Successful call quotes `error:` | Reported as a failure | Omitted from the failure index |
 | Failed call has no error marker | Missed | Reported as unresolved |
@@ -42,13 +44,16 @@ Offline replay matched the live index before restart. Run it with:
 python -m pytest -q tests/test_memory_end_to_end.py::test_failure_index_restart_pilot_replays_saved_evidence
 ```
 
-This measures classification on a controlled fixture. It leaves runtime behavior
-and the bundled bot policy intact. The temporary AgentDB policy grants the
-fixture identity read access to experience records. Production integration needs
-a trusted logical-session binding and authorized reads. A thread address can be
+The test verifies fallback for a denied reader, wrong turn, missing or altered
+archive, and ambiguous transcript occurrences. A local run measured about
+0.04 ms for transcript classification and 0.98 ms for the bound lookup, including
+AgentDB access, file reads, digest verification, and matching. These are one
+small fixture's timings. The standard bot still has no binding and uses
+transcript fallback. Production integration needs a trusted logical-session
+binding and authorized reads. A thread address can be
 reused, so matching transcript text or tool IDs alone cannot establish that
-binding. The pilot leaves task improvement, archive growth in production, lookup
-overhead, and scoped knowledge discovery unmeasured.
+binding. The pilot leaves task improvement, archive growth and representative
+lookup overhead in production, and scoped knowledge discovery unmeasured.
 
 ## M04 scoped knowledge discovery pilot
 
@@ -119,13 +124,17 @@ hand-written instruction. M04 proceeds without a maintainer-curated registry.
 
 ## M04 remaining work and harness dependencies
 
-1. **Replay the evidence offline.** Use representative, automatically captured
-   tool outcomes from authorized copies of saved sessions. Compare the
-   restarted `failure_index` transcript fallback with an evidence-backed
-   index. Report missed failures, false positives, successful retry
-   resolution, unknown outcomes, and lookup latency. Exercise denied,
-   missing, and ambiguous evidence. Archive durability under AC-13 supplies
-   the input to this replay. It leaves runtime recovery as a separate check.
+The [status page](status.md#operational-follow-up) records the preliminary
+five-session replay. Keep the offline result separate from runner-path
+validation and live rollout.
+
+1. **Evaluate the runner lookup on representative histories.** Use authorized
+   copies of saved sessions with automatically captured tool outcomes. Compare
+   the restarted `failure_index` transcript fallback with an evidence-backed
+   lookup. Report missed failures, false positives, successful retry resolution,
+   and unknown outcomes. Exercise denied, missing, and ambiguous evidence.
+   Measure end-to-end latency including archive reads and receipt matching.
+   Archive durability under AC-13 supplies the evidence for this check.
 2. **Verify both runtime bindings before rollout.** Evidence recovery requires
    an authorized read and a trusted logical-session identity. Knowledge
    discovery requires a trusted work-item repository and task, as exercised
@@ -143,7 +152,7 @@ hand-written instruction. M04 proceeds without a maintainer-curated registry.
 
 Reuse the existing turn archive and receipts across this work and the
 [harness roadmap](../../open-model-harness-reliability-and-optimization.md#relationship-to-spec-007).
-M04 can run the offline replay ahead of live tag validation, broader
+M04 can validate the read-only lookup ahead of live tag validation, broader
 provider metering, or a router or controller. Harness Phase 3 can use the
 same replay findings to identify which receipts support a later
 decision. That phase has its own behavioral-equivalence and cost criteria.

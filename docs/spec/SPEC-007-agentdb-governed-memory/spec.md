@@ -1,6 +1,7 @@
 # SPEC-007 — AgentDB governed memory (parent assets, passive observation, discovery)
 
 **Status:** M01 prototype accepted, M02 merged with first live capture verified on DeepInfra, M03 cleanup merged with rollout unverified, M04 open. See [current status](status.md).
+**Review guide:** [What to review](status.md#what-to-review) maps spec milestones and adjacent harness phases to their evidence and next acceptance checks.
 **Evidence base:** [`../agentdb-runtime-assessment.md`](../agentdb-runtime-assessment.md) @ `b59cb3f`.
 **Supersedes as governing input:** [`../agentdb-scoped-learned-knowledge.md`](../agentdb-scoped-learned-knowledge.md)
 (not deleted; its deferred milestones are re-scoped here, its open questions stay open on its own record).
