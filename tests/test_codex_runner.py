@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -157,6 +158,7 @@ def test_codex_uses_stdin_and_resumes_only_its_own_session(fake_codex):
         assert 'permissions.agentgate_no_native_tools={filesystem={"/"="deny"},network={enabled=false}}' in argv
         assert "--ignore-user-config" in argv
         assert 'approval_policy="never"' in argv
+        assert 'approvals_reviewer="user"' in argv
         assert {"shell_tool", "hooks", "plugins", "apps"} <= set(argv)
         assert argv[-3:] == ["--model", "example-model", "-"]
         assert "resume" not in argv
@@ -617,6 +619,7 @@ def test_codex_managed_hook_matches_documented_policy(tmp_path, monkeypatch):
     readme = codex_permissions._HOOK_SCRIPT.parents[1].joinpath("README.md").read_text()
     config = readme.split("```toml\nallow_managed_hooks_only", 1)[1].split("```", 1)[0]
     config = ("allow_managed_hooks_only" + config).replace("/etc/codex/hooks", str(tmp_path))
+    assert tomllib.loads(config).get("allowed_approvals_reviewers") is None
     requirements = tmp_path / "requirements.toml"
     helper = tmp_path / codex_permissions._HOOK_SCRIPT.name
     monkeypatch.setattr(codex_permissions, "_REQUIREMENTS", requirements)
