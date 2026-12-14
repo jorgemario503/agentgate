@@ -125,10 +125,16 @@ For each authorized milestone:
 3. Implement only the milestone's approved scope, preserving traceability to requirement IDs. Update affected canonical repository documentation alongside code; prefer existing documents and identify any remaining knowledge-promotion obligations.
 4. Run specified checks. Report failed, skipped, and unavailable checks accurately; never claim a test ran when it did not.
 5. Write `implementation-report.md` with summary, changed files, requirement coverage, test commands/results, risks, deviations, open questions, and exact review commit hash.
-6. Hand off a stable commit/PR for independent review. Do not mark the milestone approved.
+6. Hand off a stable commit/PR for independent review. Use the [reviewer's map](#reviewers-map) when workstreams overlap. Do not mark the milestone approved.
 7. Submit an **explicit** `milestone_submit` handoff referencing the approved milestone and an immutable candidate commit. A final chat message alone must not initiate a review. The tool must only request a coordinator-managed transition; it must not spawn a reviewer or authorize a workflow by itself.
 
 If an unresolved decision materially affects correctness, security, product behavior, or scope, stop that portion of work and request a human decision. Continue only independent, unblocked work.
+
+### Reviewer's map
+
+When a handoff crosses workstreams or several milestones share evidence, maintain a short **What to review** section in the spec's `status.md`. Use one row per active workstream. In each row, name the owning spec milestone or roadmap phase, link to the governing acceptance criterion and strongest available evidence, state what that evidence verifies, and name one next acceptance check or explicit blocker. If workstreams share evidence, state what it establishes for each criterion. Distinguish offline replay, live validation, and recorded acceptance.
+
+Refresh the relevant row when preparing the handoff and link to it from the human-readable handoff or implementation report. For a single-milestone handoff, a sentence in the existing report can carry the same pointers. Use the map to find the governing requirements and evidence for the immutable candidate. The approved specification, structured handoff, and recorded gate decision retain their existing authority.
 
 ## Phase 4 — Independent review
 

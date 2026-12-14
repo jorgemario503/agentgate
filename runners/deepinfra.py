@@ -2128,17 +2128,34 @@ class DeepInfraRunner:
             holder_client = _index_holder.get("client")
             if holder_client is None:
                 return FailureIndex()
+            executions = holder_client._executions
+            if self._agentdb is not None:
+                try:
+                    binding = self._verified_restart_evidence_binding(thread_id, workspace_path, store.base)
+                    if binding is not None:
+                        from core.memory.restart_evidence import read_restart_receipts
+
+                        recovered = read_restart_receipts(
+                            self._agentdb, agent_id=self._agent_id, session_id=thread_id,
+                            binding=binding, history_dir=history_store.directory,
+                            messages=holder_client.messages,
+                        )
+                        live = executions.snapshot()
+                        live_ids = {record.tool_call_id for record in live}
+                        executions = ExecutionLog()
+                        for record in recovered:
+                            if record.tool_call_id not in live_ids:
+                                executions.record(record)
+                        for record in live:
+                            executions.record(record)
+                except Exception:
+                    # Optional evidence must not prevent transcript fallback.
+                    executions = holder_client._executions
             records = build_failure_records(
                 holder_client.messages,
                 session_id=thread_id,
                 workspace_id=workspace_path,
-                # Structured outcomes from this client's executions, keyed by the
-                # same tool_call_id the archive uses. When a record is present,
-                # unambiguous and describes a real outcome, it decides; otherwise
-                # classification falls back to the text scan exactly as before.
-                # In-memory only — after a restart the log is empty and the
-                # fallback applies, which is the pre-existing behaviour.
-                executions=getattr(holder_client, "_executions", None),
+                executions=executions,
             )
             return FailureIndex(records)
 
@@ -2280,6 +2297,16 @@ class DeepInfraRunner:
         except Exception:
             # Guidance is optional: never cost a turn.
             return ""
+
+    def _verified_restart_evidence_binding(
+        self, thread_id: str, workspace_path: str, store_base: str,
+    ) -> tuple[str, str] | None:
+        """Host-attested (turn ID, archive reference) for this logical session.
+
+        The standard bot path has no durable logical-session attestation. Leave
+        recovery off unless a trusted host supplies the exact immutable evidence.
+        """
+        return None
 
     def _verified_work_item_binding(
         self, thread_id: str, workspace_path: str, store_base: str,
