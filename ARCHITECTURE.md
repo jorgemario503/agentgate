@@ -61,7 +61,9 @@ would also need belongs in `core/`.
 | `cache_key.py` | Provider allowlist for session-scoped prompt cache keys. |
 | `approvals.py` | The async approval/answer gate and the in-memory auto-approve set. |
 | `commands.py` | `CommandSpec` registry, `parse_command`, `dispatch`, and every command implementation. |
-| `agentdb.py` | Optional governed-memory integration surface. |
+| `agentdb.py` | Governed-memory startup, enabled by default, and shared runner delegation. |
+| `memory/` | Structured tool observation, durable turn records, and parent-asset contracts. |
+| `handoff/usage.py` | Provider usage normalization and inference-attempt identity for the existing usage sink. |
 | `reasoning/` | Static registry of per-model reasoning parameter shapes plus resolution. |
 
 Nothing in `core/` may import from `bots/`. Runners are reached through the
@@ -77,6 +79,7 @@ AgentDB methods). Every backend implements it:
 | Runner | Backend | Permission gate |
 |---|---|---|
 | `claude.py` | Claude Agent SDK (spawns the local `claude` CLI) | SDK `can_use_tool` callback |
+| `codex.py` | Local Codex CLI (`codex exec --json`) | Managed native shell and patch hook |
 | `deepinfra.py` | DeepInfra (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `fireworks.py` | Fireworks (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `local.py` | Ollama / MLX / llama.cpp (raw `httpx`) | tool-call loop, before execution |
@@ -86,6 +89,33 @@ override, so neither needs a vendor SDK. `local.py` deliberately keeps raw
 `httpx`: it targets arbitrary OpenAI-compatible servers of varying strictness,
 and the reasoning payload already passes `extra_body` as a plain body key,
 which would collide with the SDK's own `extra_body` parameter.
+
+Codex reads the prompt from stdin and returns the final agent message and
+conversation ID as JSON events. AgentGate tags the ID in its session registry
+and passes it back to Codex on resume. Codex stores the transcript and handles
+its own conversation history. A managed `PreToolUse` hook relays native
+shell commands and workspace patches to AgentGate over an authenticated
+turn-scoped socket. AgentGate validates the proposed action and uses
+`core/approvals.py` to wait for the chat reply when auto-approval is off.
+Codex executes approved actions in a network-disabled sandbox. Its
+one-shot shell and native patch tools are exposed directly so waiting for
+approval keeps the turn open. The directory MCP server exposes the
+read-only `lookup_directory` tool.
+
+### DeepInfra execution evidence
+
+The request ID joins the SDK attempt in `UsageRecord` to any protocol
+rejection and to tool receipts produced in response. A later rejected request
+also identifies the tool results it actually sent, their transformations,
+and the tool schema fingerprints. Slack records delivery separately, keyed
+by the incoming message ID. Tool execution, protocol acceptance, and
+delivery each have their own outcome.
+
+The usage sink handles accounting for managed runners. Standalone DeepInfra
+sessions use the session audit. The tool evidence archive holds detailed
+receipts, and the incident audit carries references, verdicts, and counts.
+See the [operator procedure](docs/runner-surface-contract.md#trace-a-deepinfra-incident)
+and [harness backlog](docs/open-model-harness-reliability-and-optimization.md#phased-backlog-and-acceptance).
 
 ### Prompt assembly
 
@@ -111,10 +141,10 @@ The text itself comes from `prompts/*.md` (`base.md`, `hard_rules.md`,
 `resume.md`, `summary.md`), relocatable via `AGENTGATE_PROMPTS_DIR`. Leading
 `#` comment lines are stripped and never reach the model. A missing, empty, or
 unreadable file falls back to a named `FALLBACK_*` constant — never to an empty
-prompt, which would silently drop the hard rules. **All four runners read these
-files**, Claude included: `hard_rules.md` is appended to Claude's preset prompt
-as well as folded into the open-model base prompt, so one edit reaches every
-backend.
+prompt, which would silently drop the hard rules. Every backend reads
+`hard_rules.md`. Claude appends it to its preset prompt, the open-model runners
+fold it into their base prompt, and Codex applies it through developer
+instructions alongside `prompts/codex.md`.
 
 ### Session state and resume
 
@@ -153,8 +183,8 @@ only when absent silently discarded every freshly built prompt.
 ### Turn context injection
 
 > **Source of truth:** [`docs/injection-ground-truth.md`](docs/injection-ground-truth.md) holds
-> the complete asset table, the ownership rule (agentdb generates, AgentGate decides
-> prevalence), the open-model/Claude and Slack/Telegram/WhatsApp splits, and the compression
+> the complete asset table, how AgentGate routes AgentDB context,
+> the open-model/Claude and Slack/Telegram/WhatsApp splits, and the compression
 > matrix. This section expands it; where they differ, the ground truth wins.
 
 `core/injection.py` decides what extra context a turn carries. Producers emit
@@ -169,8 +199,9 @@ silently replace another.
 | agentgate | `repo_map` | session boundary |
 | agentgate | `skills_nudge` | every turn |
 | agentdb | `memory_records` | every turn |
-| agentdb | `compaction_summary` | session resume |
+| agentdb | `compaction_summary` | excluded from generic recall |
 | agentdb | `compaction_checkpoint` | never |
+| agentgate via agentdb | `turn_experience` | excluded from generic recall |
 | agentdb | `workspace` | session boundary |
 | agentdb | `work_context` | every turn |
 
@@ -186,21 +217,29 @@ That matters most for Telegram and WhatsApp: their address — and therefore the
 provider cache key — is permanent, so per-session text in the system prompt would
 mutate a long-lived cache lineage at every session start.
 
-AgentDB's assets are split by **what a record describes**, not by which call
-returned it: one retrieval pass mixes all four families. The record key is the
-only reliable classifier — the store's `kind` column is `source` for every row,
-so it cannot tell a compaction checkpoint from an episodic fact.
+AgentGate uses key prefixes to route or exclude recalled records. AgentDB also
+stores a record kind, including `derived_canonical` and `turn_experience`.
 
 | Key prefix | Family | Why that scope |
 |---|---|---|
 | `memory/episodic/` | episodic | written about this session's own work; answers a question |
 | `memory/canonical/` | canonical | derived memory, query-relevant by construction |
-| `memory/compaction/summary/<sid>` | handover note | describes the session's past; useful only to a process that lost the transcript |
+| `memory/compaction/summary/<sid>` | handover note | excluded from generic recall. A resume uses its retained transcript handoff when available. |
 | `memory/compaction/checkpoint/<sid>` | tombstone | carries no content — verified against a real store, where all 16 rows were pure `{"type": "checkpoint"}` stubs |
+| `memory/experience/<session-slug>/turn-<turn-id>` | passive tool-outcome record | written after tool evidence is saved on DeepInfra, Fireworks, and Local. Excluded from generic recall on all four runners. |
+| `memory/knowledge/<repository>/<kind>/<slug>` | reusable knowledge with evidence references | excluded from generic recall. The DeepInfra pilot delivers authorized records to the per-turn memory block when the host verifies the repository and task. |
 
-Checkpoints are declared `NEVER` rather than silently dropped, so the table says
-what happens to them. Summaries are `SESSION_RESUME`: repeating a handover note
-on every turn of a live session is the same noise as the stubs.
+The platform session base, runner, thread, and transport message ID identify
+an incoming turn. Hosts without a message ID get a generated turn ID. Each
+experience record points to a content-addressed evidence file independent of
+prompt history. Its message indexes refer to captured tool call and result
+pairs in that file. Prompt trimming and compaction continue to affect the
+conversation history only.
+
+Checkpoints are declared `NEVER`. `core/injection.py` retains a `SESSION_RESUME`
+scope for a compaction summary supplied by a caller. The runners' shared recall
+policy filters stored summaries before they reach that assembly path. Recovery
+of a missing transcript handoff is deferred.
 
 ### Session-scoped cache keys
 

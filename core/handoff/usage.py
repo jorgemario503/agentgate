@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import math
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Optional
 
@@ -33,7 +34,7 @@ log = logging.getLogger(__name__)
 #: Fields that carry a token count.
 _COUNT_FIELDS = (
     "prompt_tokens", "completion_tokens", "total_tokens",
-    "cached_tokens", "cache_write_tokens",
+    "cached_tokens", "cache_write_tokens", "reasoning_tokens",
 )
 
 
@@ -71,6 +72,24 @@ class UsageContext:
 
 
 @dataclass(frozen=True)
+class InferenceAttempt:
+    """Identity of one dispatched request within a logical inference step.
+
+    Routing choices and execution decisions can reference these IDs. A step
+    that skips inference has no attempt and therefore emits no usage record.
+    """
+
+    request_id: str
+    inference_id: str
+    sequence: int
+    purpose: str
+    turn_id: str | None = None
+    message_id: str | None = None
+    dispatch_route: str | None = None
+    retry_of_request_id: str | None = None
+
+
+@dataclass(frozen=True)
 class UsageRecord:
     """One provider response's consumption, attributed to a caller context.
 
@@ -104,6 +123,14 @@ class UsageRecord:
     ts_start: Optional[float] = None
     ts_end: Optional[float] = None
     error: Optional[str] = None
+    inference: InferenceAttempt | None = None
+    completion_id: str | None = None
+    provider_request_id: str | None = None
+    finish_reason: str | None = None
+    elapsed_ms: float | None = None
+    reasoning_tokens: int | None = None
+    #: Estimate reported by the provider, separate from measured token counts.
+    provider_estimated_cost: float | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -142,6 +169,16 @@ def _as_int(value: Any) -> Optional[int]:
     return None
 
 
+def _provider_cost(value: Any) -> float | None:
+    if type(value) not in (int, float) or value < 0:
+        return None
+    try:
+        amount = float(value)
+    except OverflowError:
+        return None
+    return amount if math.isfinite(amount) else None
+
+
 def normalize_usage(
     data: Any,
     *,
@@ -153,6 +190,9 @@ def normalize_usage(
     ts_start: Optional[float] = None,
     ts_end: Optional[float] = None,
     context: Optional[UsageContext] = None,
+    inference: InferenceAttempt | None = None,
+    provider_request_id: str | None = None,
+    elapsed_ms: float | None = None,
 ) -> UsageRecord:
     """Project a provider response dict into a :class:`UsageRecord`.
 
@@ -175,6 +215,15 @@ def normalize_usage(
     for field, key in _DETAIL_KEYS:
         values[field] = _as_int(details.get(key))
 
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict):
+        values["reasoning_tokens"] = _as_int(details.get("reasoning_tokens"))
+    completion_id = data.get("id") if isinstance(data, dict) else None
+    choices = data.get("choices") if isinstance(data, dict) else None
+    finish_reason = (
+        choices[0].get("finish_reason")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+    )
     ctx = context or UsageContext()
     return UsageRecord(
         runner=runner,
@@ -188,6 +237,12 @@ def normalize_usage(
         ts_start=ts_start,
         ts_end=ts_end,
         error=error,
+        inference=inference,
+        completion_id=completion_id if isinstance(completion_id, str) else None,
+        provider_request_id=provider_request_id if isinstance(provider_request_id, str) else None,
+        finish_reason=finish_reason if isinstance(finish_reason, str) else None,
+        elapsed_ms=elapsed_ms,
+        provider_estimated_cost=_provider_cost(usage.get("estimated_cost")),
         **values,
     )
 
@@ -230,7 +285,7 @@ def with_estimate(record: UsageRecord, **estimated_counts: Optional[int]) -> Usa
         record, estimated=True, estimated_fields=tuple(sorted(derived)), **updates)
 
 
-#: A sink receives one record per provider response.
+#: A sink receives one record per metered provider attempt.
 UsageSink = Callable[[UsageRecord], None]
 
 
@@ -245,7 +300,7 @@ def safe_emit(sink: Optional[UsageSink], record: UsageRecord) -> None:
     try:
         sink(record)
     except Exception as exc:  # noqa: BLE001 - deliberately broad, telemetry only
-        log.warning("usage sink failed (%s): %s", type(exc).__name__, exc)
+        log.warning("usage sink failed (%s)", type(exc).__name__)
 
 
 @dataclass(frozen=True)
@@ -268,6 +323,7 @@ class UsageAggregate:
     total_tokens: Optional[int] = None
     cached_tokens: Optional[int] = None
     cache_write_tokens: Optional[int] = None
+    reasoning_tokens: Optional[int] = None
     #: Provider-reported subtotals. ``None`` when nothing was reported for that count;
     #: ``0`` when the provider reported zero. Never coalesced.
     reported_prompt_tokens: Optional[int] = None
@@ -275,12 +331,14 @@ class UsageAggregate:
     reported_total_tokens: Optional[int] = None
     reported_cached_tokens: Optional[int] = None
     reported_cache_write_tokens: Optional[int] = None
+    reported_reasoning_tokens: Optional[int] = None
     #: Estimated subtotals, kept apart from reported ones for the same reason.
     estimated_prompt_tokens: Optional[int] = None
     estimated_completion_tokens: Optional[int] = None
     estimated_total_tokens: Optional[int] = None
     estimated_cached_tokens: Optional[int] = None
     estimated_cache_write_tokens: Optional[int] = None
+    estimated_reasoning_tokens: Optional[int] = None
 
 
 def aggregate_usage(records: Iterable[UsageRecord]) -> UsageAggregate:

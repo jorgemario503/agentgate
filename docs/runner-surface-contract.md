@@ -112,11 +112,10 @@ Note `context` covers what used to be four flat modules; the M1 grouping moved `
 `cache_key`, `tool_pipeline` and `tool_compression` inside it. The orchestrator does not name
 either shape — it gets them transitively.
 
-`memory` was added when passive structured observation (SPEC-007 M02) began recording turn
-experiences from `ToolResult` facts. It is imported once per runner at module level and is a
-write-side dependency only. It is standard-library only — no model call, no inference —
-and it is a *write-side* dependency: it never contributes to a provider request. A runner that
-omits it loses observation, not functionality.
+`memory` records turn experience from structured `ToolResult` facts in DeepInfra, Fireworks,
+and Local. It uses the standard library and calls AgentDB through the runner's bound client.
+The shared recall policy imports the experience key prefix from this package and excludes
+those records from generic model recall on all runners.
 
 `injection` was added when turn-context assembly moved out of the three open-model runners into one
 module. It declares which producer contributes which context, and at what scope (session boundary
@@ -144,7 +143,7 @@ Installing `agentgaterunner` pulls these automatically — they are base depende
 | Package | Why it stays an extra |
 |---|---|
 | `claude-agent-sdk` | `runners/claude.py` imports it at module level, so **that module cannot be imported** without it — but `runners/__init__.py` is empty and only the bots import `claude.py`, lazily. The orchestrator never touches it. Verified: absent in a clean install, all three open runners imported fine. |
-| `agentdatabase` | Imported **lazily inside a function** (`core/agentdb.py`), so the runners run without it; governed memory degrades to disabled |
+| `agentdatabase>=0.11.0` | The `full` extra includes it. A host running with memory disabled can import and use the open-model runners without it. AgentGate bot startup reports a missing dependency when governed memory is enabled. |
 
 **Consequence for the orchestrator:** `claude-agent-sdk` must **not** be listed as a requirement of
 an open-model-only deployment, and `agentdatabase` is required only if governed memory is enabled.
@@ -163,6 +162,10 @@ an open-model-only deployment, and `agentdatabase` is required only if governed 
 
 Constraints 1–4 are configuration. Constraint 5 is a rule nothing currently enforces
 (recorded as an accepted limitation in the orchestrator's master spec).
+
+For a host that enables passive capture with a custom AgentDB policy, grant
+`can_write` on `memory/experience/` to the capturing agent. The bundled policy
+keeps read access separately authorized. See the [AgentDB setup](../README.md#agentdb-governed-memory--enabled-by-default).
 
 ---
 
@@ -210,13 +213,45 @@ A change to anything in §3 is neither, by definition.
 ### Verify DeepInfra in use
 
 1. Record the deployed commit, endpoint, model ID, observation dates, and counts of tool-using turns. Compare the recovery build with the previous behavior on comparable workloads. Include long sessions with follow-up tool calls, since a short synthetic exchange can succeed while the original failure remains intermittent.
-2. Review the `dsml_leak` and `bare_angle_flood` session audit events. For each affected turn, record whether it recovered on retry or ended in one visible failure, how many extra requests it used, and whether any completed tool ran again. Correlate using the provider completion ID and attempt number. Keep prompts, response text, and tool arguments out of rollout records.
+2. Use the [incident procedure](#trace-a-deepinfra-incident) on the next naturally occurring rejection. For each affected turn, record whether it recovered on retry or ended in a visible failure, how many extra requests it used, and whether any completed tool ran again. Keep prompts, response text, and tool arguments out of rollout records.
 3. Check valid replies through the full delivery path. Include quoted protocol markers, inline code with multiple backticks, nested fences, indented samples, short or scattered punctuation, long legitimate replies, and single and parallel tool calls with paired results. Record any valid reply that was rejected, altered, or retried. Confirm that archived history is preserved and that resumed requests retain every valid tool result.
 
 Start with the offline regression suite from the repository root. It covers delivery, history preservation, and the metadata recorded for malformed completions.
 
+DeepInfra rejection events include the outbound request ID, tool schema fingerprints,
+sent tool-result references, guard evidence, and the linked retry verdict and usage when
+available. Join the event's `message_id` to Slack's `reply_delivery` event to distinguish
+a posted answer from a posted error or unconfirmed delivery. Use the
+[reliability assessment](open-model-harness-reliability-and-optimization.md) for the
+evidence contract and rollout criteria.
+
+DeepInfra accounts for each runner-issued SDK attempt through `UsageRecord`.
+A configured usage sink receives the record. Standalone sessions use the existing
+`model_request` audit entry. Reconcile a guard event with its usage by request ID.
+Count usage records once and treat retry details in the rejection event as incident
+metadata. Fireworks and Local retain their current response-based usage accounting.
+
+### Trace a DeepInfra incident
+
+Open the affected thread's `agent-sessions/slack/<thread-id>/audit.log` and
+follow the events by ID. Use the configured session store path if it differs.
+
+| Question | Evidence to check |
+|---|---|
+| Did DeepInfra stop at a limit or did a reply guard fire? | Start with `output_limit`, `dsml_leak`, `bare_angle_flood`, or `prose_repetition`. Inspect `finish_reason`, `guard_evidence`, and `tool_call_count`. |
+| What reached the model on that request? | Inspect `request_evidence.tool_schemas` and `request_evidence.sent_tool_results`. Check each receipt's status, execution flag, and transformations. Use `evidence_turn_id` and `evidence_index` to locate available AgentDB turn evidence. |
+| Which inference proposed the preceding tool? | Match the receipt's `source_request_id` to `model_request.inference.request_id`, or to that request in the configured usage sink. |
+| Did a retry run, and how much did it cost? | Follow `recovery.request_id` to the corresponding usage record. Check reported token counts, provider-estimated cost when available, and whether the retry was accepted, rejected, or failed at transport. |
+| What reached Slack? | Match `message_id` to `reply_delivery`. An accepted answer confirms transport delivery. Assess whether it was usable for the task separately. |
+
+Missing receipts and usage stay unknown. A guard event with a successful
+preceding tool result and zero returned structured calls narrows the
+investigation to the following model interaction and the reply guard.
+These diagnostics have offline coverage. Live tag-incident validation
+remains open until the expanded trace captures a natural occurrence.
+
 ```sh
-python -m pytest -q tests/test_open_model_replies.py tests/test_deepinfra_diagnostics.py
+python -m pytest -q tests/test_open_model_replies.py tests/test_deepinfra_diagnostics.py tests/test_reply_guard_evaluation.py
 ```
 
 ### Decide whether to enable it elsewhere

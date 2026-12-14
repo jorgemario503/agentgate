@@ -9,6 +9,7 @@ import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
+from time import perf_counter, time
 from typing import Any, Awaitable, Callable, Optional
 from openai import AsyncOpenAI
 
@@ -21,11 +22,14 @@ from core.config import (
     CLAUDE_SETTINGS,
     SDK_ALLOWED_TOOLS,
 )
-from core.agentdb import AgentDBSurface, prune_session_directories
+from core.agentdb import AgentDBSurface, prune_session_directories, record_tool_work_context
 from core.context.cache_key import cache_key_kwargs, retry_without_cache_key
 from core.context.budget import ContextBudgetExceeded
 from core.context.projection import ProjectionPolicy, project, smallest_fitting_level
 from core.history import JsonFileHistoryStore
+from core.handoff.usage import InferenceAttempt, normalize_usage, safe_emit
+from core.memory.assets import discover_parent_assets
+from core.memory.observe import begin_turn_capture, flush_turn_experience, observe_tool_call
 from core.prompts import (
     apply_system_prompt,
     build_summary_prompt,
@@ -63,10 +67,10 @@ from runners.base import (
     PlatformConfig, TaskInterrupted, check_blocked,
     _describe_ask_user_question, _resolve_ask_user_answer, _describe_tool_call,
 )
-from runners.open_model_response import completion_error, malformed_reply_kind
+from runners.open_model_response import completion_rejection, malformed_reply_kind
 from runners.deepinfra_history import request_history
 from runners.deepinfra_diagnostics import (
-    RequestAttempt, SendCounter, describe_attempt, emit_leak_event, leak_event,
+    RequestAttempt, SendCounter, completion_usage, emit_leak_event, leak_event, request_evidence,
 )
 
 def _cfg_repo_map_enabled() -> bool:
@@ -108,18 +112,6 @@ TEMPERATURE = _SETTINGS.temperature
 MAX_TOKENS = _SETTINGS.max_tokens
 DEFAULT_CONTEXT_WINDOW = _SETTINGS.context_window
 
-
-import re as _re
-
-
-
-def _extract_files(text: str) -> list[str]:
-    return _re.findall(r"(?:[\w./-]+/[\w.-]+\.\w{1,6}|/[\w./-]+\.\w{1,6})", text)
-
-def _extract_dirs(text: str, workspace_path: str = "") -> list[str]:
-    """Directories the turn mentions that actually exist (see core.context)."""
-    from core.context.dir_evidence import extract_existing_dirs
-    return extract_existing_dirs(text, workspace_path=workspace_path)
 
 #: Substrings that identify a provider CONTEXT-LIMIT rejection specifically.
 #: Deliberately narrow: an unrelated HTTP 400 (bad model, malformed payload,
@@ -365,6 +357,9 @@ class DeepInfraAgentClient:
         # completion, set by ``_call_deepinfra``. ``None`` until a call returns;
         # the leak diagnostic reads it to name the attempt that actually won.
         self._last_request_attempt: RequestAttempt | None = None
+        self._last_recovery: dict | None = None
+        self._diagnostic_turn_id: str | None = None
+        self._diagnostic_message_id: str | None = None
         self.temperature = TEMPERATURE
         self.max_tokens = MAX_TOKENS
         settings = settings_for("deepinfra")
@@ -423,7 +418,8 @@ class DeepInfraAgentClient:
         )
 
     async def query(self, prompt: str, ephemeral_context: Optional[str] = None,
-                    explicit_skill_message: Optional[dict] = None) -> None:
+                    explicit_skill_message: Optional[dict] = None,
+                    *, message_id: str | int | None = None) -> None:
         # A new user turn gets a fresh retry budget. The F3 tracker is created
         # once per client and reset only by a *success*, so a turn that ended at
         # the limit left the counter sitting on it. The next turn then began
@@ -432,6 +428,9 @@ class DeepInfraAgentClient:
         # to stop one turn spiralling, not to ration attempts across a
         # conversation.
         self._repeat_tracker = RepeatTracker()
+        capture = self._capture.get(self.session_id)
+        self._diagnostic_turn_id = getattr(capture, "turn_id", None) or uuid.uuid4().hex
+        self._diagnostic_message_id = str(message_id) if message_id is not None else None
         self.messages.append({"role": "user", "content": prompt})
         self._ephemeral_context = ephemeral_context
         # Explicit //skill body is a lower-trust user message (spec §5), added
@@ -681,17 +680,6 @@ class DeepInfraAgentClient:
                 break
         return projected
 
-    def _effective_output_limit(self):
-        """The output capacity actually requested AND reserved, or None.
-
-        ``DEFAULT_RESERVED_OUTPUT`` is used when nothing is configured, so the
-        request carries an explicit cap that matches what the budget subtracted.
-        """
-        if self.max_tokens is not None:
-            return self.max_tokens
-        from core.context.budget import DEFAULT_RESERVED_OUTPUT
-        return DEFAULT_RESERVED_OUTPUT
-
     def _context_budget(self):
         """The budget for this client, or None when unresolved.
 
@@ -701,15 +689,17 @@ class DeepInfraAgentClient:
         return getattr(self, "_budget", None)
 
     def _emit_dsml_leak_event(self, data: dict, *, tool_call_count: int) -> None:
-        self._emit_malformed_reply_event(data, "dsml_leak", tool_call_count=tool_call_count)
+        self._emit_completion_diagnostic(data, "dsml_leak", tool_call_count=tool_call_count)
 
-    def _emit_malformed_reply_event(self, data: dict, kind: str, *, tool_call_count: int) -> None:
-        """Record the request and response metadata for one malformed completion.
+    def _emit_completion_diagnostic(
+        self, data: dict, kind: str, *, tool_call_count: int,
+        recovery: dict | None = None,
+    ) -> dict | None:
+        """Record the request and response metadata for one rejected completion.
 
-        Emitted only when the guard fires. Every field is an identifier, a flag
-        or a count — the prompt, the reply, any tool arguments and the API key
-        are all absent by construction, because the event is built from the
-        response envelope and the request's tools *length*, never its contents.
+        Emitted only when the guard fires. Schema fingerprints, verdicts and
+        references describe what was sent without copying prompt or reply text,
+        tool arguments or credentials.
 
         ``completion_id`` is the provider's own handle, which is what a provider
         report is keyed on. When the response omits it the field is recorded as
@@ -719,6 +709,7 @@ class DeepInfraAgentClient:
         Never raises: a diagnostic must not turn a handled failure into an
         unhandled one.
         """
+        event = None
         try:
             # A missing record is unknown, never "carried no tools": the whole
             # point of the tri-state is to keep missing evidence distinguishable
@@ -738,11 +729,27 @@ class DeepInfraAgentClient:
                 session_id=self.session_id,
                 event_type=kind,
             )
+            choice = (data.get("choices") or [{}])[0]
+            rejection = completion_rejection(
+                choice.get("finish_reason"), (choice.get("message") or {}).get("content"),
+                has_tool_calls=bool(tool_call_count),
+            )
+            event.update(
+                evidence_version=1, guard_version=1,
+                request_id=attempt.request_id, inference_id=attempt.inference_id,
+                turn_id=self._diagnostic_turn_id, message_id=self._diagnostic_message_id,
+                request_evidence=attempt.evidence,
+                requested_max_tokens=attempt.requested_max_tokens,
+                guard_evidence=rejection.evidence if rejection else {},
+                recovery=recovery if recovery is not None else self._last_recovery,
+                **completion_usage(data, model=self.model, session_id=self.session_id),
+            )
             emit_leak_event(event)
             if self._diagnostic_sink is not None:
                 self._diagnostic_sink(self.session_id, kind, event)
         except Exception:
             pass
+        return event
 
     def _emit_budget_event(self, report, *, event: str, auxiliary: bool = False) -> None:
         """Structured telemetry. Counts and provenance only, never content."""
@@ -800,8 +807,8 @@ class DeepInfraAgentClient:
             return
         transcript = _render_turns_for_summary(to_compact)
         try:
-            completion = await self._client.chat.completions.create(
-                model=SUMMARY_MODEL_ID,
+            data = await self._request_completion(
+                purpose="history_compaction", model=SUMMARY_MODEL_ID,
                 **({"max_tokens": SUMMARY_MAX_TOKENS} if SUMMARY_MAX_TOKENS is not None else {}),
                 **({"temperature": SUMMARY_TEMPERATURE} if SUMMARY_TEMPERATURE is not None else {}),
                 messages=[
@@ -809,7 +816,7 @@ class DeepInfraAgentClient:
                     {"role": "user", "content": transcript},
                 ],
             )
-            summary = completion.model_dump(exclude_none=True)["choices"][0]["message"]["content"].strip()
+            summary = data["choices"][0]["message"]["content"].strip()
         except Exception as e:
             print(f"[deepinfra] compaction failed for session {self.session_id}: {e}")
             return
@@ -849,6 +856,7 @@ class DeepInfraAgentClient:
         return build_request_kwargs(resolution, state.level, self.model)
 
     async def _call_deepinfra(self) -> dict:
+        self._last_recovery = None
         await self._maybe_compact_history()
         # ``_trim_history`` used to run here. It *deleted* turns from
         # ``self.messages``, so the archive was rewritten on every request. That
@@ -889,13 +897,10 @@ class DeepInfraAgentClient:
             "model": self.model,
             "messages": outgoing,
         }
-        # Send the SAME effective output limit the budget reserved. Leaving
-        # ``max_tokens`` unset lets the provider choose its own default, which
-        # is not necessarily <= the reservation: the budget would then under-
-        # state the true worst case. An explicit limit makes the two agree.
-        effective_output = self._effective_output_limit()
-        if effective_output is not None:
-            kwargs["max_tokens"] = effective_output
+        # The default context reservation leaves room in the input budget.
+        # With no configured ceiling, DeepInfra determines the output limit.
+        if self.max_tokens is not None:
+            kwargs["max_tokens"] = self.max_tokens
         if self.temperature is not None:
             kwargs["temperature"] = self.temperature
         if self.tools:
@@ -910,7 +915,13 @@ class DeepInfraAgentClient:
         # actually won, so the count is incremented immediately before each
         # provider call. A candidate the local budget gate rejects never reaches
         # the provider, so it never consumes a number.
-        sends = SendCounter()
+        sends = SendCounter(evidence=lambda body: {
+            **request_evidence(body, self.messages, self._executions,
+                               self._capture.get(self.session_id)),
+            "context_window": self.context_window,
+            "reasoning_level": self._reasoning_state().level,
+            "reduction_level": getattr(self._last_budget_report, "reduction_level", None),
+        })
         # No send has happened yet. Any path that returns normally reassigns
         # this at the send that produced the completion; any path that raises
         # never reaches the guard, so this placeholder is never reported.
@@ -920,8 +931,8 @@ class DeepInfraAgentClient:
         try:
             try:
                 attempt = sends.next(kwargs)
-                completion = await self._client.chat.completions.create(
-                    **kwargs, **cache_kwargs
+                data = await self._request_completion(
+                    attempt=attempt, **kwargs, **cache_kwargs
                 )
             except Exception as exc:
                 if _is_context_limit_error(exc):
@@ -933,7 +944,7 @@ class DeepInfraAgentClient:
                 # the tools array, is resent unchanged.
                 cache_kwargs = {}
                 attempt = sends.next(kwargs, route="cache_key_retry")
-                completion = await self._client.chat.completions.create(**kwargs)
+                data = await self._request_completion(attempt=attempt, **kwargs)
         except Exception as exc:
             if _is_context_limit_error(exc):
                 # The provider says the request is too large even though our
@@ -942,7 +953,7 @@ class DeepInfraAgentClient:
                 # provider and recover by escalating reduction — never by
                 # raising the configured limit, which would be inventing
                 # capacity we do not have.
-                completion, attempt, kwargs = await self._recover_from_context_limit(
+                data, attempt, kwargs = await self._recover_from_context_limit(
                     exc, kwargs, cache_kwargs, snapshot=snapshot, sends=sends,
                 )
             else:
@@ -955,9 +966,7 @@ class DeepInfraAgentClient:
                     if state.state == "rejected":
                         state.level = "off"
                 raise
-        data = completion.model_dump(exclude_none=True)
         self._record_reasoning(data)
-        self._emit_usage(data)
         self._last_request_attempt = attempt
         choice = data["choices"][0]
         message = choice["message"]
@@ -972,14 +981,38 @@ class DeepInfraAgentClient:
         # injections remain available. A rejection of the retry returns the first
         # failure and cannot restart tool execution or start another retry.
         retry_attempt = sends.next(kwargs, route="malformed_reply_retry")
+        recovery = {
+            "strategy": "malformed_reply_retry",
+            "request_id": retry_attempt.request_id,
+            "additional_requests": 1,
+        }
+        recovery_started = perf_counter()
         try:
-            retry = await self._client.chat.completions.create(**kwargs, **cache_kwargs)
-            retry_data = retry.model_dump(exclude_none=True)
+            retry_data = await self._request_completion(
+                attempt=retry_attempt, **kwargs, **cache_kwargs,
+            )
         except Exception:
+            recovery.update(status="transport_failed", usage=None,
+                            elapsed_ms=round((perf_counter() - recovery_started) * 1000, 3))
+            self._last_recovery = recovery
             return data
-        self._emit_malformed_reply_event(data, kind, tool_call_count=0)
+        retry_choice = retry_data["choices"][0]
+        retry_message = retry_choice["message"]
+        retry_calls = retry_message.get("tool_calls") or []
+        retry_rejection = completion_rejection(
+            retry_choice.get("finish_reason"), retry_message.get("content"),
+            has_tool_calls=bool(retry_calls),
+        )
+        recovery.update(
+            completion_id=retry_data.get("id"),
+            status="rejected" if retry_rejection else "accepted",
+            rejection_kind=retry_rejection.kind if retry_rejection else None,
+            returned_tool_calls=len(retry_calls),
+            usage=completion_usage(retry_data, model=self.model, session_id=self.session_id),
+            elapsed_ms=round((perf_counter() - recovery_started) * 1000, 3),
+        )
+        self._emit_completion_diagnostic(data, kind, tool_call_count=0, recovery=recovery)
         self._record_reasoning(retry_data)
-        self._emit_usage(retry_data)
         self._last_request_attempt = retry_attempt
         return retry_data
 
@@ -996,7 +1029,7 @@ class DeepInfraAgentClient:
         the archive and re-measured by the same gate before transport, so a
         recovery attempt cannot itself ship an unmeasured request.
 
-        Returns the completion, its send metadata, and the winning request body.
+        Returns the decoded completion, its send metadata, and the winning request body.
         ``attempt`` is taken from ``sends``, the same
         counter the caller used for the original request, so the number reflects
         real provider sends only — a candidate the budget gate rejects never
@@ -1047,10 +1080,10 @@ class DeepInfraAgentClient:
                 # Counted at the send, exactly like the original request.
                 attempt = sends.next(retry_kwargs, route="context_limit_recovery")
                 try:
-                    completion = await self._client.chat.completions.create(
-                        **retry_kwargs, **cache_kwargs
+                    data = await self._request_completion(
+                        attempt=attempt, **retry_kwargs, **cache_kwargs
                     )
-                    return completion, attempt, retry_kwargs
+                    return data, attempt, retry_kwargs
                 except Exception as retry_exc:
                     if not _is_context_limit_error(retry_exc):
                         raise
@@ -1088,22 +1121,67 @@ class DeepInfraAgentClient:
         if text:
             state.last_reasoning = text
 
-    def _emit_usage(self, data: dict) -> None:
-        """Report this response's token usage to the optional sink (best-effort).
-
-        No-ops when no sink is configured, so default behaviour is unchanged.
-        ``safe_emit`` swallows sink errors; telemetry never costs a turn.
-        """
-        if self._usage_sink is None:
-            return
-        from core.handoff.usage import normalize_usage, safe_emit
-        record = normalize_usage(
-            data,
-            runner="deepinfra",
-            model_id=self.model,
-            session_key=self.session_id,
+    async def _request_completion(
+        self, *, attempt: RequestAttempt | None = None, purpose: str = "agent_step",
+        **kwargs,
+    ) -> dict:
+        """Invoke the SDK once and meter its settlement, including failures."""
+        if attempt is None:
+            attempt = SendCounter().next(kwargs)
+        inference = InferenceAttempt(
+            request_id=attempt.request_id,
+            inference_id=attempt.inference_id,
+            sequence=attempt.attempt,
+            purpose=purpose,
+            turn_id=self._diagnostic_turn_id,
+            message_id=self._diagnostic_message_id,
+            dispatch_route=attempt.route or None,
+            retry_of_request_id=attempt.retry_of_request_id,
         )
-        safe_emit(self._usage_sink, record)
+        ts_start = time()
+        started = perf_counter()
+        data = None
+        provider_request_id = None
+        outcome = "ok"
+        error = None
+        try:
+            completion = await self._client.chat.completions.create(**kwargs)
+            provider_request_id = getattr(completion, "_request_id", None)
+            data = completion.model_dump(exclude_none=True)
+            return data
+        except asyncio.CancelledError:
+            outcome = "cancelled"
+            raise
+        except Exception as exc:
+            outcome = "error"
+            error = type(exc).__name__
+            provider_request_id = provider_request_id or getattr(exc, "request_id", None)
+            raise
+        finally:
+            self._emit_usage(
+                data, model_id=kwargs.get("model"), inference=inference,
+                outcome=outcome, error=error, provider_request_id=provider_request_id,
+                ts_start=ts_start, ts_end=time(),
+                elapsed_ms=round((perf_counter() - started) * 1000, 3),
+            )
+
+    def _emit_usage(self, data: dict | None, *, model_id: str | None = None, **metadata) -> None:
+        """Forward to the configured usage sink, or the standalone session audit."""
+        try:
+            sink = self._usage_sink
+            audit = getattr(self, "_diagnostic_sink", None)
+            if sink is None and audit is None:
+                return
+            record = normalize_usage(
+                data, runner="deepinfra", model_id=model_id or self.model,
+                session_key=self.session_id, **metadata,
+            )
+            if sink is not None:
+                safe_emit(sink, record)
+            else:
+                audit(self.session_id, "model_request", record.as_dict())
+        except Exception:
+            pass
 
     @property
 
@@ -1203,7 +1281,8 @@ class DeepInfraAgentClient:
 
     def _record_execution(self, tool_call_id: str, tool: str,
                           status: str, failure_kind: str,
-                          executed: bool = True) -> None:
+                          executed: bool = True, *, artifact_id: str = "",
+                          result_transforms: tuple[str, ...] = ()) -> None:
         """Record what this execution was, off the provider-facing message.
 
         Kept separate from the ``tool`` message so the request body keeps the
@@ -1213,6 +1292,8 @@ class DeepInfraAgentClient:
         self._executions.record(ExecutionRecord(
             tool_call_id=tool_call_id, tool=tool, status=status,
             failure_kind=failure_kind, executed=executed,
+            artifact_id=artifact_id, result_transforms=result_transforms,
+            source_request_id=getattr(self._last_request_attempt, "request_id", None),
         ))
 
     def _skip_remaining_calls(self, tool_calls, *, already_answered: str,
@@ -1291,7 +1372,8 @@ class DeepInfraAgentClient:
         return banner + text
 
     async def _summarize_tool_result(
-        self, result: str, tool_name: str, *, archive_ref_id: str = ""
+        self, result: str, tool_name: str, *, archive_ref_id: str = "",
+        transforms: list[str] | None = None,
     ) -> str:
         """Reduce an oversized tool result, stating exactly what was lost.
 
@@ -1312,13 +1394,15 @@ class DeepInfraAgentClient:
             else "the original was NOT archived (no artifact store available)"
         )
 
-        def composed(text: str) -> str:
+        def composed(text: str, *labels: str) -> str:
+            if transforms is not None:
+                transforms.extend(labels)
             return f"{text}\n...[source was {total:,} chars; {where}]"
 
         budget = self._auxiliary_budget()
         if budget is None:
             # No summary model: a deterministic truncation, honestly labelled.
-            return composed(result[:cap])
+            return composed(result[:cap], "truncated")
 
         chunk_size = SUMMARY_CHUNK_CHARS
         chunks = [result[i:i + chunk_size] for i in range(0, total, chunk_size)]
@@ -1355,15 +1439,14 @@ class DeepInfraAgentClient:
                 return "", f"{label}: refused (over budget)"
             self._emit_budget_event(report, event="permitted", auxiliary=True)
             try:
-                completion = await self._client.chat.completions.create(
-                    model=SUMMARY_MODEL_ID,
+                data = await self._request_completion(
+                    purpose="tool_result_summary", model=SUMMARY_MODEL_ID,
                     max_tokens=per_chunk_tokens,
                     **({"temperature": SUMMARY_TEMPERATURE}
                        if SUMMARY_TEMPERATURE is not None else {}),
                     messages=self._summary_messages(prefix, fitted),
                 )
-                return (completion.model_dump(exclude_none=True)
-                        ["choices"][0]["message"]["content"].strip()), coverage
+                return data["choices"][0]["message"]["content"].strip(), coverage
             except Exception as e:
                 print(f"[deepinfra] tool result summarization failed ({label}): {e}")
                 return "", f"{label}: summarisation FAILED (archived only)"
@@ -1393,10 +1476,11 @@ class DeepInfraAgentClient:
 
         if not summaries:
             # Nothing summarised: deterministic truncation, labelled as such.
-            return composed(result[:cap])
+            return composed(result[:cap], "truncated")
 
         combined = "\n\n".join(summaries)
         partial = len(summaries) < n or bool(notes)
+        summary_label = "partial_summary" if partial else "summarized"
         header = (
             f"[summary of {len(summaries)}/{n} source segment(s)"
             + ("" if not partial else ", PARTIAL — see coverage notes") + "]"
@@ -1410,11 +1494,13 @@ class DeepInfraAgentClient:
             # deterministically and disclose both facts.
             return composed(
                 header + "\n" + combined[:cap] + report_lines
-                + f"\n[summary itself exceeded {cap:,} chars; truncated]"
+                + f"\n[summary itself exceeded {cap:,} chars; truncated]",
+                summary_label, "truncated",
             )
-        return composed(header + "\n" + combined + report_lines)
+        return composed(header + "\n" + combined + report_lines, summary_label)
 
     async def receive_response(self):
+        capture = self._capture.get(self.session_id)
         for _ in range(self.max_tool_iterations):
             try:
                 data = await self._call_deepinfra()
@@ -1434,18 +1520,29 @@ class DeepInfraAgentClient:
             msg = choice["message"]
             tool_calls = msg.get("tool_calls") or []
             content = msg.get("content")
-            error = completion_error(
+            rejection = completion_rejection(
                 choice.get("finish_reason"), content, has_tool_calls=bool(tool_calls),
             )
-            if error:
+            if rejection:
+                error = rejection.error
                 # Preserve the user's turn and any tools that already completed.
                 self.session_store.save(self.session_id, self.messages)
-                kind = (malformed_reply_kind(content)
-                        if choice.get("finish_reason") != "length" else None)
-                if kind == "dsml_leak":
-                    self._emit_dsml_leak_event(data, tool_call_count=len(tool_calls))
-                elif kind:
-                    self._emit_malformed_reply_event(data, kind, tool_call_count=len(tool_calls))
+                if rejection.kind == "output_limit":
+                    event = self._emit_completion_diagnostic(
+                        data, "output_limit", tool_call_count=len(tool_calls),
+                    ) or {}
+                    reported = event.get("completion_tokens")
+                    requested = event.get("requested_max_tokens")
+                    if reported is not None:
+                        error += f" DeepInfra reported {reported:,} completion tokens."
+                    if requested is not None:
+                        error += f" AgentGate requested a cap of {requested:,}."
+                    error += " Ask for a shorter reply or a smaller next step."
+                else:
+                    if rejection.kind == "dsml_leak":
+                        self._emit_dsml_leak_event(data, tool_call_count=len(tool_calls))
+                    elif rejection.kind != "empty_reply":
+                        self._emit_completion_diagnostic(data, rejection.kind, tool_call_count=len(tool_calls))
                 yield ResultMessage(session_id=self.session_id, is_error=True, result=error)
                 return
 
@@ -1547,6 +1644,7 @@ class DeepInfraAgentClient:
                 # ``result_text`` in place, so this is the only surviving copy
                 # when archiving failed.
                 original_text = result_text
+                transforms = []
 
                 # Skill instructions must be returned exactly: bypass lossy
                 # compression and cap-based summarisation for skill_read.
@@ -1564,6 +1662,7 @@ class DeepInfraAgentClient:
                               f"({len(original_text):,} chars); retaining the "
                               f"original in history rather than reducing it")
                         result_text = self._unarchived_notice(original_text, name, cap)
+                        transforms.append("unarchived_notice")
                         _skip_compression = True
                     else:
                         _skip_compression = False
@@ -1574,32 +1673,34 @@ class DeepInfraAgentClient:
                         and not _is_skill_read:
                     result_text = self._tool_pipeline.process(
                         result_text, tool_name=name)
+                    if result_text != original_text:
+                        transforms.append("tool_pipeline")
                 cap = self._max_tool_result_chars
                 if not _skip_compression and not _is_skill_read and len(result_text) > cap:
                     print(f"[deepinfra] tool '{name}' returned {len(result_text):,} chars "
                           f"(cap {cap:,}) — chunk-summarizing")
                     result_text = await self._summarize_tool_result(
-                        result_text, name, archive_ref_id=archive_ref_id
+                        result_text, name, archive_ref_id=archive_ref_id, transforms=transforms,
                     )
                 self.messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
                     "content": result_text,
                 })
-                # SPEC-007 M02: observe at the execution boundary. The message
-                # index is exact because the tool message was just appended, and
-                # every status is recorded — ok, failed, denied, invalid, skipped.
-                from core.memory.observe import observe_tool_call
-
-                observe_tool_call(
-                    self._capture, self.session_id,
-                    tool_call_id=tc["id"], tool=name, status=status,
-                    failure_kind=failure_kind, executed=_executed,
-                    message_index=len(self.messages) - 1,
-                    artifact_id=archive_ref_id,
-                    text_bytes=len(original_text or ""),
-                    outcome=(_res.outcome if _res is not None else None),
-                )
+                # Keep the tool call and its result together before history changes.
+                if capture is not None and self._capture.get(self.session_id) is capture:
+                    observe_tool_call(
+                        self._capture, self.session_id,
+                        tool_call_id=tc["id"], tool=name, status=status,
+                        failure_kind=failure_kind, executed=_executed,
+                        message_index=len(self.messages) - 1,
+                        artifact_id=archive_ref_id,
+                        text_bytes=len(original_text or ""),
+                        outcome=(_res.outcome if _res is not None else None),
+                        call=tc, result_message=self.messages[-1],
+                        result_transforms=tuple(transforms),
+                        source_request_id=getattr(self._last_request_attempt, "request_id", None),
+                    )
                 # F4: execution metadata is recorded in a SEPARATE execution
                 # record, never on the provider-facing message. The message
                 # keeps the exact shape the API expects, so nothing has to be
@@ -1618,7 +1719,8 @@ class DeepInfraAgentClient:
                 # ``missing_required`` would collapse to ``handler_error``, and a
                 # "SKIPPED: …" notice would read as a success.
                 self._record_execution(tc["id"], name, status, failure_kind,
-                                       executed=_executed)
+                                       executed=_executed, artifact_id=archive_ref_id,
+                                       result_transforms=tuple(transforms))
                 if status == TEXT_ONLY_STATUS:
                     _guard_status, _guard_kind = classify_outcome(None, result_text)
                 else:
@@ -1828,9 +1930,9 @@ class DeepInfraRunner:
         self._tool_policy = policy
 
     def set_usage_sink(self, sink) -> None:
-        """Install (or clear) a callable receiving one UsageRecord per response.
+        """Install (or clear) a callable receiving one UsageRecord per SDK attempt.
 
-        Passing ``None`` restores default behaviour. Existing clients keep the sink
+        Passing ``None`` restores session audit metering. Existing clients keep the sink
         they were built with; new clients pick up the current value.
         """
         self._usage_sink = sink
@@ -1892,10 +1994,7 @@ class DeepInfraRunner:
         # install constructs the middleware exactly as before rather than raising.
         from core.context.recall_exclusion import exclusion_is_active, middleware_kwargs
 
-        # One exclusion list covers everything that must never be recalled: managed
-        # guidance (delivered through its selection) and compaction summaries (bound
-        # to the session that wrote them). Applied at construction so it is in place
-        # before prepare_turn_async renders a memory block.
+        # Configure the shared namespace exclusions before recall renders any records.
         self._agentdb_middleware = AgentDBMiddleware(
             db=db, agent_id=platform.agent_id, capabilities=CAPABILITIES,
             **middleware_kwargs(AgentDBMiddleware),
@@ -1910,47 +2009,6 @@ class DeepInfraRunner:
     def list_pending_conflicts(self) -> list:
         return self._agentdb_api.list_pending_conflicts()
 
-    def _persist_turn_experience(
-        self, session_id: str, task_outcome_type: str,
-    ) -> None:
-        """Flush this turn via the shared finalization path. Never raises.
-
-        Order, the write gate, scope resolution and buffer cleanup all live in
-        :func:`core.memory.observe.flush_turn_experience`; this method supplies
-        only what is DeepInfra-specific: its history-save and its scope evidence.
-        """
-        from core.memory.observe import (
-            flush_session_history,
-            flush_turn_experience,
-            resolve_scope_metadata,
-        )
-
-        workspace = self._session_workspace_paths.get(session_id, "")
-        store_base = getattr(getattr(self, "_platform", None), "session_store", None)
-        store_base = getattr(store_base, "base", "")
-        scope = resolve_scope_metadata(
-            workspace_path=workspace,
-            candidates=(
-                self._repo_candidates(session_id, workspace, store_base)
-                if workspace else None
-            ),
-            # No runner holds environment state; the label resolves from
-            # AGENTGATE_ENV or the single-deployment default (see
-            # ``core.memory.observe.environment_label``). Nothing invented here.
-            environment="",
-        )
-        flush_turn_experience(
-            self._capture, session_id,
-            turn_num=self._turn_counters.get(session_id, 0),
-            task_outcome_type=task_outcome_type,
-            db=self._agentdb,
-            agent_id=getattr(self, "_agent_id", "unknown"),
-            persist_history=lambda: flush_session_history(
-                self._clients, session_id
-            ),
-            scope=scope,
-        )
-
     async def cancel(self, thread_id: str) -> bool:
         task = self._current_tasks.get(thread_id)
         if task is None or task.done():
@@ -1963,9 +2021,11 @@ class DeepInfraRunner:
         # SPEC-007 M02: flush any buffered turn BEFORE the client is dropped —
         # the write is refused without a durable archive, and the archive can
         # only be saved through the client still registered here.
-        if thread_id in getattr(self, "_capture", {}):
-            self._persist_turn_experience(thread_id, "task_cancelled")
-            self._capture.pop(thread_id, None)
+        if thread_id in self._capture:
+            flush_turn_experience(
+                self._capture, thread_id, task_outcome_type="task_cancelled",
+                db=self._agentdb, agent_id=self._agent_id, clients=self._clients,
+            )
         client = self._clients.pop(thread_id, None)
         if client:
             try:
@@ -2172,14 +2232,11 @@ class DeepInfraRunner:
         return candidates or None
 
     def _managed_guidance_text(
-        self, thread_id: str, workspace_path: str, store_base: str,
+        self, binding: tuple[str, str] | None,
     ) -> str:
         """Resolve the one maintainer instruction for this turn, or ``""``.
 
-        Scope is resolved from trusted runtime state — the repository this session
-        has evidence for, and the task type the host has configured — never from
-        the prompt itself. An unresolved repository yields nothing: a mapping is
-        only meaningful for the repository and task a maintainer wrote it for.
+        The binding identifies the current work item's repository and task.
 
         This runs on **every** request, not once per session, so a withdrawal or a
         scope switch takes effect immediately and a resumed session cannot replay a
@@ -2191,7 +2248,7 @@ class DeepInfraRunner:
             from core.context.managed_guidance import ResolvedScope, resolve_managed_guidance
 
             selections, _problems = _c.managed_guidance_selections()
-            if not selections or self._agentdb is None:
+            if not selections or self._agentdb is None or binding is None:
                 return ""
 
             # Managed guidance needs an agentdb that can answer "is this key
@@ -2207,25 +2264,6 @@ class DeepInfraRunner:
             if self._guidance_filtered is not True:
                 return ""
 
-            # Requirement: deliver selected guidance only when the host can
-            # establish the current work item's repository and task.
-            #
-            # This runtime cannot. The host supplies the scratch workspace path
-            # (what `build_tools` binds tool cwds to) and the ADDITIONAL_DIRS
-            # registry; neither says which repository *this* work item is for. A
-            # process-wide configured binding is not that either: it would send one
-            # repository's instruction to every thread on a shared bot.
-            #
-            # So selected guidance is inactive here, deliberately and visibly,
-            # rather than approximated. `_verified_work_item_binding()` is the seam a
-            # runtime with a real per-session binding overrides; until one exists,
-            # nothing is delivered. The recall exclusion below still applies, so a
-            # managed record cannot arrive by the other path either.
-            binding = self._verified_work_item_binding(
-                thread_id, workspace_path, store_base,
-            )
-            if binding is None:
-                return ""
             work_repo, work_task = binding
 
             scope = ResolvedScope(
@@ -2269,7 +2307,8 @@ class DeepInfraRunner:
 
         Overriding this in a runtime that *does* have a per-session binding is the
         intended extension point: return the verified pair and selected guidance
-        becomes active, still gated on an exact match and on ``select_unique``.
+        and parent asset discovery become active within that scope and the caller's
+        AgentDB permissions.
 
         ``managed_guidance_unavailable_reason(filtered=..., bound=False)`` reports
         this state.
@@ -2311,6 +2350,15 @@ class DeepInfraRunner:
     ) -> tuple[str, str]:
         if platform is None:
             raise ValueError("platform is required")
+        capture = None
+
+        def flush_capture(outcome_type: str) -> None:
+            if capture is not None and self._capture.get(thread_id) is capture:
+                flush_turn_experience(
+                    self._capture, thread_id, task_outcome_type=outcome_type,
+                    db=self._agentdb, agent_id=self._agent_id, clients=self._clients,
+                )
+
         async def _record_outcome(response_text: str, outcome_type: str, outcome_value: float) -> None:
             if self._agentdb_middleware is None:
                 return
@@ -2329,7 +2377,7 @@ class DeepInfraRunner:
                 # evidence it references is durable. Finalization is not success
                 # — the turn's own outcome is recorded on the experience, and an
                 # interrupted turn is labelled as such.
-                self._persist_turn_experience(thread_id, outcome_type)
+                flush_capture(outcome_type)
         async with self._lock_for(thread_id):
             self._current_tasks[thread_id] = asyncio.current_task()
             try:
@@ -2373,9 +2421,22 @@ class DeepInfraRunner:
                         m["content"] for m in _messages
                         if m.get("role") in ("system", "user") and m["content"] != prompt
                     ]
-                _managed_text = self._managed_guidance_text(
-                    thread_id, workspace_path, platform.session_store.base,
-                )
+                binding = None
+                scoped_memory_parts = []
+                if self._agentdb is not None and self._guidance_filtered is True:
+                    try:
+                        binding = self._verified_work_item_binding(
+                            thread_id, workspace_path, platform.session_store.base,
+                        )
+                        if binding is not None:
+                            scoped_memory_parts = await asyncio.to_thread(
+                                discover_parent_assets, self._agentdb,
+                                agent_id=self._agent_id, binding=binding,
+                            )
+                    except Exception:
+                        # Scoped memory is optional. A failed lookup contributes no records.
+                        pass
+                _managed_text = self._managed_guidance_text(binding)
 
                 _injections = build_turn_injections(
                     _state,
@@ -2390,15 +2451,23 @@ class DeepInfraRunner:
                         if _state is not SessionState.SESSION_WARM else None
                     ),
                     agentdb_memory_parts=_memory_parts,
+                    scoped_memory_parts=scoped_memory_parts,
                     # Resolved on every request, not at the session boundary: a
                     # withdrawal or scope switch must take effect on the next
                     # turn, and a resume must not replay a stale instruction.
                     managed_guidance_text=_managed_text,
                     nudge=client.skills_recommendation(prompt),
                 )
+                if self._agentdb is not None:
+                    capture = begin_turn_capture(
+                        self._capture, thread_id, store_base=platform.session_store.base,
+                        runner_name=self.name, message_id=message_id,
+                        workspace_path=self._session_workspace_paths.get(thread_id, workspace_path),
+                    )
                 await client.query(
                     prompt, ephemeral_context=_injections.compose() or None,
                     explicit_skill_message=invocation.explicit_message,
+                    message_id=message_id,
                 )
                 text_parts: list[str] = []
                 async for message in client.receive_response():
@@ -2411,17 +2480,8 @@ class DeepInfraRunner:
                             raise RuntimeError(message.result or "DeepInfra agent error")
                 response_text = "\n".join(text_parts).strip()
                 if self._agentdb_middleware is not None:
-                    dirs = _extract_dirs(response_text, workspace_path)
-                    files = _extract_files(response_text)
-                    self._agentdb_middleware.report_directories(thread_id, dirs)
                     turn_num = self._turn_counters.get(thread_id, 0)
-                    self._agentdb_middleware.record_turn_context(
-                        session_id=thread_id,
-                        turn_num=turn_num,
-                        files_read=files,
-                        files_written=[],
-                        key_fact=(response_text[:120].split(".")[0] if response_text else ""),
-                    )
+                    record_tool_work_context(self._agentdb_middleware, thread_id, turn_num, capture)
                     self._turn_counters[thread_id] = turn_num + 1
                 await _record_outcome(response_text, "task_complete", 1.0)
                 # Return resume_session_id unchanged — DeepInfra uses its own
@@ -2431,6 +2491,7 @@ class DeepInfraRunner:
                 if thread_id in self._interrupt_requested:
                     await _record_outcome("", "task_cancelled", 0.0)
                     raise TaskInterrupted("Task cancelled by user.")
+                flush_capture("task_cancelled")
                 raise
             except TaskInterrupted:
                 await _record_outcome("", "task_cancelled", 0.0)

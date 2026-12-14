@@ -1,4 +1,4 @@
-"""DeepInfra diagnostics for malformed output, including DSML and bare-angle floods.
+"""DeepInfra diagnostics for malformed output and provider output limits.
 
 A provider sometimes returns a completion whose prose ends in its tool-protocol
 markup while carrying no structured ``tool_calls``. The reply guard already turns
@@ -25,8 +25,13 @@ This is unrelated to orchestration usage attribution and shares no state with it
 """
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
+from typing import Callable
+from uuid import uuid4
+
+from core.handoff.usage import normalize_usage
 
 #: Tag prepended to the structured event, matching the existing ``[clm]`` style.
 _EVENT_TAG = "[diag]"
@@ -60,6 +65,12 @@ class RequestAttempt:
     #: Which recovery path produced this send, if any.
     #: "" for the first request, "cache_key_retry", "context_limit_recovery".
     route: str = ""
+    #: Output limit sent to the provider, when captured.
+    requested_max_tokens: int | None = None
+    request_id: str | None = None
+    inference_id: str | None = None
+    evidence: dict | None = None
+    retry_of_request_id: str | None = None
 
 
 class SendCounter:
@@ -73,8 +84,11 @@ class SendCounter:
     the sends the provider actually saw.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, evidence: Callable[[dict], dict] | None = None) -> None:
         self._sent = 0
+        self._inference_id = uuid4().hex
+        self._evidence = evidence
+        self._previous_request_id: str | None = None
 
     @property
     def sent(self) -> int:
@@ -90,16 +104,32 @@ class SendCounter:
         rather than claiming the request carried none.
         """
         self._sent += 1
-        return describe_attempt(self._sent, kwargs, route=route)
+        evidence = None
+        if self._evidence is not None and kwargs is not None:
+            try:
+                evidence = self._evidence(kwargs)
+            except Exception:
+                pass
+        request_id = uuid4().hex
+        attempt = describe_attempt(
+            self._sent, kwargs, route=route, request_id=request_id,
+            inference_id=self._inference_id, evidence=evidence,
+            retry_of_request_id=self._previous_request_id,
+        )
+        self._previous_request_id = request_id
+        return attempt
 
 
 def describe_attempt(
     attempt: int, kwargs: dict | None, *, route: str = "",
+    request_id: str | None = None, inference_id: str | None = None,
+    evidence: dict | None = None,
+    retry_of_request_id: str | None = None,
 ) -> RequestAttempt:
     """Capture the correlation fields from a prepared request body.
 
-    ``kwargs`` is the body handed to the provider client. Only its ``tools``
-    entry is inspected, and only for presence and length — never its contents.
+    ``kwargs`` is the body handed to the provider client. Capture the tool count
+    and ``max_tokens`` without retaining the request body.
 
     When the body is unavailable (``None``) the tools fields are recorded as
     unknown, not ``False``: a missing record is not evidence that the request
@@ -108,7 +138,8 @@ def describe_attempt(
     if kwargs is None:
         return RequestAttempt(
             attempt=attempt, tools_present=TOOLS_UNKNOWN,
-            tool_count=None, route=route,
+            tool_count=None, route=route, request_id=request_id, inference_id=inference_id,
+            retry_of_request_id=retry_of_request_id,
         )
     tools = kwargs.get("tools")
     present = bool(tools)
@@ -117,7 +148,81 @@ def describe_attempt(
         tools_present=TOOLS_PRESENT if present else TOOLS_ABSENT,
         tool_count=len(tools) if present else 0,
         route=route,
+        requested_max_tokens=kwargs.get("max_tokens"),
+        request_id=request_id, inference_id=inference_id, evidence=evidence,
+        retry_of_request_id=retry_of_request_id,
     )
+
+
+def request_evidence(kwargs: dict, history: list[dict], executions, capture) -> dict:
+    """Project the exact wire request onto schema and tool-result references."""
+    archive = {}
+    for index, message in enumerate(history):
+        if message.get("role") == "tool" and (call_id := message.get("tool_call_id")):
+            archive[call_id] = (index, message) if call_id not in archive else None
+    receipts = {}
+    for record in executions.snapshot():
+        call_id = record.tool_call_id
+        receipts[call_id] = record if call_id not in receipts else None
+    captured = {
+        occurrence.tool_call_id: (index, occurrence)
+        for index, occurrence in enumerate(capture.occurrences)
+    } if capture is not None else {}
+    schemas = []
+    for tool in kwargs.get("tools") or ():
+        definition = json.dumps(tool, sort_keys=True, separators=(",", ":")).encode()
+        schemas.append({
+            "name": tool.get("function", {}).get("name"),
+            "schema_sha256": hashlib.sha256(definition).hexdigest(),
+        })
+    results = []
+    for message in kwargs.get("messages") or ():
+        if message.get("role") != "tool" or not (call_id := message.get("tool_call_id")):
+            continue
+        ref = {"tool_call_id": call_id}
+        source = archive.get(call_id)
+        if source is not None:
+            index, original = source
+            ref.update(
+                history_index=index,
+                projection_changed=message.get("content") != original.get("content"),
+            )
+            record = receipts.get(call_id)
+            if record is not None:
+                ref.update(tool=record.tool, status=record.status, executed=record.executed,
+                           failure_kind=record.failure_kind or None,
+                           artifact_id=record.artifact_id or None,
+                           result_transforms=list(record.result_transforms))
+                if record.source_request_id:
+                    ref["source_request_id"] = record.source_request_id
+            if call_id in captured:
+                occurrence_index, occurrence = captured[call_id]
+                if occurrence.result_message == original:
+                    ref.update(
+                        tool=occurrence.tool,
+                        status=occurrence.status,
+                        executed=occurrence.executed,
+                        failure_kind=occurrence.failure_kind or None,
+                        evidence_turn_id=capture.turn_id,
+                        evidence_index=occurrence_index,
+                        artifact_id=occurrence.artifact_id or None,
+                        result_transforms=list(occurrence.result_transforms),
+                    )
+                    if occurrence.source_request_id:
+                        ref["source_request_id"] = occurrence.source_request_id
+        results.append(ref)
+    return {"tool_schemas": schemas, "sent_tool_results": results}
+
+
+def completion_usage(data: dict, *, model: str, session_id: str) -> dict:
+    usage = normalize_usage(data, runner="deepinfra", model_id=model, session_key=session_id)
+    return {
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "cached_tokens": usage.cached_tokens,
+        "cache_write_tokens": usage.cache_write_tokens,
+        "reasoning_tokens": usage.reasoning_tokens,
+    }
 
 
 def leak_event(

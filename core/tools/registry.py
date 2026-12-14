@@ -147,8 +147,9 @@ def _bash_tool(cwd: str, output_cap: int, bash_timeout: int) -> "Tool":
 def _make_read(cwd: str, output_cap: int):
     def execute(args: dict) -> ToolResult:
         try:
-            text = _resolve(cwd, args.get("file_path", "")).read_text()[:output_cap]
-            return ToolResult(text=text)
+            target = _resolve(cwd, args.get("file_path", ""))
+            text = target.read_text()[:output_cap]
+            return ToolResult(text=text, outcome={"path": str(target)})
         except Exception as e:
             return ToolResult(
                 text=f"ERROR reading {args.get('file_path')}: {e}",

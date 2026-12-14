@@ -162,6 +162,92 @@ async def test_persistent_flood_records_each_response_and_stops(tmp_path, capsys
     ]
     assert all(event["tools_present"] for event in events)
     assert all("content" not in event for event in events)
+    original, retried = events
+    assert original["inference_id"] == retried["inference_id"]
+    assert original["recovery"]["request_id"] == retried["request_id"]
+    assert original["recovery"]["status"] == "rejected"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["ok", "failed"])
+async def test_recovery_links_the_wire_tool_result_and_its_receipt(tmp_path, capsys, status):
+    from core.memory.observe import begin_turn_capture
+    from core.tools.registry import Tool, ToolResult
+
+    call = {"id": "c1", "type": "function",
+            "function": {"name": "Bash", "arguments": "{}"}}
+    retry = _completion("The check ran.", completion_id="recovered")
+    retry["usage"] = {"prompt_tokens": 120, "completion_tokens": 12,
+                      "prompt_tokens_details": {"cached_tokens": 30},
+                      "completion_tokens_details": {"reasoning_tokens": 5}}
+    provider = _ScriptedProvider([
+        _completion(None, finish_reason="tool_calls", tool_calls=[call]),
+        _completion(LEAKED, completion_id="blocked"),
+        retry,
+    ])
+    runner = _runner(tmp_path, provider)
+    ran = []
+    usage = []
+    runner._usage_sink = usage.append
+
+    def execute(_args):
+        ran.append(status)
+        return ToolResult("private tool output", status, outcome={"exit_code": int(status == "failed")})
+
+    runner.tools = {"Bash": Tool(_Tool("Bash").schema, lambda _args: "", execute)}
+    runner._tool_pipeline = SimpleNamespace(process=lambda *_args, **_kwargs: "shortened result")
+    capture = begin_turn_capture(runner._capture, runner.session_id, store_base=tmp_path,
+                                 runner_name="deepinfra", message_id="transport-id")
+    await runner.query("Run the check.", message_id="transport-id")
+
+    assert (await _drive(runner))[-1].is_error is False
+    assert ran == [status]
+    assert provider.requests[1] == provider.requests[2]
+    wire_result = provider.requests[1]["messages"][-1]
+    assert wire_result == {"role": "tool", "tool_call_id": "c1", "content": "shortened result"}
+    event, = _events(capsys)
+    assert event["turn_id"] == capture.turn_id
+    assert event["message_id"] == "transport-id"
+    assert event["completion_id"] == "blocked" and event["tool_call_count"] == 0
+    assert event["request_evidence"]["tool_schemas"][0]["name"] == "Bash"
+    result, = event["request_evidence"]["sent_tool_results"]
+    assert result["tool_call_id"] == "c1" and result["status"] == status and result["executed"]
+    assert result["evidence_turn_id"] == capture.turn_id and result["evidence_index"] == 0
+    assert result["result_transforms"] == ["tool_pipeline"]
+    assert result["projection_changed"] is False
+    observation = capture.archive_entries()[0]["observation"]
+    assert observation["result_transforms"] == ["tool_pipeline"]
+    assert observation["source_request_id"] == result["source_request_id"] == usage[0].inference.request_id
+    assert usage[0].inference.inference_id != usage[1].inference.inference_id
+    assert event["recovery"]["status"] == "accepted"
+    assert event["recovery"]["completion_id"] == "recovered"
+    assert event["recovery"]["request_id"] != event["request_id"]
+    assert event["recovery"]["usage"]["reasoning_tokens"] == 5
+    assert event["recovery"]["usage"]["cached_tokens"] == 30
+    assert "private tool output" not in repr(event) and "shortened result" not in repr(event)
+
+
+def test_evidence_reports_projection_and_leaves_ambiguous_receipts_unknown():
+    from core.tools.arguments import ExecutionLog, ExecutionRecord
+    from runners.deepinfra_diagnostics import request_evidence
+
+    def result(call_id, content):
+        return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+    history = [
+        result("projected", "original"), result("removed", "pruned"),
+        result("duplicate", "old"), result("duplicate", "new"),
+    ]
+    executions = ExecutionLog()
+    executions.record(ExecutionRecord("projected", "Bash", "ok"))
+    executions.record(ExecutionRecord("duplicate", "Read", "failed"))
+    request = {"messages": [result("projected", "shrunk"), result("duplicate", "new")]}
+    evidence = request_evidence(request, history, executions, None)
+    projected, duplicate = evidence["sent_tool_results"]
+    assert projected["tool_call_id"] == "projected"
+    assert projected["projection_changed"] is True
+    assert projected["status"] == "ok"
+    assert duplicate == {"tool_call_id": "duplicate"}
 
 
 @pytest.fixture(autouse=True)
@@ -282,7 +368,10 @@ async def test_event_carries_no_content_or_credentials(tmp_path, capsys):
     allowed = {
         "event", "backend", "model_id", "completion_id", "finish_reason",
         "tool_call_count", "tools_present", "tool_count", "attempt", "route",
-        "session_id",
+        "session_id", "evidence_version", "guard_version", "request_id",
+        "inference_id", "turn_id", "message_id", "request_evidence", "guard_evidence",
+        "requested_max_tokens", "recovery", "prompt_tokens", "completion_tokens",
+        "cached_tokens", "cache_write_tokens", "reasoning_tokens",
     }
     assert set(event) == allowed
 
@@ -344,6 +433,116 @@ async def test_no_event_when_the_retry_succeeds_normally(tmp_path, capsys):
     assert _events(capsys) == []
 
 
+@pytest.mark.asyncio
+async def test_usage_meters_failed_send_and_retries_against_the_same_step(tmp_path, capsys):
+    retry = _completion("Verified.", completion_id="answer")
+    retry["usage"] = {"prompt_tokens": 18, "completion_tokens": 7,
+                      "completion_tokens_details": {"reasoning_tokens": 3},
+                      "estimated_cost": 0.0007}
+    provider = _ScriptedProvider([
+        _CacheKeyRejected(),
+        _completion(LEAKED, completion_id="blocked"),
+        retry,
+    ])
+    runner = _runner(tmp_path, provider, tools=[_Tool("Bash")])
+    usage, audit = [], []
+    runner._usage_sink = usage.append
+    runner._diagnostic_sink = lambda _thread, kind, event: audit.append((kind, event))
+    await runner.query("Do one check.")
+
+    assert (await _drive(runner))[-1].is_error is False
+    assert len(usage) == len(provider.requests) == 3
+    rejected, leaked, answer = usage
+    assert [row.outcome for row in usage] == ["error", "ok", "ok"]
+    assert rejected.completion_tokens is None and rejected.provider_estimated_cost is None
+    assert rejected.error == "_CacheKeyRejected"
+    assert [row.inference.sequence for row in usage] == [1, 2, 3]
+    assert len({row.inference.inference_id for row in usage}) == 1
+    assert len({row.inference.turn_id for row in usage}) == 1
+    assert leaked.inference.retry_of_request_id == rejected.inference.request_id
+    assert answer.inference.retry_of_request_id == leaked.inference.request_id
+    assert answer.completion_id == "answer"
+    assert answer.reasoning_tokens == 3
+    assert answer.provider_estimated_cost == 0.0007
+    assert all(row.elapsed_ms >= 0 for row in usage)
+    event, = _events(capsys)
+    assert event["request_id"] == leaked.inference.request_id
+    assert event["recovery"]["request_id"] == answer.inference.request_id
+    assert [kind for kind, _ in audit] == ["dsml_leak"]
+
+
+@pytest.mark.asyncio
+async def test_standalone_usage_uses_the_existing_audit_with_auxiliary_model(tmp_path):
+    provider = _ScriptedProvider([_completion("Summary.", completion_id="auxiliary")])
+    runner = _runner(tmp_path, provider)
+    events = []
+    runner._diagnostic_sink = lambda _thread, kind, event: events.append((kind, event))
+    await runner.query("Check the patch.", message_id="transport-id")
+
+    await runner._request_completion(
+        model="summary-model", messages=[{"role": "user", "content": "private"}],
+        purpose="tool_result_summary",
+    )
+
+    (kind, record), = events
+    assert kind == "model_request"
+    assert record["model_id"] == "summary-model"
+    assert record["inference"]["purpose"] == "tool_result_summary"
+    assert record["inference"]["turn_id"] == runner._diagnostic_turn_id
+    assert record["inference"]["message_id"] == "transport-id"
+    assert "private" not in repr(record)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_sdk_attempt_is_metered_without_fabricating_usage(tmp_path):
+    import asyncio
+
+    provider = _ScriptedProvider([asyncio.CancelledError()])
+    runner = _runner(tmp_path, provider)
+    usage = []
+    runner._usage_sink = usage.append
+    with pytest.raises(asyncio.CancelledError):
+        await runner._call_deepinfra()
+    record, = usage
+    assert record.outcome == "cancelled"
+    assert record.prompt_tokens is None and record.completion_id is None
+    assert record.inference.sequence == 1
+    assert len(provider.requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_usage_observer_preserves_requests_tool_order_and_reply(tmp_path):
+    from core.tools.registry import Tool, ToolResult
+
+    async def run(path, sink):
+        calls = [{"id": label, "type": "function",
+                  "function": {"name": "Read", "arguments": "{}"}}
+                 for label in ("first", "second")]
+        provider = _ScriptedProvider([
+            _completion(None, finish_reason="tool_calls", tool_calls=calls),
+            _completion("Both checks completed."),
+        ])
+        runner = _runner(path, provider)
+        runner._usage_sink = sink
+        executed = []
+
+        def run_tool(_args):
+            executed.append(len(executed) + 1)
+            return ToolResult(f"Check {executed[-1]} completed.")
+
+        runner.tools = {"Read": Tool(_Tool("Read").schema, lambda _args: "", run_tool)}
+        await runner.query("Check both fixtures.")
+        await _drive(runner)
+        return provider.requests, executed, runner.messages[-1]
+
+    usage = []
+    unmetered = await run(tmp_path / "unmetered", None)
+    observed = await run(tmp_path / "observed", usage.append)
+    assert observed == unmetered
+    assert observed[1:] == ([1, 2], {"role": "assistant", "content": "Both checks completed."})
+    assert len(usage) == len(observed[0]) == 2
+
+
 # ---------------------------------------------------------------------------
 # Silence on other outcomes
 # ---------------------------------------------------------------------------
@@ -382,16 +581,35 @@ async def test_no_event_when_a_structured_call_is_dispatched(tmp_path, capsys):
 
 
 @pytest.mark.asyncio
-async def test_no_event_on_the_output_limit_failure(tmp_path, capsys):
-    """A different guard firing must not emit the DSML diagnostic."""
-    provider = _ScriptedProvider([_completion("Looks complete.", finish_reason="length")])
+@pytest.mark.parametrize("completion_tokens", [3072, 900, None])
+async def test_output_limit_records_the_sent_cap_and_provider_usage(
+    tmp_path, capsys, completion_tokens,
+):
+    completion = _completion(LEAKED, finish_reason="length")
+    if completion_tokens is not None:
+        completion["usage"] = {"prompt_tokens": 1234, "completion_tokens": completion_tokens}
+    provider = _ScriptedProvider([completion])
     runner = _runner(tmp_path, provider, tools=[_Tool("Bash")])
+    runner.max_tokens = 3072
 
     messages = await _drive(runner)
 
     assert messages[0].is_error is True
     assert "output limit" in messages[0].result
-    assert _events(capsys) == []
+    request, = provider.requests
+    event, = _events(capsys)
+    assert event["event"] == "output_limit"
+    assert event["finish_reason"] == "length"
+    assert event["requested_max_tokens"] == request["max_tokens"] == 3072
+    assert event["completion_tokens"] == completion_tokens
+    assert event["prompt_tokens"] == (1234 if completion_tokens is not None else None)
+    assert LEAKED not in repr(event)
+    assert "shorter reply" in messages[0].result
+    assert "a cap of 3,072" in messages[0].result
+    if completion_tokens is not None:
+        assert f"{completion_tokens:,} completion tokens" in messages[0].result
+    else:
+        assert "completion tokens" not in messages[0].result
 
 
 # ---------------------------------------------------------------------------
@@ -557,6 +775,8 @@ async def test_three_sends_with_a_locally_rejected_candidate(tmp_path, capsys, m
     runner = _runner(tmp_path, provider, tools=[_Tool("Bash")])
     # Reject the first stronger level; the next one is permitted and sent.
     runner._budget = _GatedBudget(_real_budget(monkeypatch), reject_levels={1})
+    usage = []
+    runner._usage_sink = usage.append
 
     await _drive(runner)
 
@@ -565,6 +785,11 @@ async def test_three_sends_with_a_locally_rejected_candidate(tmp_path, capsys, m
     assert provider.requests[-1] == provider.requests[-2]
     assert event["attempt"] == 2
     assert event["route"] == "context_limit_recovery"
+    assert [row.inference.sequence for row in usage] == [1, 2, 3]
+    assert [row.inference.dispatch_route for row in usage] == [
+        None, "context_limit_recovery", "malformed_reply_retry",
+    ]
+    assert usage[1].inference.request_id == event["request_id"]
 
 
 @pytest.mark.asyncio

@@ -967,8 +967,8 @@ class FailureIndex:
             self._mandates[reference] = text
         # Bound the index itself; oldest entries fall out, and they remain in
         # the archive under their reference.
-        if len(self._mandates) > MAX_MANDATE_RECORDS:
-            keep = list(self._mandates.items())[-MAX_MANDATE_RECORDS:]
+        if len(self._mandates) > self.MAX_MANDATE_RECORDS:
+            keep = list(self._mandates.items())[-self.MAX_MANDATE_RECORDS:]
             self._mandates = dict(keep)
 
     def query_mandates(self, text: str = "", limit: int = 10) -> list[tuple[str, str]]:

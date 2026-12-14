@@ -14,8 +14,11 @@ into the new one. Nothing here reads or writes the old names.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 
 class JsonFileHistoryStore:
@@ -63,3 +66,27 @@ class JsonFileHistoryStore:
     def save(self, session_id: str, messages: list[dict]) -> None:
         """Write the session's messages."""
         self._path(session_id).write_text(json.dumps(messages, indent=2))
+
+    def save_turn_evidence(self, entries: list[dict]) -> str:
+        """Save a tool trace independently of the mutable conversation history.
+
+        A content-derived path preserves earlier evidence when a delivery is
+        retried with different tool outcomes. The returned path is relative to
+        the platform session base, with the runner's history directory included.
+        """
+        data = json.dumps(entries, sort_keys=True, ensure_ascii=True).encode("utf-8")
+        digest = hashlib.sha256(data).hexdigest()
+        path = self.directory / "_turn_evidence" / f"{digest}.json"
+        if not path.is_file() or path.read_bytes() != data:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with NamedTemporaryFile(dir=path.parent, delete=False) as pending:
+                temporary = Path(pending.name)
+                try:
+                    pending.write(data)
+                    pending.flush()
+                    os.fsync(pending.fileno())
+                    pending.close()
+                    temporary.replace(path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        return path.relative_to(self.directory.parent).as_posix()

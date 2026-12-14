@@ -8,6 +8,7 @@ partial reply out of both the platform and the saved assistant history.
 
 import re
 from collections import Counter
+from dataclasses import dataclass, field
 
 #: A loop has to repeat a unit at least this many times in a row to count as
 #: sustained. Two or three repetitions of a real sentence are normal emphasis;
@@ -69,12 +70,34 @@ LEAK_MARKUP_ERROR = "The model's reply leaked tool-protocol markup and was not p
 REPEATING_REPLY_ERROR = "The model returned a reply that kept repeating itself."
 
 
+@dataclass(frozen=True)
+class ReplyRejection:
+    kind: str
+    error: str
+    evidence: dict = field(default_factory=dict)
+
+
 def malformed_reply_kind(content: object) -> str | None:
     """Recognize the two observed transport-output failures outside code quotes."""
-    if _leaks_tool_protocol(content):
-        return "dsml_leak"
-    if isinstance(content, str) and _has_bare_angle_flood(content):
-        return "bare_angle_flood"
+    rejection = _malformed_reply(content)
+    return rejection.kind if rejection else None
+
+
+def _malformed_reply(content: object) -> ReplyRejection | None:
+    if not isinstance(content, str):
+        return None
+    match = _tool_protocol_match(content)
+    if match:
+        prefix = content[:match.start()]
+        return ReplyRejection("dsml_leak", LEAK_MARKUP_ERROR, {
+            "region": [match.start(), match.end()], "coordinate": "character",
+            "classification": "unquoted_protocol", "count": 1, "threshold": 1,
+            "quoted": False,
+            "backslash_escaped": bool((len(prefix) - len(prefix.rstrip("\\"))) % 2),
+        })
+    flood = _bare_angle_flood(content)
+    if flood:
+        return ReplyRejection("bare_angle_flood", REPEATING_REPLY_ERROR, flood)
     return None
 
 
@@ -82,24 +105,31 @@ def completion_error(
     finish_reason: str | None, content: object, *, has_tool_calls: bool,
 ) -> str | None:
     """Return an error before publishing text or dispatching incomplete tool calls."""
+    rejection = completion_rejection(finish_reason, content, has_tool_calls=has_tool_calls)
+    return rejection.error if rejection else None
+
+
+def completion_rejection(
+    finish_reason: str | None, content: object, *, has_tool_calls: bool,
+) -> ReplyRejection | None:
     if finish_reason == "length":
-        return "The model reached its output limit before completing the reply."
+        return ReplyRejection("output_limit", "The model reached its output limit before completing the reply.")
 
-    kind = malformed_reply_kind(content)
-    if kind == "dsml_leak":
-        return LEAK_MARKUP_ERROR
-    if kind == "bare_angle_flood":
-        return REPEATING_REPLY_ERROR
-
+    if malformed := _malformed_reply(content):
+        return malformed
     if not has_tool_calls:
         if not isinstance(content, str) or not content.strip():
-            return "The model stopped without producing a final reply."
-        if _has_repetitive_reply_tail(content):
-            return REPEATING_REPLY_ERROR
+            return ReplyRejection("empty_reply", "The model stopped without producing a final reply.")
+        if repetition := _repetitive_reply(content):
+            return ReplyRejection("prose_repetition", REPEATING_REPLY_ERROR, repetition)
     return None
 
 
 def _leaks_tool_protocol(content: object) -> bool:
+    return _tool_protocol_match(content) is not None
+
+
+def _tool_protocol_match(content: object) -> re.Match | None:
     """True when a completion's own prose carries tool-protocol markup.
 
     A reply that *quotes* the markup — in a fenced block or a backtick span,
@@ -114,7 +144,7 @@ def _leaks_tool_protocol(content: object) -> bool:
     outside the fence is still caught.
     """
     if not isinstance(content, str) or not content:
-        return False
+        return None
     regions = None
     for pattern in _LEAK_PATTERNS:
         for match in pattern.finditer(content):
@@ -123,8 +153,8 @@ def _leaks_tool_protocol(content: object) -> bool:
             if not _inside(match.start(), regions):
                 prefix = content[content.rfind("\n", 0, match.start()) + 1:match.start()]
                 if not (prefix.startswith(("    ", "\t")) or prefix.lstrip().startswith(">")):
-                    return True
-    return False
+                    return match
+    return None
 
 
 #: The provider's reserved full-width vertical bar, U+FF5C.
@@ -335,15 +365,21 @@ def _repeated_marker_share(content: str) -> float:
 
 def _longest_contiguous_run(units: list[str]) -> int:
     """Length of the longest run of neighbouring identical units."""
-    longest = 0
-    run = 1
-    for previous, current in zip(units, units[1:]):
+    return _longest_run(units)[0]
+
+
+def _longest_run(units: list[str]) -> tuple[int, int]:
+    longest, start = 0, 0
+    previous, run = None, 0
+    for index, current in enumerate(units):
         run = run + 1 if current == previous else 1
-        longest = max(longest, run)
-    return max(longest, run if units else 0)
+        if run > longest:
+            longest, start = run, index + 1 - run
+        previous = current
+    return longest, start
 
 
-def _worst_window_repetition(units: list[str]) -> float:
+def _worst_window_repetition(units: list[str]) -> tuple[float, int]:
     """Highest share of repeated phrases in any contiguous window of units.
 
     This is the signal that catches a stuck model whose phrases keep changing
@@ -361,15 +397,18 @@ def _worst_window_repetition(units: list[str]) -> float:
     are unique.
     """
     if len(units) < _LOOP_WINDOW:
-        return 0.0
+        return 0.0, 0
 
     worst = 0.0
+    worst_start = 0
     for start in range(len(units) - _LOOP_WINDOW + 1):
         window = units[start:start + _LOOP_WINDOW]
-        worst = max(worst, _repeated_share(window))
+        score = _repeated_share(window)
+        if score > worst:
+            worst, worst_start = score, start
         if worst == 1.0:
             break
-    return worst
+    return worst, worst_start
 
 
 def _repeated_share(units: list[str]) -> float:
@@ -381,7 +420,7 @@ def _repeated_share(units: list[str]) -> float:
     return repeated / len(units)
 
 
-def _has_repetitive_reply_tail(content: str) -> bool:
+def _repetitive_reply(content: str) -> dict | None:
     """Detect a sustained loop of short prose in a final reply.
 
     Repetition is judged inside a contiguous window of prose, not across the
@@ -407,36 +446,45 @@ def _has_repetitive_reply_tail(content: str) -> bool:
     # measured in words, never in lines — a model looping on one unbroken
     # sentence emits a single "line" of thousands of words.
     if len(content.split()) < _MIN_LOOP_WORDS:
-        return False
+        return None
 
     prose = _without_fenced_blocks(content)
     if len(prose.split()) < _MIN_LOOP_WORDS:
-        return False
+        return None
 
     if _is_compact_marker_report(prose):
         # A short checklist or status table that repeats a marker ("ok." x12)
         # restates a compact fact; it is a report, not a model looping.
-        return False
+        return None
 
     units = _units(prose)
     if len(units) < _MIN_CONTIGUOUS_REPEATS:
-        return False
+        return None
 
     # A contiguous window that is almost entirely repeated phrases. This covers
     # one phrase over and over, a few phrases cycling in a fixed order, and the
     # same few phrases reshuffled — the shape that produced the incident.
-    if _worst_window_repetition(units) >= _MIN_WINDOW_REPETITION:
-        return True
+    score, start = _worst_window_repetition(units)
 
     # A reply too short to fill a window is judged as one window, so a short
     # flood is not exempt just for being under the window size.
-    if len(units) < _LOOP_WINDOW and _repeated_share(units) >= _MIN_WINDOW_REPETITION:
-        return True
+    if len(units) < _LOOP_WINDOW:
+        score = _repeated_share(units)
+    if score >= _MIN_WINDOW_REPETITION:
+        return {"coordinate": "normalized_prose_unit",
+                "region": [start, start + min(len(units), _LOOP_WINDOW)],
+                "score": score, "threshold": _MIN_WINDOW_REPETITION,
+                "classification": "prose"}
 
     # Otherwise fall back to an in-a-row run, which also decides a repeated
     # block that is long enough to be a flood inside a longer reply.
-    run = _longest_contiguous_run(units)
-    return run >= _MIN_CONTIGUOUS_REPEATS and run / len(units) >= _MIN_LOOP_UNIT_SHARE
+    run, start = _longest_run(units)
+    if run >= _MIN_CONTIGUOUS_REPEATS and run / len(units) >= _MIN_LOOP_UNIT_SHARE:
+        return {"coordinate": "normalized_prose_unit", "region": [start, start + run],
+                "count": run, "min_run": _MIN_CONTIGUOUS_REPEATS,
+                "score": run / len(units), "threshold": _MIN_LOOP_UNIT_SHARE,
+                "classification": "prose"}
+    return None
 
 
 _MIN_BARE_ANGLE_LINES = 100
@@ -444,15 +492,17 @@ _MIN_BARE_ANGLE_RUN = 20
 _BARE_ANGLE_LINE = re.compile(r"(?m)^ {0,3}<[ \t]*\r?$")
 
 
-def _has_bare_angle_flood(content: str) -> bool:
+def _bare_angle_flood(content: str) -> dict | None:
     """Count sustained runs of bare '<' lines outside Markdown code quotes."""
     if content.count("<") < _MIN_BARE_ANGLE_LINES:
-        return False
+        return None
     regions = iter(_quoted_regions(content))
     start, end = next(regions, (len(content), len(content)))
     run = 0
     completed = 0
     previous_end = 0
+    first_counted = None
+    run_start = 0
     for match in _BARE_ANGLE_LINE.finditer(content):
         while match.start() >= end:
             start, end = next(regions, (len(content), len(content)))
@@ -460,10 +510,18 @@ def _has_bare_angle_flood(content: str) -> bool:
         if quoted or content[previous_end:match.start()].strip():
             if run >= _MIN_BARE_ANGLE_RUN:
                 completed += run
+                if first_counted is None:
+                    first_counted = run_start
             run = 0
         if not quoted:
+            if not run:
+                run_start = match.start()
             run += 1
             if run >= _MIN_BARE_ANGLE_RUN and completed + run >= _MIN_BARE_ANGLE_LINES:
-                return True
+                return {"coordinate": "character",
+                        "region": [run_start if first_counted is None else first_counted, match.end()],
+                        "classification": "unquoted_punctuation", "count": completed + run,
+                        "min_run": _MIN_BARE_ANGLE_RUN, "threshold": _MIN_BARE_ANGLE_LINES,
+                        "quoted": False}
         previous_end = match.end()
-    return False
+    return None

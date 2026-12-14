@@ -3,7 +3,8 @@
 **Status:** cross-session exclusion (#51), exactly-once delivery of a retained handoff
 (#52), and the episodic-recall audit (#53) are complete. Handoff *recovery* for a
 re-created session remains deferred. See *Findings* for the audit outcome.
-**Base:** AgentGate `main` after #52. Agentdatabase 0.10.0.
+**Audit baseline:** AgentGate `main` after #52 with AgentDB 0.10.0.
+See the [AgentDB setup](../README.md#agentdb-governed-memory--enabled-by-default) for the current dependency and recall policy.
 **Predecessor:** legacy compaction persistence (#51).
 **Runtime update:** CLM M1 (#56) now projects DeepInfra’s normal budgeted
 provider request from an append-only transcript. That path skips the legacy

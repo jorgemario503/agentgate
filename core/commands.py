@@ -103,6 +103,7 @@ async def autoapprove_reply(
     *,
     user_id: Optional[str] = None,
     session_store=None,
+    backend: str = "",
 ) -> str:
     if not is_admin:
         return "🚫 Only admins can toggle auto-approval."
@@ -114,6 +115,9 @@ async def autoapprove_reply(
             session_store.append_audit_log(
                 thread_id, "auto_approve_toggle", {"state": "on", "user_id": user_id}
             )
+        if backend == "codex":
+            return ("✅ Upcoming Codex shell commands and workspace edits in this chat will be auto-approved "
+                    "until you turn auto-approval off or the bot restarts.")
         return ("✅ Auto-approval enabled for this chat until you turn it off or "
                 "the bot restarts. Blocked-pattern and settings.json deny rules "
                 "still apply.")
@@ -124,6 +128,8 @@ async def autoapprove_reply(
             session_store.append_audit_log(
                 thread_id, "auto_approve_toggle", {"state": "off", "user_id": user_id}
             )
+        if backend == "codex":
+            return "🔒 Upcoming Codex shell commands and workspace edits in this chat require approval."
         return "🔒 Auto-approval disabled for this session."
     state = "on" if approvals.is_auto_approved(thread_id) else "off"
     return f"Usage: autoapprove on|off (currently {state})"
@@ -217,6 +223,20 @@ def reasoning_reply(
     from core.reasoning import REASONING_LEVELS, resolve
 
     arg = raw_args.strip().lower()
+
+    if backend == "codex":
+        if not arg or arg in ("status", "show"):
+            effort = f"`{state.level}` requested" if state.explicit_level else "selected by Codex"
+            return f"🧠 Codex reasoning effort: {effort}. Model: `{model_id or 'Codex default'}`."
+        if arg not in REASONING_LEVELS:
+            return "Usage: reasoning off|low|medium|high|status"
+        state.level = arg
+        state.explicit_level = True
+        if session_store is not None:
+            session_store.append_audit_log(
+                thread_id, "reasoning_level", {"level": arg, "backend": backend, "model": model_id}
+            )
+        return f"🧠 Codex reasoning effort requested: `{arg}`. Available levels depend on the model."
 
     if not arg or arg == "status":
         return _reasoning_status(backend, model_id, state)
@@ -384,6 +404,7 @@ async def _cmd_autoapprove(ctx: CommandContext) -> str:
         is_admin=ctx.is_admin,
         user_id=ctx.user_id,
         session_store=_store(ctx),
+        backend=ctx.backend,
     )
 
 

@@ -150,6 +150,7 @@ class ReasoningRuntimeState:
     last_reasoning: str = ""
     model_id: str = ""
     detail: str = ""
+    explicit_level: bool = False
 
     def reset_for_model(self, model_id: str) -> None:
         if model_id != self.model_id:

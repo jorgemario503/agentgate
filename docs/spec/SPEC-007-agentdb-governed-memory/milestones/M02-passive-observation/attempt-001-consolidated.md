@@ -4,6 +4,9 @@
 **Outcome:** merged as AgentGate PR #66, merge SHA `05ad0d2`, validated candidate `d7a6291`.
 **Upstream:** `agentdatabase==0.11.0` (PyPI; agentdb `c4e4a6b`, tag `v0.11.0`).
 
+This report records the original merge validation. The current [operations guide](attempts/attempt-001/operations.md)
+covers the default write grant and the recall exclusion added after that validation.
+
 > **Consolidation note.** This replaces nine incrementally-written reports from the same attempt
 > (`implementation-report`, `integration-gaps-report`, `release-readiness`, `consolidation-report`,
 > `final-report`, `loc-breakdown`, `upstream-precondition-check`, `upstream-candidate-verification`,
@@ -80,7 +83,7 @@ consumer-defined** — nothing decays, deduplicates, consolidates or deletes.
 |---|---|---|
 | 1 | **Buffer leaked at session close** — `close_client` never touched `_capture` | proved before fixing (`buffer after close: True`) |
 | 2 | **Flush ordered after the client was dropped** — durability guard then correctly refused; an interrupted turn's work was lost | my own test caught it |
-| 3 | **Dead `_environment` lookups** on three runners implied state no runner holds | removed; environment resolves `AGENTGATE_ENV` → explicit → `local` |
+| 3 | **Dead `_environment` lookups** on three runners implied state no runner holds | removed. An explicit caller label takes precedence over `AGENTGATE_ENV`, then `local` is the fallback. |
 | 4 | **`_retire_previous` host workaround** | removed once upstream shipped `replace=` (S3) |
 | 5 | Three duplicated `_observe_occurrence` shims, three `_flush_history` bodies | collapsed to one shared function each |
 | 6 | Test read back assets anonymously, denied by the merged authorization fix | fixed to read as the writing agent |
@@ -158,5 +161,6 @@ duplication removal saved ~57 lines — real, but an order of magnitude smaller 
 
 | ID | State |
 |---|---|
-| AC-01 … AC-04, AC-06 … AC-14 | satisfied (see `spec.md` §B6; gates, cleanup and evidence tests named per criterion) |
+| AC-01, AC-02, AC-04, AC-06, AC-09 … AC-14 | covered by the M01/M02 validation |
+| AC-03, AC-07, AC-08 | broader default-path bypass, scoped discovery, and prose-producer removal remain open |
 | **AC-05** | **OPEN** — 3 reproducible / 10 deferred / 5 out-of-scope of the 18 fixtures; carried to M03–M04. Exact reproduction (≥14/18) still **unmet**. |

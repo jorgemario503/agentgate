@@ -33,6 +33,7 @@ Sessions are isolated per platform and per thread, stored under
 | Backend | Flag | Requires |
 |---|---|---|
 | Claude (default) | `--claude` | `claude` CLI logged in |
+| Codex | `--codex` | `codex` CLI on PATH and authenticated |
 | Fireworks | `--fireworks` | `FIREWORKS_API_KEY` + `FIREWORKS_MODEL` |
 | DeepInfra | `--deepinfra` | `DEEPINFRA_API_KEY` + `DEEPINFRA_MODEL` |
 | Ollama | `--ollama` | Ollama server running, `OLLAMA_MODEL` |
@@ -69,6 +70,7 @@ python run.py --whatsapp
 
 python run.py --slack --telegram                        # several at once
 python run.py --slack deepinfra                         # non-default backend
+python run.py --slack codex                             # Codex CLI
 python run.py --telegram ollama surfer qwen3:14b        # runner, bot_id, model
 python run.py --list-bots                               # configured identities
 ```
@@ -84,7 +86,7 @@ Positional arguments differ per channel, because only Telegram has bot identitie
 | `--whatsapp` | `[runner] [model]` |
 | `--telegram` | `[runner] [bot_id] [model]` |
 
-`runner` is one of `claude` (default), `deepinfra`, `fireworks`, `ollama`, `mlx`.
+`runner` is one of `claude` (default), `codex`, `deepinfra`, `fireworks`, `ollama`, `mlx`.
 
 Bots can also be started directly:
 
@@ -92,7 +94,81 @@ Bots can also be started directly:
 python -m bots.telegram --claude
 python -m bots.telegram --ollama --model qwen3:14b --bot personal
 python -m bots.slack --deepinfra
+python -m bots.telegram --codex
 ```
+
+### Codex CLI
+
+Install Codex CLI 0.175.0 or later and run `codex login` as the OS user that runs AgentGate.
+Select `codex` for Slack, Telegram, or WhatsApp. The usual model argument
+sets the Codex model. When omitted, the CLI selects it. AgentGate records a
+Codex conversation ID per bot thread so replies can resume after a restart.
+Codex keeps the transcript in its local session store.
+
+Codex resolves known directories and reports the active Git branch through
+the read-only MCP tool `lookup_directory`. Native shell commands and patches
+use a managed `PreToolUse` hook. With auto-approval off, AgentGate posts each
+proposed action in the originating chat and waits for `yes` or `no` before
+Codex proceeds.
+
+Codex can write in the session workspace and inspect configured
+`ADDITIONAL_DIRS`. Its native tool sandbox disables network access. Use
+`CODEX_SHELL_READ_DIRS` for specific read-only toolchain installations outside
+the workspace, such as a local Node installation.
+
+Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` skip the chat
+prompt for upcoming Codex actions in that conversation, including during an
+active turn. Path and blocked-pattern checks still apply. `autoapprove off`
+restores prompts. A restart starts the bot with prompts enabled.
+[Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
+
+Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
+from the same AgentGate checkout you run. For the configuration below:
+
+```bash
+sudo install -d -m 0755 /etc/codex/hooks
+sudo install -m 0644 scripts/codex_permission_hook.py /etc/codex/hooks/codex_permission_hook.py
+sudo -e /etc/codex/requirements.toml
+```
+
+Merge these settings, replacing the earlier AgentGate `PermissionRequest`
+hook and shell feature setting if present. Set the hook timeout above
+`APPROVAL_TIMEOUT_SECONDS` (14,400 seconds by default).
+
+```toml
+allow_managed_hooks_only = true
+allowed_approvals_reviewers = ["user"]
+
+[features]
+hooks = true
+shell_tool = true
+unified_exec = false
+
+[hooks]
+managed_dir = "/etc/codex/hooks"
+
+[[hooks.PreToolUse]]
+matcher = "^(Bash|apply_patch)$"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "/usr/bin/python3 -I /etc/codex/hooks/codex_permission_hook.py"
+timeout = 14430
+onFailure = "block"
+```
+
+Managed requirements apply host-wide. This configuration gates Bash and
+patches on the AgentGate approval bridge and uses one-shot shell execution.
+Restart AgentGate after deploying the branch and installing the hook. The
+runner checks the installed policy and helper before starting a chat turn.
+[Codex managed hook setup](https://learn.chatgpt.com/docs/hooks#managed-hooks-from-requirementstoml)
+
+Use `/reasoning low|medium|high` in Telegram or `@bot reasoning low|medium|high`
+in Slack to request the same reasoning effort that Codex exposes under
+`/model`. The setting applies to subsequent turns, including resumed sessions.
+`reasoning off` requests the CLI's `none` effort. The selected model determines
+which levels it supports. `reasoning status` reports the requested level.
+[Codex model and reasoning controls](https://learn.chatgpt.com/docs/developer-commands?surface=cli#switch-models-with-model)
 
 ---
 
@@ -129,6 +205,15 @@ phrases over and over, in any order. A report that repeats one verdict under
 distinct headings is not a loop; the headings break the stretch. A failed turn
 posts one notice and keeps the work that already completed in the session
 history.
+
+On DeepInfra, AgentGate sends an output cap only when one is configured through
+`DEEPINFRA_MAX_TOKENS` or `MAX_TOKENS`. Otherwise DeepInfra chooses the output
+limit. An output-limit notice shows any cap AgentGate sent and the
+completion-token count when DeepInfra supplies it. The bot log records both
+in an `output_limit` diagnostic, separately from malformed-reply events.
+For protocol tags or repeated replies, the
+[DeepInfra incident procedure](docs/runner-surface-contract.md#trace-a-deepinfra-incident)
+shows how to follow the model request, tool outcome, retry, and Slack delivery.
 
 ### Telegram
 
@@ -368,9 +453,8 @@ history from disk by thread id.
 
 ## AgentDB (governed memory — enabled by default)
 
-AgentDB ships with the app (see `requirements.txt`) and is **on by default**:
-the agent gains persistent cross-session memory, governed by
-[`permissions.yaml`](permissions.yaml).
+AgentGate requires `agentdatabase>=0.11.0` and enables governed memory by default.
+AgentDB applies the policy in [`permissions.yaml`](permissions.yaml).
 
 Configuration via `.env` (defaults shown):
 
@@ -378,12 +462,33 @@ Configuration via `.env` (defaults shown):
 AGENTDB_ENABLED=true
 AGENTDB_MEMORY_DIR=./agentdb-workspace
 AGENTDB_PERMISSIONS_PATH=./permissions.yaml
+# Optional turn-record label, defaults to local
+AGENTGATE_ENV=
+# Optional session-close synthesis
+AGENTDB_CONSOLIDATION_ENABLED=false
 ```
 
-Startup **fails loudly** with an actionable message if the package, the
-permissions file, or the memory dir is missing. To run deliberately without
-governed memory, set `AGENTDB_ENABLED=false` (governed memory and the
-`/conflicts` command are then unavailable).
+AgentDB creates the workspace and its `config/memory.yaml` as needed. Startup
+reports a missing dependency, a missing permissions file, or an initialization
+error. Set `AGENTDB_ENABLED=false` to disable governed memory and `/conflicts`.
+
+DeepInfra, Fireworks, and Local record structured tool outcomes under
+`memory/experience/`. Redelivery of the same platform message updates the same
+live experience record. Hosts without a message ID get a new identity for each
+turn. Tool evidence is saved under `<runner>_history/_turn_evidence/` before
+AgentDB receives a reference, so trimming or compacting the conversation
+history leaves that evidence available. With a custom policy, grant
+`can_write` on `memory/experience/` to the agent scopes that capture turns.
+The bundled policy grants writes and leaves reads to separately authorized
+operators. All runners exclude these records from generic model recall. The
+open-model session work log reports files and directories from successful
+Read, Write, and Edit results.
+
+`AGENTDB_CONSOLIDATION_ENABLED` controls session-close synthesis and requires a
+configured consolidation model. AgentDB's automatic consolidation is configured
+separately under `profile.consolidation` in `config/memory.yaml`. To disable that
+automatic job, set `profile.consolidation.enabled: false` in the workspace config
+and retain the other profile settings.
 
 For semantic retrieval, set `embeddings: {enabled: true}` in
 `<AGENTDB_MEMORY_DIR>/config/memory.yaml` and install
@@ -627,7 +732,7 @@ Until such a workflow exists, leave the seam returning `None`.
 ### Withdrawal is a consequence of the per-request lookup
 
 There is no separate withdrawal mechanism. Each request resolves the configured key
-through `AgentDB.select_unique()` (agentdatabase 0.10.0), which returns the sole live,
+through `AgentDB.select_unique()`, which returns the sole live,
 readable record for that key or nothing. So a maintainer withdrawing guidance by
 deleting or re-scoping the record is observed on the **next request** — no cache to
 invalidate, no notification to send. The same lookup reports a missing record, an
@@ -652,21 +757,17 @@ Two caveats worth stating plainly:
 The exclusion is an exact prefix: `memory/team/guidance/migration` is an ordinary key
 and is unaffected.
 
-### Compaction summaries are excluded on every runner
+### Shared recall exclusions
 
-A second namespace is excluded from generic recall, **on every runner** that injects
-recall (DeepInfra, Local, Fireworks, and Claude):
+DeepInfra, Local, Fireworks, and Claude exclude these prefixes from generic recall.
 
 | Prefix | Why |
 |---|---|
 | `memory/compaction/summary/` | A session handover belongs to the session that wrote it. Matching one by wording is the cross-session leak a resume must not have. |
+| `memory/experience/` | Passive turn records are available for authorized inspection. Scoped model discovery is deferred. |
 
-This carries no policy and is not tied to guidance: a summary written by one session
-must not reach another whichever runner reads the store. Unlike the guidance prefix,
-it is applied everywhere rather than DeepInfra-wide.
-
-Excluding the *record* costs nothing on resume — the copy retained in the compacted
-transcript is what a resume reads, and it stays exactly where it is.
+On resume, a handoff already in the compacted transcript remains available. Recovery of a
+missing handoff is deferred.
 
 ## Repo map and `ADDITIONAL_DIRS`
 
@@ -951,7 +1052,7 @@ python -c "from core.context.repo_map import build_repo_map_segment as b; \
 agentgate/
 ├── run.py                    # launch one or more bots as subprocesses
 ├── .env.example              # all env vars documented
-├── permissions.yaml          # AgentDB write permissions
+├── permissions.yaml          # AgentDB read and write permissions
 ├── docs/slack-manifest.yaml  # Slack app manifest (tiered scopes)
 │
 ├── prompts/                  # editable prompt text: base.md, hard_rules.md,

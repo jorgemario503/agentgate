@@ -1,6 +1,9 @@
 # AgentDB and AgentGate spec — Tool-first memory
 
 This spec supersedes the initial **Scoped learned knowledge** spec.
+For the shipped AgentDB dependency and operational policy, see the
+[AgentDB setup](../README.md#agentdb-governed-memory--enabled-by-default) and
+[SPEC-007 status](../docs/spec/SPEC-007-agentdb-governed-memory/status.md).
 
 ## Goal
 
@@ -15,7 +18,7 @@ Improve task accuracy and reduce repeated context. Let agents look up learned gu
 
 ## Deployment baseline
 
-The November 21 AgentDB 0.7.0 deployment assessment found four directory-tracking records, no curated observations or canonicals, and 596 outcomes. Treat those counts as a dated baseline. The reviewed AgentGate checkout requires AgentDB 0.10.0 or later. Before the pilot, record the installed version, effective capture settings, both legacy consolidation paths, and candidate traces.
+The November 21 AgentDB 0.7.0 deployment assessment found four directory-tracking records, no curated observations or canonicals, and 596 outcomes. Those figures are a dated baseline. Current AgentGate requires AgentDB 0.11.0 or later. Before a future pilot, record the installed version, effective capture settings, both consolidation paths, and candidate traces.
 
 A successful runner turn can be recorded as `task_complete`. Capture independent work-item outcomes separately. The automatic consolidation hook counts middleware events and can archive its sources. The AgentGate session-close synthesis flag controls a separate path. Keep pilot evidence outside both paths' candidate pools. [AgentGate dependency](https://github.com/jorgemario503/agentgate/blob/520202f4ac86943423da058fec40dc5e8a7eeea2/pyproject.toml#L43) · [Middleware event](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/src/agentdb/adapters/middleware.py#L169) · [Automatic consolidation](https://github.com/datosurf-dev/agentdb/blob/aa4bb1df7060d4ca1fb95b1e5606b540d92d30d9/src/agentdb/interface/client.py#L676)
 
@@ -29,6 +32,7 @@ that changes about this plan:
 | **Maintainer-managed guidance** — one short instruction for a specific decision, selected by a maintainer-configured record key | **Delivered** as infrastructure (#48, #49). Selected guidance is **inactive** — see below. |
 | Per-request withdrawal of a record | **Delivered** — a consequence of the `select_unique()` lookup, not a separate mechanism |
 | Recall exclusion for the guidance namespace | **Delivered**, DeepInfra-specific, independent of selected guidance. Compaction summaries are excluded on all four runners — a different namespace with no such policy (see *What is actually active today*). |
+| **Passive turn experience** (SPEC-007 M02) | **Merged.** DeepInfra, Fireworks, and Local write structured tool-outcome records. All four runners exclude the prefix from generic recall. Scoped discovery remains open. |
 | **Learned-claim lifecycle** (Milestone 1 below) | **Deferred.** Implemented and archived at branch `learned-claims-v1` / tag `learned-claims-v1-archive` in agentdb. No consumer needs it yet. |
 | **Automated distillation** (Milestone 2) | **Deferred.** Promotion thresholds and shadow replay have no evidence to tune against. |
 | **Learned search tool** (Milestone 3) | **Deferred.** Requires a taxonomy decision and a consumer. |
@@ -147,22 +151,18 @@ specified only against such evidence, with duplicate-episode, intact-history,
 missing-history, unrelated-summary and reused-thread-id cases, plus a rollback flag and
 separate verification of Claude's tool and native resume behaviour.
 
-## Neutral asset API — prerequisite for adoption
+## Neutral asset API — released in AgentDB 0.11.0
 
-AgentDB is developing a neutral, mechanism-only asset API as `db.assets` on the
-**candidate branch `feat/neutral-asset-api`**: `put`, `get`, `find`, `relate`,
-`related`, `expire`, `rank_by`. It adds no schema and delegates to the same store
-and permission router the richer client uses. This is a *candidate*, not a released
-version: AgentGate's declared dependency (AgentDB 0.10.0 and later) does not contain
-it.
+AgentDB 0.11.0 ships `db.assets` with atomic replacement and the read-authorization
+corrections from AgentDB PR #25. The API uses the same store and permission router as
+the rest of the client. AgentGate M02 uses `put(..., replace=True)` to capture turn
+experience. Model-facing discovery is deferred.
 
 **The governing principle is unchanged: AgentDB authorizes reads, and AgentGate
 chooses what authorized context reaches the model.** The neutral API supplies the
 mechanism; it must not become a path around access control.
 
-**Prerequisite — read authorization across the asset read methods (agentdb PR #25).**
-PR #25 targets the candidate branch, not `main` and not a released version. The
-reviewed revision had two gaps:
+**What the candidate review found.** Before PR #25, the reviewed revision had two gaps:
 
 * `find()` filtered by author and never applied the read policy, so under a
   deny-by-default policy an agent could write a record it was forbidden to read and
@@ -173,18 +173,6 @@ reviewed revision had two gaps:
 
 PR #25 applies the full record-level read rule to every endpoint, before any result
 limit, and leaves `select_unique()` unchanged.
-
-**AgentGate adoption requires the corrected API in the version AgentGate actually
-uses.** Merging #25 into the candidate branch is necessary but not sufficient: the fix
-must reach the artifact AgentGate installs — a released AgentDB version (or an
-explicitly pinned commit) whose `db.assets` carries the corrected read path. A
-candidate-branch merge alone changes nothing for AgentGate, which resolves AgentDB
-through its dependency declaration.
-
-Until that condition is met, `db.assets.find()` is not a safe read path for a
-policy-scoped deployment and AgentGate must not use it to assemble authorized context.
-Even then, adoption is a separate decision that needs a consumer from the milestone
-work below.
 
 **Known limit carried forward.** `find()`'s `agent_id` is both the caller identity and
 the author filter, so a permitted caller cannot *list* another author's records though

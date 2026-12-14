@@ -2,7 +2,7 @@
 Telegram entrypoint — private-chat-only bot that remote-controls a local
 agent session per chat, with runtime tool approvals relayed to Telegram.
 
-Run from a shell with `claude` on PATH (or with --deepinfra/--fireworks/--ollama/--mlx):
+Run from a shell with `claude` on PATH (or with --codex/--deepinfra/--fireworks/--ollama/--mlx):
     python -m bots.telegram
     python -m bots.telegram --ollama --model qwen3:14b
     python -m bots.telegram --bot personal   # reads TELEGRAM_BOT_TOKEN_PERSONAL
@@ -31,6 +31,7 @@ from core.skills import skills_context_from_config, skills_startup_report
 from core.sessions import (
     SessionStore, classify_session, idle_notified_at, wants_claude_settings,
 )
+from runners.factory import select_runner
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
 
 # ---------------------------------------------------------------------------
@@ -96,36 +97,6 @@ def configure_bot(bot_name: str | None) -> str:
         admin_user_ids=admin_ids,
     )
     return token
-
-
-# ---------------------------------------------------------------------------
-# Runner selection — returns a class-based runner instance
-# ---------------------------------------------------------------------------
-
-async def select_runner(backend: str, model: str | None = None):
-    if backend in ("ollama", "mlx", "local"):
-        from runners.local import LocalRunner
-        runner = LocalRunner.from_env(backend)
-        active = runner.set_model(model)
-        print(f"[{backend}] active model: {active}")
-        return runner
-
-    if backend == "deepinfra":
-        from runners.deepinfra import DeepInfraRunner
-        runner = DeepInfraRunner.from_env(model=model)
-        active = await runner.set_model(model)
-        print(f"[deepinfra] active model: {active.model_id}")
-        return runner
-    
-    if backend == "fireworks":
-        from runners.fireworks import FireworksRunner
-        runner = FireworksRunner()
-        active = await runner.set_model(model)
-        print(f"[fireworks] active model: {active}")
-        return runner
-
-    from runners.claude import ClaudeRunner
-    return ClaudeRunner()
 
 
 # ---------------------------------------------------------------------------
@@ -236,7 +207,7 @@ async def _dispatch(runner, chat_id, thread_id, context, prompt, message_id):
     await _post(
         context, chat_id,
         f"{start_msg}...\n"
-        f"When the agent needs permission (e.g. git commit/push), you'll be asked "
+        f"When the agent needs permission, reply "
         f"`yes` / `no` right here.",
     )
 
@@ -501,6 +472,8 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--claude", dest="backend", action="store_const", const="claude",
                        help="Use the Claude Agent SDK backend (default).")
+    group.add_argument("--codex", dest="backend", action="store_const", const="codex",
+                       help="Use the Codex CLI backend.")
     group.add_argument("--deepinfra", dest="backend", action="store_const", const="deepinfra",
                        help="Use the DeepInfra backend.")
     group.add_argument("--fireworks", dest="backend", action="store_const", const="fireworks",
@@ -510,7 +483,7 @@ if __name__ == "__main__":
     group.add_argument("--mlx", dest="backend", action="store_const", const="mlx",
                        help="Use a local MLX server.")
     parser.add_argument("--model", dest="model", default=None,
-                        help="Model name override (for --deepinfra/--fireworks/--ollama/--mlx).")
+                        help="Model name override (for --codex/--deepinfra/--fireworks/--ollama/--mlx).")
     parser.add_argument("--bot", dest="bot_name", default=None,
                         help="Named bot identity (e.g. 'personal'). "
                              "Reads TELEGRAM_BOT_TOKEN_<NAME> and scopes session storage.")

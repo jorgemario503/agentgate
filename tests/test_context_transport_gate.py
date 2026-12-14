@@ -170,14 +170,24 @@ class TestCountedCategoriesReachTheWire:
         assert first.get("tools"), "tool schemas must be on the wire to be charged"
         assert client._last_budget_report.tool_schema_tokens > 0
 
-    def test_reserved_output_is_requested_from_the_provider(self, transport):
+    @pytest.mark.parametrize("configured_cap", [None, 2_048])
+    def test_deepinfra_sends_only_an_explicit_output_cap(self, transport, configured_cap):
+        import asyncio
+        from dataclasses import replace
+
         client = transport()
-        client.max_tokens = 2_048
+        client.max_tokens = configured_cap
+        reserved_output = configured_cap if configured_cap is not None else 4_096
+        client._budget = replace(client._budget, reserved_output=reserved_output)
         client.messages = [{"role": "system", "content": "S"},
                            {"role": "user", "content": "hi"}]
-        import asyncio
         asyncio.run(_drain(client.receive_response()))
-        assert transport.recorder.sent[0].get("max_tokens") == 2_048
+        request, = transport.recorder.sent
+        if configured_cap is None:
+            assert "max_tokens" not in request
+        else:
+            assert request["max_tokens"] == configured_cap
+        assert client._last_budget_report.reserved_output == reserved_output
 
 
 class _Store:
