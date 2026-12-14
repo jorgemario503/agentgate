@@ -321,6 +321,8 @@ def test_deepinfra_file_heavy_turn_survives_restart_and_redelivery(tmp_path, mon
 
 def test_failure_index_restart_pilot_replays_saved_evidence(tmp_path, monkeypatch):
     """Compare a cold runner with an offline replay of the same tool evidence."""
+    from time import perf_counter
+
     from agentdb import AgentDB
     from core import config
     from core.context.projection import FailureIndex, build_failure_records
@@ -389,8 +391,41 @@ def test_failure_index_restart_pilot_replays_saved_evidence(tmp_path, monkeypatc
         restarted = deepinfra.DeepInfraRunner(model="deepseek-ai/DeepSeek-V4.1-Flash-1017")
         restarted.init_agentdb(reopened, platform)
         client, _ = await restarted._get_or_create_client(session_id, str(workspace), None, post, platform)
-        baseline = client.tools["failure_index"].handler(query)
+        lookup = client.tools["failure_index"].handler
+        start = perf_counter()
+        baseline = lookup(query)
+        baseline_ms = (perf_counter() - start) * 1000
+        asset, = reopened.assets.find(prefix="memory/experience/", type="turn_experience", agent_id="a")
+        binding = (asset.value["turn_id"], asset.value["archive_ref"])
+        restarted._verified_restart_evidence_binding = lambda *_: binding
+        start = perf_counter()
+        recovered = lookup(query)
+        recovered_ms = (perf_counter() - start) * 1000
+        print(f"M04 fixture lookup: transcript {baseline_ms:.2f} ms, evidence {recovered_ms:.2f} ms")
+        assert recovered == live
+
+        with monkeypatch.context() as patch:
+            patch.setattr(restarted, "_agent_id", "denied")
+            assert lookup(query) == baseline
+
+        restarted._verified_restart_evidence_binding = lambda *_: ("another-turn", binding[1])
+        assert lookup(query) == baseline
+        restarted._verified_restart_evidence_binding = lambda *_: binding
+
+        path = Path(sessions.base) / binding[1]
+        data = path.read_bytes()
+        path.unlink()
+        assert lookup(query) == baseline
+        path.write_bytes(data + b" ")
+        assert lookup(query) == baseline
+        path.write_bytes(data)
+
         messages = list(client.messages)
+        quoted_result = next(message for message in messages if message.get("tool_call_id") == "call-0")
+        client.messages.append(quoted_result)
+        assert "quoted.txt" in lookup(query)
+        assert "unreadable.txt" in lookup(query)
+        client.messages.pop()
         await restarted.close_client(session_id)
         return reopened, live, baseline, messages
 

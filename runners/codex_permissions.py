@@ -1,11 +1,13 @@
-"""Authorize native Codex shell commands and patches for the current turn."""
+"""Authorize Codex terminal commands and native patches for the current turn."""
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import os
 import secrets
 import shlex
+import signal
 import stat
 import tomllib
 from contextlib import asynccontextmanager, suppress
@@ -20,6 +22,12 @@ from runners.base import PlatformConfig, check_blocked
 _PATH_HEADERS = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
 _PROTECTED_DIRS = {".agents", ".codex", ".git"}
 _MAX_REQUEST_BYTES = 1024 * 1024
+_TERMINAL_OUTPUT_BYTES = 24_000
+TERMINAL_TIMEOUT_SECONDS = 120
+_TERMINAL_ENV = {
+    "HOME", "LANG", "LC_ALL", "LC_CTYPE", "LOGNAME", "PATH", "SSH_AUTH_SOCK",
+    "TERM", "TMPDIR", "TZ", "USER", "XDG_CONFIG_HOME",
+}
 _REQUIREMENTS = Path("/etc/codex/requirements.toml")
 _HOOK_SCRIPT = Path(__file__).resolve().parents[1] / "scripts/codex_permission_hook.py"
 
@@ -106,8 +114,8 @@ def _workspace_patch(event: dict, workspace: Path) -> str | None:
 
 @asynccontextmanager
 async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformConfig, post_fn, *,
-                          additional_dirs: tuple[str, ...] = ()):
-    """Expose a private, turn-scoped endpoint to the trusted hook helper."""
+                          additional_dirs: tuple[str, ...] = (), local_terminal: bool = False):
+    """Expose a private turn endpoint for either local terminal or native approvals."""
     token = secrets.token_urlsafe(32)
     clients: set[asyncio.Task] = set()
     roots = (workspace, *(Path(path).resolve() for path in additional_dirs))
@@ -120,26 +128,23 @@ async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformCon
             async with asyncio.timeout(5):
                 request = json.loads(await reader.readline())
             if secrets.compare_digest(request["token"], token):
-                event = request["event"]
-                if event["hook_event_name"] == "PreToolUse" and not event.get("tool_target_is_remote"):
-                    async def authorize(description, action):
-                        if approvals.is_auto_approved(thread_id):
-                            return True
-                        return await _ask_for_action(reader, thread_id, platform, post_fn, description, action)
+                async def authorize(description, action):
+                    if approvals.is_auto_approved(thread_id):
+                        return True
+                    return await _ask_for_action(reader, thread_id, platform, post_fn, description, action)
 
-                    match event["tool_name"]:
-                        case "Bash":
-                            allowed = await _authorize_shell(event, roots, authorize, thread_id, platform)
-                        case "apply_patch":
-                            patch = _workspace_patch(event, workspace)
-                            allowed = (
-                                patch is not None
-                                and await authorize("Apply a Codex workspace patch?", patch)
-                                and _workspace_patch(event, workspace) is not None
-                            )
-                        case _:
-                            allowed = False
-                    if allowed:
+                if local_terminal:
+                    terminal = request["terminal"]
+                    command = terminal["command"]
+                    cwd = await _authorize_shell(
+                        command, terminal["cwd"], roots, authorize, thread_id, platform,
+                        description="Run a Codex terminal command on the AgentGate host?",
+                    )
+                    if cwd is not None:
+                        result = await _while_connected(reader, _run_terminal(command, cwd))
+                        reply = json.dumps(result).encode() + b"\n"
+                else:
+                    if await _authorize_native(request["event"], workspace, roots, authorize, thread_id, platform):
                         reply = b"allow\n"
         except (KeyError, AttributeError, OSError, ValueError, TypeError, RuntimeError):
             pass
@@ -172,6 +177,66 @@ async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformCon
             await server.wait_closed()
 
 
+async def _authorize_native(event, workspace, roots, authorize, thread_id, platform):
+    if event["hook_event_name"] != "PreToolUse" or event.get("tool_target_is_remote"):
+        return False
+    match event["tool_name"]:
+        case "Bash":
+            return await _authorize_shell(
+                event["tool_input"]["command"], event["cwd"], roots, authorize, thread_id, platform,
+            ) is not None
+        case "apply_patch":
+            patch = _workspace_patch(event, workspace)
+            return (
+                patch is not None
+                and await authorize("Apply a Codex workspace patch?", patch)
+                and _workspace_patch(event, workspace) is not None
+            )
+        case _:
+            return False
+
+
+async def _run_terminal(command: str, cwd: Path) -> dict:
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "/bin/bash", "-c", command, cwd=cwd, start_new_session=True,
+            env={key: value for key, value in os.environ.items() if key in _TERMINAL_ENV},
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+        )
+    except OSError:
+        return {"error": "Could not start the terminal command in the approved directory."}
+
+    output = bytearray()
+    truncated = False
+    timed_out = False
+    try:
+        async with asyncio.timeout(TERMINAL_TIMEOUT_SECONDS):
+            while chunk := await process.stdout.read(8192):
+                remaining = _TERMINAL_OUTPUT_BYTES - len(output)
+                output.extend(chunk[:remaining])
+                truncated |= len(chunk) > remaining
+            await process.wait()
+    except TimeoutError:
+        timed_out = True
+    finally:
+        # End any remaining children on timeout, turn cancellation, or shell exit.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        # Drain any unread subprocess output so pipe backpressure cannot delay wait().
+        with suppress(TimeoutError):
+            async with asyncio.timeout(2):
+                while await process.stdout.read(8192):
+                    pass
+                await process.wait()
+    return {
+        "exit_code": process.returncode,
+        "output": output.decode(errors="replace"),
+        "truncated": truncated,
+        "timed_out": timed_out,
+    }
+
+
 async def _ask_for_action(reader, thread_id, platform: PlatformConfig, post_fn,
                           description: str, action: str) -> bool | None:
     async def post_approval(message):
@@ -197,10 +262,10 @@ async def _while_connected(reader, operation):
         await asyncio.gather(task, disconnected, return_exceptions=True)
 
 
-async def _authorize_shell(event, roots, authorize, thread_id, platform: PlatformConfig) -> bool:
-    command = event["tool_input"]["command"]
+async def _authorize_shell(command, workdir, roots, authorize, thread_id, platform: PlatformConfig, *,
+                           description="Run a Codex shell command?") -> Path | None:
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
-        return False
+        return None
 
     def audit(decision, reason=None):
         payload = {
@@ -211,7 +276,7 @@ async def _authorize_shell(event, roots, authorize, thread_id, platform: Platfor
             payload["reason"] = reason
         platform.session_store.append_audit_log(thread_id, "tool_call", payload)
 
-    supplied = Path(event["cwd"])
+    supplied = Path(workdir)
     cwd = supplied.resolve()
     if (
         check_blocked(command, BLOCKED_PATTERNS)
@@ -220,18 +285,18 @@ async def _authorize_shell(event, roots, authorize, thread_id, platform: Platfor
         or not cwd.is_dir()
     ):
         audit("blocked")
-        return False
+        return None
 
     action = f"Working directory: {cwd}\n{command}"
     if len(action) > 2000:
         audit("blocked")
-        return False
-    allowed = await authorize("Run a Codex shell command?", action)
+        return None
+    allowed = await authorize(description, action)
     if allowed is None:
         audit("deny", "client_disconnected")
-        return False
+        return None
     if not allowed or supplied.resolve() != cwd or not cwd.is_dir():
         audit("deny")
-        return False
+        return None
     audit("allow")
-    return True
+    return cwd
