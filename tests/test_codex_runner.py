@@ -60,18 +60,23 @@ if prompt == "fail":
     print("private upstream error", file=sys.stderr)
     sys.exit(5)
 answer = "Done"
-if prompt.startswith("terminal "):
+if prompt.startswith(("terminal ", "question ")):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     config = dict(arg.split("=", 1) for arg in sys.argv if arg.startswith("mcp_servers.agentgate_directories."))
     prefix = "mcp_servers.agentgate_directories."
-    assert json.loads(config[prefix + "tools.run_terminal.approval_mode"]) == "approve"
-    cwd, command = prompt.removeprefix("terminal ").split("|", 1)
-    if command == "generated blocked command":
-        command = "printf 'git reset --hard'"
+    kind, _, text = prompt.partition(" ")
+    if kind == "terminal":
+        cwd, command = text.split("|", 1)
+        if command == "generated blocked command":
+            command = "printf 'git reset --hard'"
+        tool_name, arguments = "run_terminal", {"command": command, "cwd": cwd}
+    else:
+        tool_name, arguments = "ask_user", {"question": text}
+    assert json.loads(config[prefix + f"tools.{tool_name}.approval_mode"]) == "approve"
 
-    async def call_terminal():
+    async def call_agentgate_tool():
         params = StdioServerParameters(
             command=json.loads(config[prefix + "command"]),
             args=json.loads(config[prefix + "args"]),
@@ -80,10 +85,10 @@ if prompt.startswith("terminal "):
         )
         async with stdio_client(params) as (read, write), ClientSession(read, write) as client:
             await client.initialize()
-            result = await client.call_tool("run_terminal", {"command": command, "cwd": cwd})
+            result = await client.call_tool(tool_name, arguments)
             return json.loads(result.content[0].text)
 
-    answer = json.dumps(asyncio.run(call_terminal()))
+    answer = json.dumps(asyncio.run(call_agentgate_tool()))
 if prompt.startswith("shell "):
     cwd, command = prompt.removeprefix("shell ").split("|", 1)
     if command == "generated blocked command":
@@ -541,6 +546,39 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
                 os.kill(pid, 0)
         finally:
             disable_auto_approve(thread)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["local", "workspace"])
+def test_codex_mcp_question_waits_for_this_threads_answer(fake_codex, monkeypatch, mode):
+    async def scenario():
+        monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", mode)
+        runner = await select_runner("codex")
+        workspace = fake_codex.parent.resolve()
+        platform = PlatformConfig(SessionStore(workspace / "sessions"))
+        thread = "codex-question"
+        question = "Should I use the blue or green theme?"
+        posted = asyncio.Queue()
+
+        enable_auto_approve(thread)
+        turn = asyncio.create_task(runner.run_prompt(
+            thread, str(workspace), f"question {question}", None, posted.put, platform=platform,
+        ))
+        try:
+            prompt = await asyncio.wait_for(posted.get(), timeout=8)
+            assert question in prompt
+            assert "Permission required" not in prompt
+            assert not turn.done()
+            assert not try_resolve("other-thread", "green")
+            assert try_resolve(thread, "No, use blue.")
+            answer, _ = await asyncio.wait_for(turn, timeout=8)
+            assert json.loads(answer) == {"answer": "No, use blue."}
+            assert not has_pending(thread)
+        finally:
+            disable_auto_approve(thread)
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
 
     asyncio.run(scenario())
 

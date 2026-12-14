@@ -75,7 +75,8 @@ FALLBACK_CODEX = (
     "Pass the verified checkout as the working directory for project tasks. "
     "Before editing in local mode, use the approved terminal tool to read the "
     "project's applicable AGENTS.md instructions. In workspace sandbox mode, "
-    "use the native shell and patch tools."
+    "use the native shell and patch tools. Use ask_user for clarification "
+    "when available and wait for the user's reply."
 )
 
 #: Fallback hard rules. The authoritative copy is prompts/hard_rules.md; this

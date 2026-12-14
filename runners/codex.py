@@ -178,12 +178,15 @@ class CodexRunner:
         if reasoning_effort is not None:
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)))
         if platform is not None:
+            has_bridge = local_terminal or scratch is not None
             mcp_args = [
                 "-m", "core.tools.directory_mcp", str(Path(platform.session_store.base).resolve()),
                 str(workspace), *ADDITIONAL_DIRS,
             ]
             if local_terminal:
                 mcp_args.append("--local-terminal")
+            if has_bridge:
+                mcp_args.append("--ask-user")
             project_root = Path(__file__).resolve().parents[1]
             argv.extend((
                 "-c", "mcp_servers.agentgate_directories.command=" + json.dumps(sys.executable),
@@ -191,13 +194,20 @@ class CodexRunner:
                 "-c", "mcp_servers.agentgate_directories.cwd=" + json.dumps(str(project_root)),
             ))
             argv.extend(("-c", 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]'))
-            if local_terminal:
-                # AgentGate handles approval inside this tool. Pass the token through the environment.
+            if has_bridge:
+                timeout = APPROVAL_TIMEOUT_SECONDS + 15
+                if local_terminal:
+                    timeout += TERMINAL_TIMEOUT_SECONDS
+                # AgentGate handles chat interaction inside the tools.
                 argv.extend((
                     "-c", 'mcp_servers.agentgate_directories.env_vars=["AGENTGATE_CODEX_APPROVAL_SOCKET","AGENTGATE_CODEX_APPROVAL_TOKEN"]',
+                    "-c", 'mcp_servers.agentgate_directories.tools.ask_user.approval_mode="approve"',
+                    "-c", f"mcp_servers.agentgate_directories.tool_timeout_sec={timeout}",
+                ))
+            if local_terminal:
+                argv.extend((
                     "-c", 'mcp_servers.agentgate_directories.tools.run_terminal.approval_mode="approve"',
                     "-c", "mcp_servers.agentgate_directories.required=true",
-                    "-c", f"mcp_servers.agentgate_directories.tool_timeout_sec={APPROVAL_TIMEOUT_SECONDS + TERMINAL_TIMEOUT_SECONDS + 15}",
                 ))
         if resume_id:
             argv.append("resume")
