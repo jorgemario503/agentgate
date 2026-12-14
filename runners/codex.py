@@ -172,6 +172,8 @@ class CodexRunner:
                 "--disable", "shell_tool", "--disable", "hooks",
                 "-c", "allow_login_shell=false",
                 "-c", 'shell_environment_policy.inherit="none"',
+                # Parent repository files are outside the native-tool profile.
+                "-c", "project_doc_max_bytes=0",
             ))
         if reasoning_effort is not None:
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)))
@@ -219,7 +221,7 @@ class CodexRunner:
                     local_terminal=approval_env is not None and self._local_terminal,
                 ), cwd=workspace, env={**os.environ, **approval_env} if approval_env else None,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
         except OSError:
             raise RuntimeError("Could not start Codex CLI in the session workspace.") from None
@@ -230,8 +232,11 @@ class CodexRunner:
             await asyncio.wait((io, interrupt), return_when=asyncio.FIRST_COMPLETED)
             if turn.interrupt.is_set():
                 raise TaskInterrupted()
-            output, _ = io.result()
+            output, diagnostics = io.result()
             if process.returncode:
+                # Codex diagnostics can contain private paths and provider data.
+                if b"failed to load AGENTS.md instructions" in diagnostics:
+                    raise RuntimeError("Codex could not load project instructions for this session workspace.")
                 raise RuntimeError(
                     f"Codex CLI exited with status {process.returncode}. "
                     "Check Codex authentication, model access, and saved session availability."

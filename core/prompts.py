@@ -73,7 +73,9 @@ FALLBACK_CODEX = (
     "conversation and supplied context. Use lookup_directory for named folders "
     "and checkouts. Use run_terminal for commands and edits when available. "
     "Pass the verified checkout as the working directory for project tasks. "
-    "In workspace sandbox mode, use the native shell and patch tools."
+    "Before editing in local mode, use the approved terminal tool to read the "
+    "project's applicable AGENTS.md instructions. In workspace sandbox mode, "
+    "use the native shell and patch tools."
 )
 
 #: Fallback hard rules. The authoritative copy is prompts/hard_rules.md; this

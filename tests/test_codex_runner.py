@@ -46,6 +46,16 @@ if prompt.startswith("hold "):
     prompt = prompt.removeprefix("hold ")
 if prompt == "wait":
     time.sleep(60)
+if (
+    'default_permissions="agentgate_no_native_tools"' in sys.argv
+    and (Path.cwd().parent / "AGENTS.md").exists()
+    and "project_doc_max_bytes=0" not in sys.argv
+):
+    print("failed to load AGENTS.md instructions: private workspace path", file=sys.stderr)
+    sys.exit(1)
+if prompt == "fail-project-instructions":
+    print("failed to load AGENTS.md instructions: private workspace path", file=sys.stderr)
+    sys.exit(1)
 if prompt == "fail":
     print("private upstream error", file=sys.stderr)
     sys.exit(5)
@@ -227,6 +237,10 @@ def test_codex_errors_stay_in_the_runner_boundary(fake_codex):
         with pytest.raises(RuntimeError, match="exited with status 5") as exc:
             await runner.run_prompt("chat", workspace, "fail", None, None)
         assert "private upstream error" not in str(exc.value)
+
+        with pytest.raises(RuntimeError, match="could not load project instructions") as exc:
+            await runner.run_prompt("chat", workspace, "fail-project-instructions", None, None)
+        assert "private workspace path" not in str(exc.value)
         with pytest.raises(RuntimeError, match="did not return a complete reply"):
             await runner.run_prompt("chat", workspace, "incomplete", None, None)
         assert not runner.has_client("chat")
@@ -472,6 +486,7 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         root = fake_codex.parent.resolve()
         workspace = root / "workspace"
         workspace.mkdir()
+        (root / "AGENTS.md").write_text("Parent repository instructions.")
         project = root / "project"
         project.mkdir()
         subprocess.run(["git", "init", "-q", str(project)], check=True)
