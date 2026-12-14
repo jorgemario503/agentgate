@@ -1,4 +1,4 @@
-"""Directory lookup and approved local terminal requests that Codex calls over MCP."""
+"""AgentGate directory, terminal, and question tools for Codex."""
 from __future__ import annotations
 
 import argparse
@@ -76,16 +76,21 @@ def lookup_directory(name: str, store: SessionStore, roots: tuple[Path, ...]) ->
 
 
 async def request_terminal(command: str, cwd: str) -> dict:
+    return await _request_turn(
+        {"terminal": {"command": command, "cwd": cwd}},
+        denied="Terminal command was blocked or its approval was declined.",
+        unavailable="The AgentGate terminal bridge is unavailable.",
+    )
+
+
+async def _request_turn(payload: dict, *, denied: str, unavailable: str) -> dict:
     try:
-        payload = {
-            "token": os.environ["AGENTGATE_CODEX_APPROVAL_TOKEN"],
-            "terminal": {"command": command, "cwd": cwd},
-        }
+        request = {**payload, "token": os.environ["AGENTGATE_CODEX_APPROVAL_TOKEN"]}
         reader, writer = await asyncio.open_unix_connection(
             os.environ["AGENTGATE_CODEX_APPROVAL_SOCKET"], limit=1024 * 1024,
         )
         try:
-            writer.write(json.dumps(payload).encode() + b"\n")
+            writer.write(json.dumps(request).encode() + b"\n")
             await writer.drain()
             response = await reader.readline()
         finally:
@@ -93,12 +98,12 @@ async def request_terminal(command: str, cwd: str) -> dict:
             with suppress(OSError):
                 await writer.wait_closed()
         if response == b"deny\n":
-            return {"error": "Terminal command was blocked or its approval was declined."}
+            return {"error": denied}
         if response:
             return json.loads(response)
     except (KeyError, ValueError, OSError):
         pass
-    return {"error": "The AgentGate terminal bridge is unavailable."}
+    return {"error": unavailable}
 
 
 def main() -> None:
@@ -112,6 +117,7 @@ def main() -> None:
     parser.add_argument("session_base")
     parser.add_argument("directories", nargs="+", type=Path)
     parser.add_argument("--local-terminal", action="store_true")
+    parser.add_argument("--ask-user", action="store_true")
     args = parser.parse_args()
     store = SessionStore(args.session_base)
     roots = tuple(root for path in args.directories if (root := _directory(path)) is not None)
@@ -127,6 +133,16 @@ def main() -> None:
         async def run_terminal(command: str, cwd: str | None = None) -> dict:
             """Run an approved shell command on the AgentGate host. Pass an absolute working directory for a project."""
             return await request_terminal(command, cwd if cwd is not None else str(args.directories[0]))
+
+    if args.ask_user:
+        @server.tool()
+        async def ask_user(question: str) -> dict:
+            """Ask one concise question in the originating chat and wait for the user's answer."""
+            return await _request_turn(
+                {"question": question},
+                denied="The question was rejected by AgentGate.",
+                unavailable="The AgentGate question bridge is unavailable.",
+            )
 
     server.run(transport="stdio")
 

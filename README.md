@@ -128,9 +128,21 @@ Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` skip the chat
 prompt for upcoming Codex actions in that conversation, including during an
 active turn. Path and blocked-pattern checks still apply. `autoapprove off`
 restores prompts. A restart starts the bot with prompts enabled.
+
+When Codex needs clarification, its `ask_user` tool posts the question in the
+same chat and waits for an answer in either mode. In Slack, reply
+`@bot <your answer>` in the same thread. Telegram accepts a plain reply in
+the same chat. Questions still wait for a human while shell auto-approval is
+enabled.
+
+Standalone Codex uses its own `/permissions` menu. Its **Approve for me**
+option uses Codex automatic review when allowed by the host's Codex policy.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
 #### Managed hook for workspace mode
+
+Set `CODEX_SANDBOX_MODE=workspace` to opt in to this setup. The default local
+mode handles chat approvals through AgentGate without a managed hook.
 
 Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
 from the same AgentGate checkout you run. For the configuration below:
@@ -147,7 +159,6 @@ hook and shell feature setting if present. Set the hook timeout above
 
 ```toml
 allow_managed_hooks_only = true
-allowed_approvals_reviewers = ["user"]
 
 [features]
 hooks = true
@@ -167,11 +178,17 @@ timeout = 14430
 onFailure = "block"
 ```
 
-Managed requirements apply host-wide. This configuration gates Bash and
-patches on the AgentGate approval bridge and uses one-shot shell execution.
-Restart AgentGate after deploying the branch and installing the hook. The
-runner checks the installed policy and helper before starting a chat turn
-in workspace mode.
+The managed hook applies host-wide. It requires an AgentGate approval bridge
+for Bash and patches, including when a standalone Codex session requests them.
+Use a dedicated bot host for workspace mode if you also run standalone Codex
+with its own approvals. Restart AgentGate after installing the hook. The
+runner checks the policy and helper before starting a workspace-mode turn.
+
+AgentGate sets the reviewer to `user` on its own Codex subprocesses. The hook
+setup has no dependency on a host-wide `allowed_approvals_reviewers` setting.
+If an earlier AgentGate setup added `allowed_approvals_reviewers = ["user"]`,
+that setting restricts the standalone TUI too. The host administrator can
+remove the AgentGate-specific entry to restore the default reviewer choices.
 [Codex managed hook setup](https://learn.chatgpt.com/docs/hooks#managed-hooks-from-requirementstoml)
 
 Use `/reasoning low|medium|high` in Telegram or `@bot reasoning low|medium|high`

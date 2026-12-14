@@ -115,7 +115,7 @@ def _workspace_patch(event: dict, workspace: Path) -> str | None:
 @asynccontextmanager
 async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformConfig, post_fn, *,
                           additional_dirs: tuple[str, ...] = (), local_terminal: bool = False):
-    """Expose a private turn endpoint for either local terminal or native approvals."""
+    """Expose a private turn endpoint for approvals and questions."""
     token = secrets.token_urlsafe(32)
     clients: set[asyncio.Task] = set()
     roots = (workspace, *(Path(path).resolve() for path in additional_dirs))
@@ -133,7 +133,17 @@ async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformCon
                         return True
                     return await _ask_for_action(reader, thread_id, platform, post_fn, description, action)
 
-                if local_terminal:
+                if "question" in request:
+                    question = request["question"]
+                    if (
+                        isinstance(question, str) and question.strip() and len(question) <= 2000
+                        and not check_blocked(question, BLOCKED_PATTERNS)
+                    ):
+                        answer = await _while_connected(reader, approvals.request_answer(
+                            thread_id, question.strip(), post_fn, session_store=platform.session_store,
+                        ))
+                        reply = json.dumps({"answer": answer}).encode() + b"\n"
+                elif local_terminal:
                     terminal = request["terminal"]
                     command = terminal["command"]
                     cwd = await _authorize_shell(

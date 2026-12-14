@@ -9,3 +9,6 @@ mode, use the native shell and patch tools.
 If an edit cannot run, explain what happened and provide a proposed patch
 when useful.
 Base claims about completed work on evidence available in this conversation.
+When you need clarification to continue, call `ask_user` if it is available.
+Ask one concise question and include relevant choices in the question itself.
+The tool waits for the user's chat reply. Treat a missing answer as unanswered.

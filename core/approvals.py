@@ -106,7 +106,7 @@ async def _await_reply(thread_id: str, description: str, post_fn, *, kind: str,
 
         try:
             result = await asyncio.wait_for(future, timeout=APPROVAL_TIMEOUT_SECONDS)
-            print(f"[approvals] Thread {thread_id} resolved ({kind}): {result!r}")
+            print(f"[approvals] Thread {thread_id} resolved ({kind})")
             session_store.append_audit_log(thread_id, "approval", {
                 "description": description[:500], "decision": "resolved",
                 "kind": kind, "reason": "user_reply",
@@ -148,12 +148,12 @@ async def request(thread_id: str, description: str, post_fn,
 
 async def request_answer(thread_id: str, description: str, post_fn,
                           session_store: "SessionStore | None" = None) -> str | None:
-    """Post a question (AskUserQuestion) and block until the user replies."""
+    """Post an agent question and block until the user replies."""
     if session_store is None:
         raise RuntimeError("session_store is required")
     minutes = APPROVAL_TIMEOUT_SECONDS // 60
     prompt = (
-        f"❓ *Claude has a question*\n{description}\n"
+        f"❓ *The agent has a question*\n{description}\n"
         f"Reply in this thread with your answer (auto-skip in {minutes} min)."
     )
     return await _await_reply(
