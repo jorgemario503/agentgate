@@ -4,6 +4,26 @@
 
 > **New agent: read `HANDOFF.md` first.**
 
+## What to review
+
+Use this map to identify the owning workstream. For each change, report the
+milestone or phase, what the evidence verifies, and the next open acceptance
+check. An archive or replay can support more than one workstream, with a
+separate verdict for each.
+
+| Workstream | Review question | Verified and pending |
+|---|---|---|
+| [SPEC-007 M01–M03 · Capture and work metadata](#milestones) | Did AgentGate record the actual tool outcome and use confirmed file operations for its work summary? | M01 validated the prototype. M02 capture was verified on one Slack/DeepInfra session. M03 shipped the metadata cleanup and still needs a live rollout check. |
+| [SPEC-007 M04 · Discovery and restart continuity](plan.md#m04-remaining-work-and-harness-dependencies) | After restart, does an authorized lookup use the right saved receipt? Does knowledge discovery stay within the verified repository and task? | The [bound runner fixture](plan.md#m04-offline-pilot) verifies lookup and fallback for one saved turn. Next, evaluate the runner lookup on representative histories. |
+| [Harness Phase 1 · Reliability](../../open-model-harness-reliability-and-optimization.md#deepinfra-request-baseline) | Can we trace a blocked completion from the outbound request and sent tool results through the guard, retry, usage, and delivery? | DeepInfra tracing, Slack delivery correlation, and runner-issued request metering have offline coverage. The next natural tag incident is the live check. |
+| [Harness Phases 2 and 5 · Hooks and provider routing](../../open-model-harness-reliability-and-optimization.md#hooks-and-routing-reconciliation) | Can lifecycle extensions run within their authority, and where may an inference request go? | The contracts and ownership are mapped. A shared hook registry and dynamic provider routing remain proposed. |
+| [Harness Phases 3–6 · Execution optimization](../../open-model-harness-reliability-and-optimization.md#phased-backlog-and-acceptance) | Can the runner skip an inference while preserving correctness, authorization, and tool behavior? | The HarnessMinusMinus source assessment is complete. Observe-mode equivalence, the guarded proof of concept, and actual inference savings remain to be demonstrated. |
+
+SPEC-007 operation routing determines what evidence to record. Provider
+routing chooses an eligible place to run inference. The execution controller
+decides whether another inference is needed. AgentOrchestrator owns workflow
+state. M04 can proceed while the harness waits for a natural tag incident.
+
 ## Milestones
 
 | ID | State | Candidate |
@@ -11,7 +31,7 @@
 | M01 contracts + writer + dry-run | **ACCEPTED as failure-extraction / asset-contract prototype** | `ef3270d` (code `84731dd`) |
 | M02 passive structured observation | **Merged.** First live Slack/DeepInfra sample verified capture and evidence integrity. The summary budget fix merged in PR #75 (`e36d117`). | [M02 operational assessment](M02-operational-assessment.md) |
 | M03 | Structured work metadata and shared finalization merged in PR #74 (`7ef6341`). | Rollout unverified |
-| M04 | DeepInfra restart and scoped discovery pilots verified locally | representative replay, trusted runtime bindings, relation traversal and rollout open |
+| M04 | DeepInfra restart and scoped discovery pilots verified locally. A preliminary replay compared 651 matched outcomes. | runner-path lookup with trusted bindings, end-to-end latency, relation traversal and rollout open |
 
 ## Release readiness (closed)
 
@@ -55,9 +75,13 @@ compaction, and session close. The existing temporary-store size measurements pr
 the evidence archive.
 
 The [M04 pilot](plan.md#m04-offline-pilot) reproduced and corrected one false
-positive and one missed failure after restart. The live runner still falls back
-to transcript text after restart. Runtime evidence recovery remains gated on a
-trusted logical-session binding. The
+positive and one missed failure after restart. A subsequent offline replay of
+five DeepInfra Slack sessions corrected 27 false positives and three missed
+failures across 651 matched outcomes. The replay excluded 87 unmatched or
+ambiguous entries and 14 without a usable execution verdict. It made no model
+calls. Its timings exclude archive reads and matching. The live runner still
+falls back to transcript text after restart. Runtime evidence recovery remains
+gated on a trusted logical-session binding and authorized reads. The
 [scoped knowledge pilot](plan.md#m04-scoped-knowledge-discovery-pilot) uses
 authorized reads and passes with a scripted host. Production still needs a trusted
 work-item binding and evaluation with representative tasks.
@@ -70,10 +94,11 @@ tokens before any tool call was saved. The runner now sends a cap only when
 one is configured. With the AgentGate cap cleared, the implementation turn
 completed in the same thread with 22 successful tool calls and a verified
 evidence archive. Automatic cutoff recovery remains open. The hand-seeded
-review verified scoped delivery. The next M04 evaluation uses automatically
-captured outcomes to assess `failure_index` after restart.
+review verified scoped delivery. The read-only `failure_index` runner fixture now
+verifies fallback and measures total lookup time for one turn. The next M04 check
+evaluates that lookup on representative histories.
 The [remaining M04 work](plan.md#m04-remaining-work-and-harness-dependencies)
-separates that replay from production binding and the harness rollout.
+defines the binding and rollout checks that follow.
 
 Open-model runners now report successful file operations to the existing AgentDB work
 log and directory tracker. Session summaries and turn outcomes keep their existing
