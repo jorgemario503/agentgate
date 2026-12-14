@@ -38,8 +38,11 @@ def init_agentdb_for(runner: Any, platform: Any, *, config: Any) -> None:
     clear remedy when the package or permissions file is missing or the
     workspace cannot be initialized. Skips startup when memory is disabled.
     """
-    if not getattr(config, "AGENTDB_ENABLED", False):
+    storage = getattr(platform, "storage", None)
+    enabled = storage.agentdb_enabled if storage is not None else getattr(config, "AGENTDB_ENABLED", False)
+    if not enabled:
         return
+    memory_dir = storage.agentdb_dir if storage is not None else config.AGENTDB_MEMORY_DIR
 
     try:
         from agentdb import AgentDB
@@ -60,12 +63,12 @@ def init_agentdb_for(runner: Any, platform: Any, *, config: Any) -> None:
 
     try:
         db = AgentDB(
-            memory_dir=config.AGENTDB_MEMORY_DIR,
+            memory_dir=memory_dir,
             permissions_path=perms,
         )
     except Exception as e:  # bad config, unwritable dir, corrupt store, ...
         raise AgentDBInitError(
-            f"AgentDB failed to initialize at {config.AGENTDB_MEMORY_DIR!r}: {e}. "
+            f"AgentDB failed to initialize at {str(memory_dir)!r}: {e}. "
             "Check AGENTDB_MEMORY_DIR permissions, or set AGENTDB_ENABLED=false."
         ) from e
 

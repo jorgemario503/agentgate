@@ -20,7 +20,7 @@ internal and free to churn.
 
 ## 2. The supported surface
 
-Four names. Everything else in `runners/` is internal.
+The API below is supported. Other runner internals may change.
 
 ### 2.1 `Runner` — the protocol
 
@@ -55,25 +55,37 @@ agentgate's defaults.
 
 ### 2.4 `ToolPolicy` — scoped tool approval
 
-`core.tool_policy.ToolPolicy`, installed with `Runner.set_tool_policy(policy)`.
+A runner advertises veto support with `supports_tool_policy_veto = True`.
+Install a policy on a fresh open-model runner with `set_tool_policy(policy)` before its
+first turn. The runner binds the policy when it creates the session client. The
+`ToolPolicy` protocol provides `allows(tool_name, input_data)` to grant pre-approval.
+`VetoToolPolicy` adds `denies(tool_name, input_data)` to enforce restrictions on that agent.
 
-The orchestrator supplies a **scope** per agent instead of answering approval prompts. The
-reviewer can read-only; the implementer can write within its worktree.
+The three open-model runners use the same order:
 
-**Ordering is the contract** — `core.tool_policy.decide` encodes it once for all three runners:
+1. Blocked pattern or operator deny rule denies the call.
+2. `denies()` returning true denies the call before any approval or user prompt.
+3. An operator allow rule grants approval.
+4. `allows()` returning true grants pre-approval.
+5. Thread-wide auto-approval grants approval.
+6. Remaining calls require human approval.
 
-```
-1. deny rule        -> deny    (an operator's hard block ALWAYS wins)
-2. allow rule       -> allow
-3. policy.allows()  -> allow   (the orchestrator's scope)
-4. auto-approve     -> allow   (thread-wide flag)
-5. otherwise        -> ask     (block on a human)
-```
+A veto must return a boolean. An exception or invalid return value denies the call.
+A false result from `allows()`, or an exception in that hook, withholds pre-approval.
+Passing `None` disables both policy hooks. Policies that only provide `allows()` keep
+their pre-approval behavior. A permitted `AskUserQuestion` still requests a human answer.
+A veto governs the requested tool call. Shell and test execution require a separate
+filesystem boundary to enforce read-only or worktree-scoped access.
 
-A policy **cannot** re-enable something a deny rule blocked; step 1 precedes step 3 deliberately,
-and a test pins it. A policy that raises is treated as deny — fail closed, never widen.
+---
 
-`None` (the default) leaves the ladder exactly as it was, so a solo developer sees no change.
+### 2.5 Per-agent storage
+
+Construct `runners.base.RunnerStorageConfig(artifact_dir, agentdb_enabled, agentdb_dir=None)` and pass it as `PlatformConfig(storage=...)`. When memory is enabled, supply an absolute `agentdb_dir`. The artifact directory is always absolute. The caller continues to supply `PlatformConfig.session_store`.
+
+Call `runners.base.initialize_runner_storage(runner, platform)` once on each fresh runner before its first turn. The helper uses the configured memory directory and the operator's AgentDB permissions file. Missing AgentDB dependencies or invalid configuration fail at initialization. Pass the same platform to `run_prompt` so tool artifacts use its directory. DeepInfra's raw artifact archive and all three open-model runners' compression pipelines use the explicit artifact directory when applicable.
+
+Callers that omit `storage` and use the existing bot initialization path keep process settings. The explicit API is available from `agentgaterunner` 0.3.2.
 
 ---
 

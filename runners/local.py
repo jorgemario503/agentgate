@@ -28,7 +28,7 @@ from typing import Any, Awaitable, Callable, Optional
 import httpx
 
 import core.approvals as approvals
-from core.tool_policy import decide, policy_allows
+from core.tool_policy import resolve_tool_approval
 import core.config as _cfg
 from core.config import (
     ADDITIONAL_DIRS,
@@ -959,6 +959,19 @@ def _make_permission_callback(
                     message=f"Operation blocked by security policy (matched: {blocked}). Do not retry it."
                 )
 
+            resolution, reason = resolve_tool_approval(
+                rule_decision=permission_decision(tool_name, input_data),
+                policy=policy,
+                tool_name=tool_name,
+                input_data=input_data,
+                auto_approved=approvals.is_auto_approved(thread_id),
+            )
+            if resolution == "deny":
+                store.append_audit_log(thread_id, "tool_call", {
+                    "tool": tool_name, "target": target[:500], "decision": reason,
+                })
+                return PermissionResultDeny(message="Denied by tool policy. Do not retry it.")
+
             if tool_name == "AskUserQuestion":
                 description = _describe_ask_user_question(input_data)
                 raw_answer = await approvals.request_answer(
@@ -973,28 +986,11 @@ def _make_permission_callback(
                 answer = _resolve_ask_user_answer(input_data, raw_answer)
                 return PermissionResultDeny(message=f"The user answered: {answer}")
 
-            decision = permission_decision(tool_name, input_data)
-            if decision == "deny":
-                store.append_audit_log(thread_id, "tool_call", {
-                    "tool": tool_name, "target": target[:500], "decision": "deny_rule",
-                })
-                return PermissionResultDeny(message="Denied by security policy rule. Do not retry it.")
-            if decision == "allow":
-                return PermissionResultAllow()
-
-            resolution = decide(
-                rule_decision=decision,
-                policy=policy,
-                tool_name=tool_name,
-                input_data=input_data,
-                auto_approved=approvals.is_auto_approved(thread_id),
-            )
             if resolution == "allow":
-                store.append_audit_log(thread_id, "tool_call", {
-                    "tool": tool_name, "target": target[:500],
-                    "decision": "policy_allow" if policy_allows(policy, tool_name, input_data)
-                                else "auto_allow",
-                })
+                if reason != "allow_rule":
+                    store.append_audit_log(thread_id, "tool_call", {
+                        "tool": tool_name, "target": target[:500], "decision": reason,
+                    })
                 return PermissionResultAllow()
 
             description = _describe_tool_call(tool_name, input_data)
@@ -1096,12 +1092,14 @@ class LocalRunner:
             summary_max_tokens=settings.summary_max_tokens or 2048,
         )
 
+    supports_tool_policy_veto = True
+
     def set_tool_policy(self, policy) -> None:
         """Install (or clear) a scoped ToolPolicy for this runner.
 
-        ``None`` restores the existing ladder: deny rules, allow rules, thread-wide
-        auto-approve, then a human prompt. A policy only pre-authorises calls that would
-        otherwise ask, and never overrides a deny rule.
+        A policy can veto a call with ``denies()`` before any approval path and
+        pre-authorise a call with ``allows()``. Operator denials always take precedence.
+        Pass ``None`` to clear the policy.
         """
         self._tool_policy = policy
 
@@ -1124,7 +1122,9 @@ class LocalRunner:
 
     def init_agentdb(self, db, platform: PlatformConfig) -> None:
         import core.config as _cfg
-        if not _cfg.AGENTDB_ENABLED:
+        storage = getattr(platform, "storage", None)
+        enabled = storage.agentdb_enabled if storage is not None else _cfg.AGENTDB_ENABLED
+        if not enabled:
             return
         try:
             from agentdb.adapters.middleware import AgentDBMiddleware
@@ -1223,6 +1223,8 @@ class LocalRunner:
             )
 
         store = platform.session_store
+        storage = getattr(platform, "storage", None)
+        artifact_dir = storage.artifact_dir if storage is not None else None
         history_store = JsonFileSessionStore.for_runner(store.base, self.name)
         state = classify_session(
             platform.session_store.get_session_meta(thread_id),
@@ -1266,6 +1268,7 @@ class LocalRunner:
             from core.context.tool_pipeline import ToolResultPipeline
             _tool_pipeline = ToolResultPipeline(
                 store.base, session_id=thread_id, workspace_id=workspace_path,
+                artifact_dir=artifact_dir,
             )
         client = LocalAgentClient(
             capture_store=self._capture,

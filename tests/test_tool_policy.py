@@ -3,14 +3,27 @@
 `decide()` is the single place the approval order is encoded, so these tests are about order,
 not just outcomes. The critical one: a policy must never override an operator's deny rule.
 """
+import asyncio
+from importlib import import_module
+
 import pytest
 
-from core.tool_policy import NullPolicy, ToolPolicy, decide, policy_allows
+from core.tool_policy import NullPolicy, ToolPolicy, VetoToolPolicy, decide, policy_allows
 
 
 class AllowAll:
     def allows(self, tool_name, input_data):
         return True
+
+
+class VetoWrite(AllowAll):
+    def denies(self, tool_name, input_data):
+        return tool_name in {"Write", "AskUserQuestion"}
+
+
+class BrokenVeto(AllowAll):
+    def denies(self, tool_name, input_data):
+        raise RuntimeError("scope unavailable")
 
 
 class AllowBash:
@@ -41,8 +54,8 @@ def test_deny_rule_beats_auto_approve():
     assert _decide(rule="deny", auto=True) == "deny"
 
 
-def test_allow_rule_beats_a_denying_policy():
-    """An operator's explicit allow does not need the policy's consent."""
+def test_allow_rule_beats_a_legacy_policy_that_does_not_preapprove():
+    """An allows-only policy can abstain from granting approval."""
     assert _decide(rule="allow", policy=NullPolicy()) == "allow"
 
 
@@ -77,7 +90,7 @@ def test_null_policy_authorises_nothing():
 # Fail closed
 # --------------------------------------------------------------------------
 
-def test_raising_policy_denies():
+def test_raising_legacy_policy_withholds_preapproval():
     """A broken scope check must not widen permissions."""
     assert policy_allows(Boom(), "Bash", {}) is False
     assert _decide(rule="ask", policy=Boom(), auto=False) == "ask"
@@ -101,7 +114,71 @@ def test_none_policy_is_not_an_error():
 def test_builtin_policies_satisfy_the_protocol():
     assert isinstance(NullPolicy(), ToolPolicy)
     assert isinstance(AllowBash(), ToolPolicy)
+    assert isinstance(VetoWrite(), VetoToolPolicy)
 
 
 def test_protocol_rejects_a_non_conforming_object():
     assert not isinstance(object(), ToolPolicy)
+
+
+@pytest.mark.parametrize("rule, auto", [("allow", False), ("ask", True), ("ask", False)])
+def test_veto_takes_precedence_over_approval(rule, auto):
+    assert _decide(rule=rule, policy=VetoWrite(), auto=auto, tool="Write") == "deny"
+
+
+def test_veto_failure_denies_even_with_an_operator_allow():
+    assert _decide(rule="allow", policy=BrokenVeto(), auto=True) == "deny"
+
+
+def test_invalid_veto_result_denies_even_with_an_operator_allow():
+    class InvalidVeto(AllowAll):
+        def denies(self, tool_name, input_data):
+            return None
+
+    assert _decide(rule="allow", policy=InvalidVeto(), auto=True) == "deny"
+
+
+@pytest.mark.parametrize("backend", ["deepinfra", "fireworks", "local"])
+@pytest.mark.parametrize(("tool", "rules", "auto", "audit_decision"), [
+    ("Write", {"allow": ["Write"]}, False, "policy_deny"),
+    ("Write", {}, True, "policy_deny"),
+    ("Write", {}, False, "policy_deny"),
+    ("Read", {"deny": ["Read"], "allow": ["Read"]}, True, "deny_rule"),
+    ("Read", {}, False, "policy_allow"),
+    ("AskUserQuestion", {}, False, "policy_deny"),
+])
+def test_runner_callback_enforces_veto_before_approval(
+    monkeypatch, backend, tool, rules, auto, audit_decision,
+):
+    runner = import_module(f"runners.{backend}")
+    monkeypatch.setattr(runner, "CLAUDE_SETTINGS", {"permissions": rules})
+    monkeypatch.setattr(runner, "SDK_ALLOWED_TOOLS", set())
+    monkeypatch.setattr(runner, "BLOCKED_PATTERNS", ())
+    monkeypatch.setattr(runner.approvals, "is_auto_approved", lambda _: auto)
+    audit = []
+
+    class Store:
+        def append_audit_log(self, thread_id, kind, record):
+            audit.append(record["decision"])
+
+    async def unexpected_prompt(*args, **kwargs):
+        pytest.fail("Tool approval must resolve without prompting")
+
+    monkeypatch.setattr(runner.approvals, "request", unexpected_prompt)
+    monkeypatch.setattr(runner.approvals, "request_answer", unexpected_prompt)
+    platform = runner.PlatformConfig(agent_id="scope-test", session_store=Store())
+    kwargs = {"runner_name": "local"} if backend == "local" else {}
+    callback = runner._make_permission_callback(
+        "scope-test", unexpected_prompt, platform,
+        interrupt_requested=set(), policy=VetoWrite(), **kwargs,
+    )
+
+    args = {"file_path": "candidate.txt"}
+    if tool == "AskUserQuestion":
+        args = {"questions": [{"question": "Proceed with the review?"}]}
+    result = asyncio.run(callback(tool, args))
+
+    expected = (runner.PermissionResultAllow if audit_decision == "policy_allow"
+                else runner.PermissionResultDeny)
+    assert isinstance(result, expected)
+    assert audit == [audit_decision]

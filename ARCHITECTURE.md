@@ -278,9 +278,12 @@ destructive.**
 ```
 agent wants a tool call
         |
-        +- blocked pattern? -------------> refuse, no prompt
+        +- blocked pattern or operator deny? -> refuse
         |
-        +- /autoapprove on? -------------> allow, write audit log
+        +- per-agent policy veto? ------------> refuse, write audit log
+        |
+        +- operator allow, policy pre-approval,
+        |  or thread-wide auto-approval? -----> allow
         |
         +- post prompt to chat
                |

@@ -14,7 +14,7 @@ from typing import Any, Awaitable, Callable, Optional
 from openai import AsyncOpenAI
 
 import core.approvals as approvals
-from core.tool_policy import decide, policy_allows
+from core.tool_policy import resolve_tool_approval
 import core.config as _cfg
 from core.config import (
     ADDITIONAL_DIRS,
@@ -1812,6 +1812,19 @@ def _make_permission_callback(
                     message=f"Operation blocked by security policy (matched: {blocked}). "
                             f"Do not retry it; choose a safer approach."
                 )
+            resolution, reason = resolve_tool_approval(
+                rule_decision=permission_decision(tool_name, input_data),
+                policy=policy,
+                tool_name=tool_name,
+                input_data=input_data,
+                auto_approved=approvals.is_auto_approved(thread_id),
+            )
+            if resolution == "deny":
+                store.append_audit_log(thread_id, "tool_call", {
+                    "tool": tool_name, "target": target[:500], "decision": reason,
+                })
+                return PermissionResultDeny(message="Denied by tool policy. Do not retry it.")
+
             if tool_name == "AskUserQuestion":
                 description = _describe_ask_user_question(input_data)
                 raw_answer = await approvals.request_answer(
@@ -1828,31 +1841,13 @@ def _make_permission_callback(
                     )
                 answer = _resolve_ask_user_answer(input_data, raw_answer)
                 return PermissionResultDeny(message=f"The user answered: {answer}")
-            decision = permission_decision(tool_name, input_data)
-            if decision == "deny":
-                store.append_audit_log(thread_id, "tool_call", {
-                    "tool": tool_name, "target": target[:500], "decision": "deny_rule",
-                })
-                return PermissionResultDeny(
-                    message="Denied by security policy rule. Do not retry it; "
-                            "ask the user how to proceed instead."
-                )
-            if decision == "allow":
-                return PermissionResultAllow()
-            resolution = decide(
-                rule_decision=decision,
-                policy=policy,
-                tool_name=tool_name,
-                input_data=input_data,
-                auto_approved=approvals.is_auto_approved(thread_id),
-            )
             if resolution == "allow":
-                store.append_audit_log(thread_id, "tool_call", {
-                    "tool": tool_name, "target": target[:500],
-                    "decision": "policy_allow" if policy_allows(policy, tool_name, input_data)
-                                else "auto_allow",
-                })
+                if reason != "allow_rule":
+                    store.append_audit_log(thread_id, "tool_call", {
+                        "tool": tool_name, "target": target[:500], "decision": reason,
+                    })
                 return PermissionResultAllow()
+
             description = _describe_tool_call(tool_name, input_data)
             allowed = await approvals.request(
                 thread_id, description, post_fn, platform.reply_hint, session_store=store,
@@ -1923,12 +1918,14 @@ class DeepInfraRunner:
         # through recall as well as through its configured selection.
         self._guidance_filtered: bool | None = None
 
+    supports_tool_policy_veto = True
+
     def set_tool_policy(self, policy) -> None:
         """Install (or clear) a scoped ToolPolicy for this runner.
 
-        ``None`` restores the existing ladder: deny rules, allow rules, thread-wide
-        auto-approve, then a human prompt. A policy only pre-authorises calls that would
-        otherwise ask, and never overrides a deny rule.
+        A policy can veto a call with ``denies()`` before any approval path and
+        pre-authorise a call with ``allows()``. Operator denials always take precedence.
+        Pass ``None`` to clear the policy.
         """
         self._tool_policy = policy
 
@@ -1970,7 +1967,9 @@ class DeepInfraRunner:
 
     def init_agentdb(self, db, platform: PlatformConfig) -> None:
         import core.config as _cfg
-        if not _cfg.AGENTDB_ENABLED:
+        storage = getattr(platform, "storage", None)
+        enabled = storage.agentdb_enabled if storage is not None else _cfg.AGENTDB_ENABLED
+        if not enabled:
             return
         try:
             from agentdb.adapters.middleware import AgentDBMiddleware
@@ -2066,6 +2065,8 @@ class DeepInfraRunner:
             # Warm: this turn is a later turn inside an open session.
             return self._clients[thread_id], SessionState.SESSION_WARM
         store = platform.session_store
+        storage = getattr(platform, "storage", None)
+        artifact_dir = storage.artifact_dir if storage is not None else None
         history_store = JsonFileSessionStore.for_runner(store.base, self.name)
         state = classify_session(
             platform.session_store.get_session_meta(thread_id),
@@ -2112,6 +2113,7 @@ class DeepInfraRunner:
             from core.context.tool_pipeline import ToolResultPipeline
             _tool_pipeline = ToolResultPipeline(
                 store.base, session_id=thread_id, workspace_id=workspace_path,
+                artifact_dir=artifact_dir,
             )
         _index_holder: dict[str, Any] = {}
 
@@ -2199,7 +2201,9 @@ class DeepInfraRunner:
         from core.context.artifacts import ArtifactStore
         _artifact_root = _cfg.TOOL_ARTIFACT_DIR.strip()
         client._artifact_store = ArtifactStore(
-            Path(_artifact_root) if _artifact_root else Path(store.base) / "_artifacts"
+            artifact_dir if artifact_dir is not None else (
+                Path(_artifact_root) if _artifact_root else Path(store.base) / "_artifacts"
+            )
         )
         # Resolve the failure-index handler against the live client, so it reads
         # the archive as it stands at call time rather than a stale snapshot.

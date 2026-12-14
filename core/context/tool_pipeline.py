@@ -42,6 +42,7 @@ class ToolResultPipeline:
         min_chars: Optional[int] = None,
         compress_config: Optional[CompressConfig] = None,
         dedup_enabled: Optional[bool] = None,
+        artifact_dir: Path | None = None,
     ):
         self.session_id = session_id
         self.workspace_id = workspace_id
@@ -53,7 +54,9 @@ class ToolResultPipeline:
         self._config = compress_config or CompressConfig(min_chars=self._min_chars)
 
         artifact_root = _cfg.TOOL_ARTIFACT_DIR.strip()
-        root = Path(artifact_root) if artifact_root else Path(base_dir) / "_artifacts"
+        root = artifact_dir if artifact_dir is not None else (
+            Path(artifact_root) if artifact_root else Path(base_dir) / "_artifacts"
+        )
         self.store = ArtifactStore(root)
 
         # C2 dedup (optional). Uses the same store so the canonical copy is a

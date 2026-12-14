@@ -7,6 +7,7 @@ AgentDB is enabled by default. These tests pin the policy from the spec:
 - enabled and healthy -> builds AgentDB, calls runner.init_agentdb, runs a sweep.
 """
 import sys
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 import tempfile
@@ -82,6 +83,39 @@ class TestInitAgentDBFor(unittest.TestCase):
         self.assertIsNotNone(runner.inited)
         db, _platform = runner.inited
         self.assertIsNotNone(db)
+
+
+def test_runner_storage_overrides_memory_settings_per_agent(tmp_path, monkeypatch):
+    from core import config
+    from runners.base import PlatformConfig, RunnerStorageConfig, initialize_runner_storage
+
+    perms = tmp_path / "permissions.yaml"
+    perms.touch()
+    monkeypatch.setattr(config, "AGENTDB_PERMISSIONS_PATH", str(perms))
+    monkeypatch.setattr(config, "AGENTDB_ENABLED", False)
+    monkeypatch.setattr(config, "AGENTDB_MEMORY_DIR", str(tmp_path / "ambient"))
+    calls = []
+
+    class AgentDB:
+        def __init__(self, *, memory_dir, permissions_path):
+            calls.append((memory_dir, permissions_path))
+            self.lifecycle = SimpleNamespace(run_sweep=lambda: None)
+
+    monkeypatch.setitem(sys.modules, "agentdb", SimpleNamespace(AgentDB=AgentDB))
+    for role in ("implementer", "reviewer"):
+        runner = _Runner()
+        platform = PlatformConfig(None, agent_id=role, storage=RunnerStorageConfig(
+            tmp_path / role / "artifacts", True, tmp_path / role / "memory",
+        ))
+        initialize_runner_storage(runner, platform)
+        assert runner.inited[1] is platform
+
+    monkeypatch.setattr(config, "AGENTDB_ENABLED", True)
+    disabled = _Runner()
+    platform = PlatformConfig(None, storage=RunnerStorageConfig(tmp_path / "artifacts", False))
+    initialize_runner_storage(disabled, platform)
+    assert disabled.inited is None
+    assert calls == [(tmp_path / role / "memory", perms) for role in ("implementer", "reviewer")]
 
 
 if __name__ == "__main__":
