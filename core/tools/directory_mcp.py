@@ -1,9 +1,12 @@
-"""Read-only directory lookup that Codex calls over MCP."""
+"""Directory lookup and approved local terminal requests that Codex calls over MCP."""
 from __future__ import annotations
 
 import argparse
+import asyncio
+import json
 import os
 import subprocess
+from contextlib import suppress
 from pathlib import Path
 
 from core.sessions import SessionStore
@@ -72,6 +75,32 @@ def lookup_directory(name: str, store: SessionStore, roots: tuple[Path, ...]) ->
     return {"status": "found", "path": str(path), **_git_details(path, scope)}
 
 
+async def request_terminal(command: str, cwd: str) -> dict:
+    try:
+        payload = {
+            "token": os.environ["AGENTGATE_CODEX_APPROVAL_TOKEN"],
+            "terminal": {"command": command, "cwd": cwd},
+        }
+        reader, writer = await asyncio.open_unix_connection(
+            os.environ["AGENTGATE_CODEX_APPROVAL_SOCKET"], limit=1024 * 1024,
+        )
+        try:
+            writer.write(json.dumps(payload).encode() + b"\n")
+            await writer.drain()
+            response = await reader.readline()
+        finally:
+            writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
+        if response == b"deny\n":
+            return {"error": "Terminal command was blocked or its approval was declined."}
+        if response:
+            return json.loads(response)
+    except (KeyError, ValueError, OSError):
+        pass
+    return {"error": "The AgentGate terminal bridge is unavailable."}
+
+
 def main() -> None:
     try:
         from mcp.server.mcpserver import MCPServer
@@ -82,6 +111,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session_base")
     parser.add_argument("directories", nargs="+", type=Path)
+    parser.add_argument("--local-terminal", action="store_true")
     args = parser.parse_args()
     store = SessionStore(args.session_base)
     roots = tuple(root for path in args.directories if (root := _directory(path)) is not None)
@@ -91,6 +121,12 @@ def main() -> None:
     def lookup(name: str) -> dict:
         """Find a known folder and inspect its Git checkout and active branch."""
         return lookup_directory(name, store, roots)
+
+    if args.local_terminal:
+        @server.tool()
+        async def run_terminal(command: str, cwd: str | None = None) -> dict:
+            """Run an approved shell command on the AgentGate host. Pass an absolute working directory for a project."""
+            return await request_terminal(command, cwd if cwd is not None else str(args.directories[0]))
 
     server.run(transport="stdio")
 

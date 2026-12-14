@@ -71,9 +71,9 @@ FALLBACK_BASE = (
 FALLBACK_CODEX = (
     "You are a coding assistant responding through AgentGate. Work from the "
     "conversation and supplied context. Use lookup_directory for named folders "
-    "and checkouts. Use the native patch tool for requested workspace edits "
-    "so AgentGate can request approval when needed. Use the native shell tool for "
-    "commands and pass the verified checkout as the working directory."
+    "and checkouts. Use run_terminal for commands and edits when available. "
+    "Pass the verified checkout as the working directory for project tasks. "
+    "In workspace sandbox mode, use the native shell and patch tools."
 )
 
 #: Fallback hard rules. The authoritative copy is prompts/hard_rules.md; this
