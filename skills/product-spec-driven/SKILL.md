@@ -121,6 +121,7 @@ Prefer vertical feature slices that can be verified end to end.
 - Compare the proposed design with the repository's conventions, existing components, and tests. Simplify the plan where existing code or a smaller change satisfies the same requirements.
 - Map each mandatory acceptance criterion to a reproducible check in the milestone plan. State the command or manual steps, prerequisites or fixtures, expected result, and evidence to capture. Flag checks that need live access or human judgment and identify who can verify them.
 - For changed behavior, include a check through the normal entry point with realistic inputs and a material failure case where applicable. For new behavior or bug fixes, plan to show that the relevant test fails for the expected reason before the change and passes afterward where practical.
+- For milestones that change approval behavior, ask the human owner to confirm the expected route for representative cases. Verify the recorded decision and whether the next action starts. Cover applicable cases such as pending approval across restart, fresh review for a changed candidate, and retries that return the original status without starting duplicate work.
 
 Resolve gaps in the draft or surface unresolved tradeoffs and verification limits to
 the human owner as part of the existing master-spec approval request. Require human
@@ -198,6 +199,12 @@ Write `gate-decision.json` as valid JSON with at least these fields:
 ```
 
 Use `decision_status` values `pending` or `recorded`; only mark `recorded` when the named authority has actually made the decision. Never fabricate commit hashes, approvals, or verification evidence.
+
+### Audit automatic acceptance during rollout
+
+When piloting automatic acceptance, ask the workflow owner to designate a human to independently recheck
+a small random sample against the recorded criteria, candidate, and evidence. Record the sample size
+and material misses. Use confirmed misses to improve acceptance criteria or regression tests.
 
 ## Agent-to-agent handoff contract (additive to spec artifacts)
 
