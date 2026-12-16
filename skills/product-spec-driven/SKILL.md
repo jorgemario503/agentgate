@@ -114,7 +114,17 @@ Create a master specification and a dependency-ordered milestone plan. Each mile
 - Definition of done, handoff artifacts, and blocking conditions.
 - Decisions reserved for the human reviewer.
 
-Prefer vertical feature slices that can be verified end to end. Require human approval of the master baseline before implementation begins.
+Prefer vertical feature slices that can be verified end to end.
+
+### Review the draft before requesting master-spec approval
+
+- Compare the proposed design with the repository's conventions, existing components, and tests. Simplify the plan where existing code or a smaller change satisfies the same requirements.
+- Map each mandatory acceptance criterion to a reproducible check in the milestone plan. State the command or manual steps, prerequisites or fixtures, expected result, and evidence to capture. Flag checks that need live access or human judgment and identify who can verify them.
+- For changed behavior, include a check through the normal entry point with realistic inputs and a material failure case where applicable. For new behavior or bug fixes, plan to show that the relevant test fails for the expected reason before the change and passes afterward where practical.
+
+Resolve gaps in the draft or surface unresolved tradeoffs and verification limits to
+the human owner as part of the existing master-spec approval request. Require human
+approval of the master baseline before implementation begins.
 
 ## Phase 3 — Coding-agent execution
 
