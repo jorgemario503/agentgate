@@ -481,6 +481,7 @@ def test_codex_native_shell_waits_for_chat_and_checks_policy_with_autoapproval(f
             assert (await invoke("generated blocked command"))[0] == "deny"
             assert (await invoke("git status", workspace.parent))[0] == "deny"
             assert (await invoke("git status --short"))[0] == "allow"
+            assert (await invoke("printf ok # " + "x" * 4600))[0] == "allow"
             assert not posted.is_set()
         finally:
             disable_auto_approve(thread)
@@ -532,8 +533,16 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         assert (project / "result.txt").read_text() == "work"
         assert not (workspace / "result.txt").exists()
 
+        long_command = "printf verified # " + "x" * 4600
+        assert "blocked" in (await invoke(long_command))["error"]
+        assert posted.empty()
+
         enable_auto_approve(thread)
         try:
+            result = await invoke(long_command)
+            assert result["exit_code"] == 0
+            assert result["output"] == "verified"
+            assert posted.empty()
             assert "blocked" in (await invoke("generated blocked command"))["error"]
             assert "blocked" in (await invoke("pwd", root))["error"]
             turn = asyncio.create_task(invoke("printf '%s' \"$$\" > shell.pid; sleep 20"))

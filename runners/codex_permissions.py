@@ -22,6 +22,7 @@ from runners.base import PlatformConfig, check_blocked
 _PATH_HEADERS = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
 _PROTECTED_DIRS = {".agents", ".codex", ".git"}
 _MAX_REQUEST_BYTES = 1024 * 1024
+_APPROVAL_PREVIEW_CHARS = 2000
 _TERMINAL_OUTPUT_BYTES = 24_000
 TERMINAL_TIMEOUT_SECONDS = 120
 _TERMINAL_ENV = {
@@ -250,8 +251,8 @@ async def _run_terminal(command: str, cwd: Path) -> dict:
 async def _ask_for_action(reader, thread_id, platform: PlatformConfig, post_fn,
                           description: str, action: str) -> bool | None:
     async def post_approval(message):
-        preview = action[:2000].replace("```", "``\u200b`")
-        suffix = "\n[Preview truncated]" if len(action) > 2000 else ""
+        preview = action[:_APPROVAL_PREVIEW_CHARS].replace("```", "``\u200b`")
+        suffix = "\n[Preview truncated]" if len(action) > _APPROVAL_PREVIEW_CHARS else ""
         await post_fn(f"{message}\n\n```\n{preview}{suffix}\n```")
 
     return await _while_connected(reader, approvals.request(
@@ -298,8 +299,9 @@ async def _authorize_shell(command, workdir, roots, authorize, thread_id, platfo
         return None
 
     action = f"Working directory: {cwd}\n{command}"
-    if len(action) > 2000:
-        audit("blocked")
+    # A manually approved shell command must fit in the chat preview in full.
+    if len(action) > _APPROVAL_PREVIEW_CHARS and not approvals.is_auto_approved(thread_id):
+        audit("blocked", "approval_preview_too_long")
         return None
     allowed = await authorize(description, action)
     if allowed is None:
