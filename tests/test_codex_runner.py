@@ -512,9 +512,9 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         thread = "local-terminal"
         command = 'test -z "$SLACK_BOT_TOKEN" && printf work > result.txt && git status --short'
 
-        async def invoke(args=command, cwd=project):
+        async def invoke(args=command, cwd=project, post=posted.put):
             answer, _ = await runner.run_prompt(
-                thread, str(workspace), f"terminal {cwd}|{args}", None, posted.put, platform=platform,
+                thread, str(workspace), f"terminal {cwd}|{args}", None, post, platform=platform,
             )
             return json.loads(answer)
 
@@ -534,8 +534,33 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         assert not (workspace / "result.txt").exists()
 
         long_command = "printf verified # " + "x" * 4600
-        assert "blocked" in (await invoke(long_command))["error"]
-        assert posted.empty()
+        preview_parts = []
+
+        async def review_long_command(text):
+            assert not (project / "long-result.txt").exists()
+            if text.startswith("Approval details"):
+                assert not try_resolve(thread, "yes")
+                preview_parts.append(text.split("\n```\n", 1)[1].removesuffix("\n```"))
+            else:
+                assert "Permission required" in text
+                assert "".join(preview_parts) == f"Working directory: {project}\n{review_command}"
+                assert try_resolve(thread, "yes")
+
+        review_command = "printf reviewed > long-result.txt # " + "x" * 4600
+        result = await invoke(review_command, post=review_long_command)
+        assert result.get("exit_code") == 0, result
+        assert len(preview_parts) == 3
+        assert (project / "long-result.txt").read_text() == "reviewed"
+
+        async def fail_to_post_preview(text):
+            assert text.startswith("Approval details")
+            assert not try_resolve(thread, "yes")
+            raise RuntimeError("Could not post preview")
+
+        result = await invoke("touch unreviewed.txt # " + "x" * 4600, post=fail_to_post_preview)
+        assert "declined" in result["error"]
+        assert not (project / "unreviewed.txt").exists()
+        assert not has_pending(thread)
 
         enable_auto_approve(thread)
         try:
