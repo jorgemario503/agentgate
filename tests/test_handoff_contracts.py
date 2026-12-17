@@ -499,7 +499,7 @@ def test_published_api_is_the_documented_runner_surface():
         "validate_handoff", "validate_review_findings",
         "validate_gate_decision", "validate_decision_digest", "validate_gate_record",
         # handoff request
-        "submit_handoff", "SubmitError",
+        "submit_handoff", "SubmitError", "WorkflowSubmissionConfig",
         # telemetry
         "UsageRecord", "UsageSink", "normalize_usage", "safe_emit",
     }

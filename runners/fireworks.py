@@ -1216,9 +1216,12 @@ class FireworksRunner:
         self, thread_id: str, workspace_path: str,
         resume_session_id, post_fn, platform: PlatformConfig,
     ) -> tuple[FireworksAgentClient, SessionState]:
+        submission = getattr(platform, "workflow_submission", None)
         if thread_id in self._clients:
-            # Warm: this turn is a later turn inside an open session.
-            return self._clients[thread_id], SessionState.SESSION_WARM
+            client = self._clients[thread_id]
+            if getattr(client, "_workflow_submission", None) != submission:
+                raise ValueError("workflow submission changed for an open runner client")
+            return client, SessionState.SESSION_WARM
 
         store = platform.session_store
         storage = getattr(platform, "storage", None)
@@ -1280,7 +1283,8 @@ class FireworksRunner:
                 workflows_enabled=_cfg.AGENTGATE_WORKFLOWS_ENABLED,
                 workflow_registry_dir=_cfg.AGENTGATE_WORKFLOW_REGISTRY_DIR,
                 source_role="implementer",
-                requested_by=f"agent:{self.name}",
+                requested_by=f"agent:{platform.agent_id if submission is not None else self.name}",
+                workflow_submission=submission,
             ),
             system_prompt=system_prompt,
             can_use_tool=_make_permission_callback(
@@ -1296,6 +1300,7 @@ class FireworksRunner:
             usage_sink=self._usage_sink,
         )
         await client.connect()
+        client._workflow_submission = submission
         self._clients[thread_id] = client
         self._session_workspace_paths[thread_id] = workspace_path
         # The state is only observable HERE: once the client is stored,

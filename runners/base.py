@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from core.handoff import WorkflowSubmissionConfig
     from core.sessions import SessionStore
 
 
@@ -70,6 +71,7 @@ class PlatformConfig:
     allowed_user_ids: frozenset[str] = field(default_factory=frozenset)
     admin_user_ids: frozenset[str] = field(default_factory=frozenset)
     storage: RunnerStorageConfig | None = None
+    workflow_submission: WorkflowSubmissionConfig | None = None
 
 
 def initialize_runner_storage(runner: Runner, platform: PlatformConfig) -> None:

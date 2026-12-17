@@ -19,7 +19,11 @@ import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from core.handoff import WorkflowSubmissionConfig
 
 
 @dataclass(frozen=True)
@@ -302,6 +306,7 @@ def build_tools(
     source_role: str = "implementer",
     workflow_id: str = "WF-001",
     requested_by: str = "agent",
+    workflow_submission: WorkflowSubmissionConfig | None = None,
 ) -> dict[str, Tool]:
     """Build the shared 8-tool registry (plus conditionals).
 
@@ -409,6 +414,11 @@ def build_tools(
             "shown in the prompt.",
             {}, [], _skill_list,
         )
+    if workflow_submission is not None:
+        workflows_enabled = workflow_submission.role == "implementer"
+        workflow_registry_dir = str(workflow_submission.registry_dir)
+        source_role = workflow_submission.role
+        workflow_id = workflow_submission.workflow_id
     if workflows_enabled:
         # Request-only: records an intent, never spawns or approves. Gated so that
         # the default (disabled) registry is byte-for-byte unchanged.
@@ -416,6 +426,16 @@ def build_tools(
         from core.handoff.submit import submit_handoff
 
         def _milestone_submit(args: dict) -> str:
+            if workflow_submission is not None:
+                args = {
+                    "candidate_commit": args.get("candidate_commit"),
+                    "base_commit": args.get("base_commit"),
+                    "artifact_references": args.get("artifact_references"),
+                    "milestone_id": workflow_submission.milestone_id,
+                    "attempt_id": workflow_submission.attempt_id,
+                    "idempotency_key": workflow_submission.idempotency_key,
+                    "handoff_id": f"HO-{uuid4().hex}",
+                }
             return submit_handoff(
                 args,
                 registry_dir=workflow_registry_dir or "agent-sessions/workflows",
@@ -425,35 +445,38 @@ def build_tools(
                 requested_by=requested_by,
             )
 
+        properties = {
+            "milestone_id": {"type": "string"},
+            "candidate_commit": {"type": "string", "description": "full 40-char git SHA"},
+            "base_commit": {"type": "string", "description": "full 40-char git SHA"},
+            "target_role": {"type": "string", "enum": ["reviewer"]},
+            "requested_action": {"type": "string", "enum": ["review_milestone"]},
+            "idempotency_key": {"type": "string"},
+            "artifact_references": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "sha256": {"type": "string"},
+                    },
+                    "required": ["path", "sha256"],
+                },
+            },
+        }
+        required = [
+            "milestone_id", "candidate_commit", "base_commit",
+            "idempotency_key", "artifact_references",
+        ]
+        if workflow_submission is not None:
+            required = ["candidate_commit", "base_commit", "artifact_references"]
+            properties = {name: properties[name] for name in required}
         tools["milestone_submit"] = t(
             "milestone_submit",
             "Request an independent review of an immutable candidate commit. This "
             "records a REQUEST only: it does not start an agent, approve anything, "
             "or advance the workflow. A human must authorize the handoff.",
-            {
-                "milestone_id": {"type": "string"},
-                "candidate_commit": {"type": "string",
-                                     "description": "full 40-char git SHA"},
-                "base_commit": {"type": "string",
-                                "description": "full 40-char git SHA"},
-                "target_role": {"type": "string", "enum": ["reviewer"]},
-                "requested_action": {"type": "string",
-                                     "enum": ["review_milestone"]},
-                "idempotency_key": {"type": "string"},
-                "artifact_references": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "sha256": {"type": "string"},
-                        },
-                        "required": ["path", "sha256"],
-                    },
-                },
-            },
-            ["milestone_id", "candidate_commit", "base_commit",
-             "idempotency_key", "artifact_references"],
+            properties, required,
             _milestone_submit,
         )
     return tools

@@ -28,8 +28,9 @@ import os
 import re
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 
 from core.handoff.validate import validate_handoff
 
@@ -38,6 +39,34 @@ _SUBMIT_SUFFIX = ".handoff.json"
 
 #: Conservative id shape: enough for hashed/uuid ids, no path separators.
 _SAFE_ID = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+@dataclass(frozen=True)
+class WorkflowSubmissionConfig:
+    """Host-owned identity and request directory for one role attempt."""
+
+    workflow_id: str
+    milestone_id: str
+    attempt_id: str
+    role: str
+    registry_dir: Path
+    idempotency_key: ClassVar[str] = "implementer_to_reviewer"
+
+    def __post_init__(self) -> None:
+        for name, limit in (("workflow_id", 128), ("milestone_id", 64), ("attempt_id", 64)):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip() or len(value) > limit:
+                raise ValueError(f"invalid {name} for workflow submission")
+        if self.role not in {"implementer", "reviewer"}:
+            raise ValueError("workflow submission role must be implementer or reviewer")
+        directory = Path(self.registry_dir)
+        if not directory.is_absolute() or ".." in directory.parts or chr(0) in str(directory):
+            raise ValueError("registry_dir must be an absolute directory without traversal")
+        object.__setattr__(self, "registry_dir", directory)
+
+    @property
+    def request_path(self) -> Path:
+        return self.registry_dir / (self.idempotency_key + _SUBMIT_SUFFIX)
 
 
 class SubmitError(Exception):
@@ -70,13 +99,9 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
     try:
         with os.fdopen(fd, "w") as f:
             f.write(data)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+        os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
 
 
 def build_request(
@@ -113,6 +138,18 @@ def build_request(
         "authorization_status": "pending_human_approval",
     }
     return payload
+
+
+def _existing_status(path: Path) -> str:
+    try:
+        existing = json.loads(path.read_text())
+        status = existing.get("authorization_status", "pending_human_approval")
+        return (
+            f"ALREADY_SUBMITTED: handoff {existing.get('handoff_id')} is {status}. "
+            "No new request was created; wait for the coordinator."
+        )
+    except (OSError, json.JSONDecodeError):
+        return "REJECTED: an unreadable record already exists for this idempotency_key"
 
 
 def submit_handoff(
@@ -153,19 +190,12 @@ def submit_handoff(
     target = reg / name
 
     if target.exists():
-        # Idempotent replay: report the original status, write nothing.
-        try:
-            existing = json.loads(target.read_text())
-            status = existing.get("authorization_status", "pending_human_approval")
-            return (
-                f"ALREADY_SUBMITTED: handoff {existing.get('handoff_id')} is {status}. "
-                "No new request was created; wait for the coordinator."
-            )
-        except (OSError, json.JSONDecodeError):
-            return "REJECTED: an unreadable record already exists for this idempotency_key"
+        return _existing_status(target)
 
     try:
         _atomic_write(target, payload)
+    except FileExistsError:
+        return _existing_status(target)
     except OSError as exc:
         return f"REJECTED: could not persist handoff request ({exc.__class__.__name__})"
 

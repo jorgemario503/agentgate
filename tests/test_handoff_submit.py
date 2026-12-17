@@ -221,3 +221,72 @@ def test_safe_filename_rejects_path_separators():
     for bad in ("a/b", "../x", "a\\b", "", "x" * 200):
         with pytest.raises(SubmitError):
             _safe_filename(bad)
+
+
+@pytest.mark.parametrize("role", ["implementer", "reviewer"])
+def test_open_runner_binds_managed_submission(monkeypatch, tmp_path, repo, registry, role):
+    import asyncio
+
+    from core import config
+    from core.handoff import WorkflowSubmissionConfig
+    from core.sessions import SessionStore
+    from runners.base import PlatformConfig
+    from runners.deepinfra import DeepInfraRunner
+
+    monkeypatch.setenv("DEEPINFRA_API_KEY", "fake-key")
+    monkeypatch.setenv("DEEPINFRA_MODEL", "fake/model")
+    monkeypatch.setenv("DEEPINFRA_CONTEXT_WINDOW", "32768")
+    monkeypatch.setattr(config, "AGENTGATE_WORKFLOWS_ENABLED", role == "reviewer")
+    monkeypatch.setattr(config, "AGENTGATE_WORKFLOW_REGISTRY_DIR", str(tmp_path / "legacy"))
+    platform = PlatformConfig(
+        session_store=SessionStore(str(tmp_path / "sessions")), agent_id="chosen-agent",
+        workflow_submission=WorkflowSubmissionConfig(
+            workflow_id="WF-42", milestone_id="07", attempt_id="003",
+            role=role, registry_dir=registry,
+        ),
+    )
+    runner = DeepInfraRunner.from_env()
+    client, _ = asyncio.run(runner._get_or_create_client(
+        "thread", str(repo), None, lambda _: None, platform,
+    ))
+    if role == "reviewer":
+        assert "milestone_submit" not in client.tools
+        return
+    handler = client.tools["milestone_submit"].handler
+    assert handler(_args()).startswith("SUBMITTED:")
+    assert handler(_args(idempotency_key="new-model-key")).startswith("ALREADY_SUBMITTED:")
+    record, = registry.glob("*.handoff.json")
+    payload = json.loads(record.read_text())
+    assert (payload["workflow_id"], payload["milestone_id"], payload["attempt_id"]) == ("WF-42", "07", "003")
+    assert payload["requested_by"] == "agent:chosen-agent"
+    assert payload["authorization_status"] == "pending_human_approval"
+    assert not (tmp_path / "legacy").exists()
+    with pytest.raises(ValueError, match="workflow submission changed"):
+        asyncio.run(runner._get_or_create_client(
+            "thread", str(repo), None, lambda _: None,
+            PlatformConfig(session_store=platform.session_store),
+        ))
+
+
+def test_concurrent_retry_keeps_the_first_handoff(monkeypatch, repo, registry):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    import core.handoff.submit as handoffs
+
+    write = handoffs._atomic_write
+    both_writers = Barrier(2, timeout=5)
+
+    def simultaneous_write(path, payload):
+        both_writers.wait()
+        write(path, payload)
+
+    monkeypatch.setattr(handoffs, "_atomic_write", simultaneous_write)
+    ids = ("HO-first", "HO-retry")
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(_submit, _args(handoff_id=key), repo, registry) for key in ids]
+        statuses = [result.result() for result in futures]
+    assert {status.split(":", 1)[0] for status in statuses} == {"SUBMITTED", "ALREADY_SUBMITTED"}
+    record, = registry.glob("*.handoff.json")
+    original = json.loads(record.read_text())["handoff_id"]
+    assert all(original in status for status in statuses)
