@@ -50,6 +50,9 @@ The API below is supported. Other runner internals may change.
 
 An explicit implementer submission config enables `milestone_submit` for that attempt. The tool accepts the base SHA, candidate SHA, and artifact references. The host supplies the remaining identity and owns the registry directory. `request_path` identifies the immutable request file the host can read. Retrying the same attempt returns the original request. Reviewer contexts suppress the submission tool. A runner client keeps the same submission context for its lifetime. Create a fresh runner or close the client before changing attempts.
 
+Managed submission requires a build containing [PR #83](https://github.com/jorgemario503/agentgate/pull/83). The first release prepared with this API is 0.3.3 ([PR #84](https://github.com/jorgemario503/agentgate/pull/84)). The published 0.3.2 package supports explicit runner storage and tool-policy vetoes.
+
+
 ### 2.3 `check_blocked`
 
 `runners.base.check_blocked(text, patterns) -> str | None`. Pattern gate applied to user messages
