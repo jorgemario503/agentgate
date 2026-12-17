@@ -22,6 +22,7 @@ from runners.base import PlatformConfig, check_blocked
 _PATH_HEADERS = ("*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: ")
 _PROTECTED_DIRS = {".agents", ".codex", ".git"}
 _MAX_REQUEST_BYTES = 1024 * 1024
+_APPROVAL_CHUNK_CHARS = 2000
 _TERMINAL_OUTPUT_BYTES = 24_000
 TERMINAL_TIMEOUT_SECONDS = 120
 _TERMINAL_ENV = {
@@ -250,13 +251,19 @@ async def _run_terminal(command: str, cwd: Path) -> dict:
 async def _ask_for_action(reader, thread_id, platform: PlatformConfig, post_fn,
                           description: str, action: str) -> bool | None:
     async def post_approval(message):
-        preview = action[:2000].replace("```", "``\u200b`")
-        suffix = "\n[Preview truncated]" if len(action) > 2000 else ""
-        await post_fn(f"{message}\n\n```\n{preview}{suffix}\n```")
+        preview = action.replace("```", "``\u200b`")
+        await post_fn(f"{message}\n\n```\n{preview}\n```")
 
+    async def post_details():
+        total = (len(action) + _APPROVAL_CHUNK_CHARS - 1) // _APPROVAL_CHUNK_CHARS
+        for part, start in enumerate(range(0, len(action), _APPROVAL_CHUNK_CHARS), 1):
+            preview = action[start:start + _APPROVAL_CHUNK_CHARS].replace("```", "``\u200b`")
+            await post_fn(f"Approval details ({part}/{total}). Wait for the approval prompt.\n```\n{preview}\n```")
+
+    multipart = len(action) > _APPROVAL_CHUNK_CHARS
     return await _while_connected(reader, approvals.request(
-        thread_id, description, post_approval, platform.reply_hint,
-        session_store=platform.session_store,
+        thread_id, description, post_fn if multipart else post_approval, platform.reply_hint,
+        session_store=platform.session_store, before_prompt=post_details if multipart else None,
     ))
 
 
@@ -298,9 +305,6 @@ async def _authorize_shell(command, workdir, roots, authorize, thread_id, platfo
         return None
 
     action = f"Working directory: {cwd}\n{command}"
-    if len(action) > 2000:
-        audit("blocked")
-        return None
     allowed = await authorize(description, action)
     if allowed is None:
         audit("deny", "client_disconnected")

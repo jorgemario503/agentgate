@@ -481,6 +481,7 @@ def test_codex_native_shell_waits_for_chat_and_checks_policy_with_autoapproval(f
             assert (await invoke("generated blocked command"))[0] == "deny"
             assert (await invoke("git status", workspace.parent))[0] == "deny"
             assert (await invoke("git status --short"))[0] == "allow"
+            assert (await invoke("printf ok # " + "x" * 4600))[0] == "allow"
             assert not posted.is_set()
         finally:
             disable_auto_approve(thread)
@@ -511,9 +512,9 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         thread = "local-terminal"
         command = 'test -z "$SLACK_BOT_TOKEN" && printf work > result.txt && git status --short'
 
-        async def invoke(args=command, cwd=project):
+        async def invoke(args=command, cwd=project, post=posted.put):
             answer, _ = await runner.run_prompt(
-                thread, str(workspace), f"terminal {cwd}|{args}", None, posted.put, platform=platform,
+                thread, str(workspace), f"terminal {cwd}|{args}", None, post, platform=platform,
             )
             return json.loads(answer)
 
@@ -532,8 +533,41 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         assert (project / "result.txt").read_text() == "work"
         assert not (workspace / "result.txt").exists()
 
+        long_command = "printf verified # " + "x" * 4600
+        preview_parts = []
+
+        async def review_long_command(text):
+            assert not (project / "long-result.txt").exists()
+            if text.startswith("Approval details"):
+                assert not try_resolve(thread, "yes")
+                preview_parts.append(text.split("\n```\n", 1)[1].removesuffix("\n```"))
+            else:
+                assert "Permission required" in text
+                assert "".join(preview_parts) == f"Working directory: {project}\n{review_command}"
+                assert try_resolve(thread, "yes")
+
+        review_command = "printf reviewed > long-result.txt # " + "x" * 4600
+        result = await invoke(review_command, post=review_long_command)
+        assert result.get("exit_code") == 0, result
+        assert len(preview_parts) == 3
+        assert (project / "long-result.txt").read_text() == "reviewed"
+
+        async def fail_to_post_preview(text):
+            assert text.startswith("Approval details")
+            assert not try_resolve(thread, "yes")
+            raise RuntimeError("Could not post preview")
+
+        result = await invoke("touch unreviewed.txt # " + "x" * 4600, post=fail_to_post_preview)
+        assert "declined" in result["error"]
+        assert not (project / "unreviewed.txt").exists()
+        assert not has_pending(thread)
+
         enable_auto_approve(thread)
         try:
+            result = await invoke(long_command)
+            assert result["exit_code"] == 0
+            assert result["output"] == "verified"
+            assert posted.empty()
             assert "blocked" in (await invoke("generated blocked command"))["error"]
             assert "blocked" in (await invoke("pwd", root))["error"]
             turn = asyncio.create_task(invoke("printf '%s' \"$$\" > shell.pid; sleep 20"))

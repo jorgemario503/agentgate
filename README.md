@@ -126,8 +126,10 @@ AgentGate to change it.
 
 Telegram's `/autoapprove on` and Slack's `@bot autoapprove on` skip the chat
 prompt for upcoming Codex actions in that conversation, including during an
-active turn. Path and blocked-pattern checks still apply. `autoapprove off`
-restores prompts. A restart starts the bot with prompts enabled.
+active turn. Path and blocked-pattern checks still apply. When a long command
+requires chat approval, AgentGate posts the working directory and full command
+in numbered parts before asking for a reply. `autoapprove off` restores prompts.
+A restart starts the bot with prompts enabled.
 
 When Codex needs clarification, its `ask_user` tool posts the question in the
 same chat and waits for an answer in either mode. In Slack, reply

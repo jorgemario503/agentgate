@@ -66,7 +66,7 @@ def _advance_queue(thread_id: str, item: dict) -> None:
 
 async def _await_reply(thread_id: str, description: str, post_fn, *, kind: str,
                         prompt: str, empty_result, timeout_message: str,
-                        session_store: "SessionStore"):
+                        session_store: "SessionStore", before_prompt=None):
     future: asyncio.Future = asyncio.get_running_loop().create_future()
     activated = asyncio.Event()
     item = {
@@ -75,6 +75,7 @@ async def _await_reply(thread_id: str, description: str, post_fn, *, kind: str,
         "created_at": None,
         "kind": kind,
         "activated": activated,
+        "accepting_reply": before_prompt is None,
     }
 
     queue = _pending.setdefault(thread_id, [])
@@ -95,6 +96,9 @@ async def _await_reply(thread_id: str, description: str, post_fn, *, kind: str,
         })
 
         try:
+            if before_prompt is not None:
+                await before_prompt()
+            item["accepting_reply"] = True
             await post_fn(prompt)
         except Exception as e:
             print(f"[approvals] FAILED to post {kind} prompt for {thread_id}: {e!r}")
@@ -129,8 +133,8 @@ async def _await_reply(thread_id: str, description: str, post_fn, *, kind: str,
 
 async def request(thread_id: str, description: str, post_fn,
                    reply_hint: str = "`yes` to allow or `no` to deny",
-                   session_store: "SessionStore | None" = None) -> bool:
-    """Post an approval question and block until the user answers or the timeout."""
+                   session_store: "SessionStore | None" = None, *, before_prompt=None) -> bool:
+    """Post optional review details before accepting replies to an approval question."""
     if session_store is None:
         raise RuntimeError("session_store is required")
     minutes = APPROVAL_TIMEOUT_SECONDS // 60
@@ -141,7 +145,7 @@ async def request(thread_id: str, description: str, post_fn,
     result = await _await_reply(
         thread_id, description, post_fn, kind="approval", prompt=prompt,
         empty_result=False, timeout_message="⏰ No reply — permission denied by timeout.",
-        session_store=session_store,
+        session_store=session_store, before_prompt=before_prompt,
     )
     return bool(result)
 
@@ -171,6 +175,8 @@ def try_resolve(thread_id: str, text: str) -> bool:
     if not queue:
         return False
     item = queue[0]
+    if not item["accepting_reply"]:
+        return False
 
     if item["kind"] == "answer":
         stripped = text.strip()
