@@ -46,6 +46,9 @@ The API below is supported. Other runner internals may change.
 | `agent_id` | Identity for AgentDB binding — one per agent |
 | `allowed_user_ids` / `admin_user_ids` | Unused by the orchestrator; empty |
 | `reply_hint` | Unused; auto-approval means no prompts |
+| `workflow_submission` | Optional `core.handoff.WorkflowSubmissionConfig` with host workflow, milestone, attempt, role, and an absolute attempt-specific registry directory |
+
+An explicit implementer submission config enables `milestone_submit` for that attempt. The tool accepts the base SHA, candidate SHA, and artifact references. The host supplies the remaining identity and owns the registry directory. `request_path` identifies the immutable request file the host can read. Retrying the same attempt returns the original request. Reviewer contexts suppress the submission tool. A runner client keeps the same submission context for its lifetime. Create a fresh runner or close the client before changing attempts.
 
 ### 2.3 `check_blocked`
 
