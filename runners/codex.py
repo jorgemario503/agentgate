@@ -17,6 +17,7 @@ from core.config import (
     CODEX_SANDBOX_MODE, CODEX_SHELL_READ_DIRS,
 )
 from core.prompts import build_codex_instructions
+from core.tools.sandbox import workspace_profile
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
 from runners.codex_permissions import TERMINAL_TIMEOUT_SECONDS, approval_bridge, require_managed_hook
 
@@ -58,24 +59,12 @@ def _native_sandbox(workspace: Path, scratch: Path, executable: str) -> list[str
     if sys.platform == "darwin" and mac_tools.is_dir():
         read_dirs.add(mac_tools)
     read_dirs.discard(workspace)
-    deny_env = '".env"="deny","**/.env"="deny",".env.*"="deny","**/.env.*"="deny"'
-    mounts = [
-        f'{json.dumps(str(directory), ensure_ascii=False)}={{"."="read",{deny_env}}}'
-        for directory in sorted(read_dirs)
-    ]
-    mounts.extend((
-        f'{json.dumps(str(workspace), ensure_ascii=False)}={{"."="write",{deny_env},'
-        '".agents"="read",".codex"="read",".git"="read"}',
-        f'{json.dumps(str(scratch), ensure_ascii=False)}="write"',
-    ))
     # On Linux Codex starts its sandbox by re-executing the native binary.
     binary = Path(executable).resolve()
     launcher_binaries = {binary}
     if binary.name == "codex.js":
         launcher_binaries.update(binary.parents[2].glob("codex-*/vendor/*/bin/codex"))
-    mounts.extend(f'{json.dumps(str(path), ensure_ascii=False)}="read"' for path in sorted(launcher_binaries))
-    policy = 'permissions.agentgate={filesystem={":minimal"="read",' + ",".join(mounts)
-    policy += '},network={enabled=false}}'
+    policy = workspace_profile(workspace, scratch, read_dirs, launcher_binaries)
     return [
         "-c", 'default_permissions="agentgate"', "-c", policy,
         "-c", "allow_login_shell=false",

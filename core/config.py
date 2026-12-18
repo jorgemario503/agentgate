@@ -66,7 +66,16 @@ ADDITIONAL_DIR_CHECKS = _validate_additional_dirs(
 #: snapshot and the orientation block cannot disagree about what is configured.
 ADDITIONAL_DIRS = [c.path for c in ADDITIONAL_DIR_CHECKS if c.usable]
 
-CODEX_SANDBOX_MODE = os.environ.get("CODEX_SANDBOX_MODE", "local").strip().lower() or "local"
+AGENTGATE_SANDBOX_MODE = os.environ.get("AGENTGATE_SANDBOX_MODE", "local").strip().lower() or "local"
+CODEX_SANDBOX_MODE = (
+    os.environ.get("CODEX_SANDBOX_MODE", "").strip().lower() or AGENTGATE_SANDBOX_MODE
+)
+
+
+def workspace_sandbox_enabled() -> bool:
+    if AGENTGATE_SANDBOX_MODE not in {"local", "workspace"}:
+        raise ValueError("AGENTGATE_SANDBOX_MODE must be local or workspace.")
+    return AGENTGATE_SANDBOX_MODE == "workspace"
 
 # Optional read-only runtime installations for Codex's command sandbox.
 CODEX_SHELL_READ_DIRS = [

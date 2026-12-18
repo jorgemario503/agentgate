@@ -568,8 +568,8 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
             assert result["exit_code"] == 0
             assert result["output"] == "verified"
             assert posted.empty()
-            assert "blocked" in (await invoke("generated blocked command"))["error"]
-            assert "blocked" in (await invoke("pwd", root))["error"]
+            assert "command policy" in (await invoke("generated blocked command"))["error"]
+            assert "outside the session workspace" in (await invoke("pwd", root))["error"]
             turn = asyncio.create_task(invoke("printf '%s' \"$$\" > shell.pid; sleep 20"))
             async with asyncio.timeout(10):
                 while not (project / "shell.pid").is_file() or not (project / "shell.pid").stat().st_size:

@@ -120,6 +120,21 @@ configured project directories and their active Git branches.
   Set `CODEX_SHELL_READ_DIRS` for external read-only toolchain directories.
   Install the managed hook below to approve native shell commands and patches.
 
+Set `AGENTGATE_SANDBOX_MODE=workspace` to apply the workspace policy to Codex,
+Claude, and Ollama/MLX. `CODEX_SANDBOX_MODE` overrides the shared setting for
+Codex. The default is `local`. Claude and Ollama/MLX workspace tools currently
+require macOS and a Codex CLI with `codex sandbox --permission-profile` support.
+They use that native launcher for shell and file tools. Claude uses AgentGate's
+MCP tools in this mode, with built-in tools and project settings disabled.
+Fireworks and DeepInfra keep their existing tool behavior.
+
+Workspace tools can write to the session workspace and private scratch, read
+`ADDITIONAL_DIRS` and optional toolchain paths in `CODEX_SHELL_READ_DIRS`, and
+cannot make network requests. Runtime and system files required by the sandbox
+launcher are readable. Model API calls and Ollama/MLX inference connections
+continue outside the tool sandbox. Register checkout paths in `ADDITIONAL_DIRS`
+to use them as shell working directories or read their files.
+
 AgentGate posts proposed actions in the originating chat and waits for
 `yes` or `no` when auto-approval is off. Set the mode in `.env` and restart
 AgentGate to change it.

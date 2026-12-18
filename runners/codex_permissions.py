@@ -147,13 +147,15 @@ async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformCon
                 elif local_terminal:
                     terminal = request["terminal"]
                     command = terminal["command"]
-                    cwd = await _authorize_shell(
+                    cwd, error = await _authorize_shell(
                         command, terminal["cwd"], roots, authorize, thread_id, platform,
                         description="Run a Codex terminal command on the AgentGate host?",
                     )
                     if cwd is not None:
                         result = await _while_connected(reader, _run_terminal(command, cwd))
                         reply = json.dumps(result).encode() + b"\n"
+                    else:
+                        reply = json.dumps({"error": error}).encode() + b"\n"
                 else:
                     if await _authorize_native(request["event"], workspace, roots, authorize, thread_id, platform):
                         reply = b"allow\n"
@@ -193,9 +195,10 @@ async def _authorize_native(event, workspace, roots, authorize, thread_id, platf
         return False
     match event["tool_name"]:
         case "Bash":
-            return await _authorize_shell(
+            cwd, _ = await _authorize_shell(
                 event["tool_input"]["command"], event["cwd"], roots, authorize, thread_id, platform,
-            ) is not None
+            )
+            return cwd is not None
         case "apply_patch":
             patch = _workspace_patch(event, workspace)
             return (
@@ -280,9 +283,9 @@ async def _while_connected(reader, operation):
 
 
 async def _authorize_shell(command, workdir, roots, authorize, thread_id, platform: PlatformConfig, *,
-                           description="Run a Codex shell command?") -> Path | None:
+                           description="Run a Codex shell command?") -> tuple[Path | None, str | None]:
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
-        return None
+        return None, "Terminal command was blocked because the command was invalid."
 
     def audit(decision, reason=None):
         payload = {
@@ -293,24 +296,33 @@ async def _authorize_shell(command, workdir, roots, authorize, thread_id, platfo
             payload["reason"] = reason
         platform.session_store.append_audit_log(thread_id, "tool_call", payload)
 
-    supplied = Path(workdir)
-    cwd = supplied.resolve()
-    if (
-        check_blocked(command, BLOCKED_PATTERNS)
-        or not supplied.is_absolute()
-        or not any(cwd.is_relative_to(root) for root in roots)
-        or not cwd.is_dir()
-    ):
-        audit("blocked")
-        return None
+    if check_blocked(command, BLOCKED_PATTERNS):
+        audit("blocked", "command_policy")
+        return None, "Terminal command was blocked by command policy."
+
+    try:
+        supplied = Path(workdir)
+        cwd = supplied.resolve(strict=True)
+    except (OSError, ValueError, TypeError, RuntimeError):
+        audit("blocked", "invalid_working_directory")
+        return None, "Terminal command was blocked because the working directory could not be resolved."
+    if not supplied.is_absolute() or not any(cwd.is_relative_to(root) for root in roots):
+        audit("blocked", "working_directory_outside_roots")
+        return None, "Terminal command was blocked because its working directory is outside the session workspace and ADDITIONAL_DIRS."
+    if not cwd.is_dir():
+        audit("blocked", "invalid_working_directory")
+        return None, "Terminal command was blocked because the working directory is not a directory."
 
     action = f"Working directory: {cwd}\n{command}"
     allowed = await authorize(description, action)
     if allowed is None:
         audit("deny", "client_disconnected")
-        return None
-    if not allowed or supplied.resolve() != cwd or not cwd.is_dir():
+        return None, "The terminal client disconnected while waiting for approval."
+    if not allowed:
         audit("deny")
-        return None
+        return None, "Terminal approval was declined or expired."
+    if supplied.resolve() != cwd or not cwd.is_dir():
+        audit("deny", "working_directory_changed")
+        return None, "The working directory changed during approval."
     audit("allow")
-    return cwd
+    return cwd, None
