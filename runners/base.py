@@ -150,7 +150,9 @@ def _describe_tool_call(tool_name: str, input_data: dict) -> str:
     """Human-readable description of what the agent wants to do."""
     if tool_name == "Bash":
         cmd = input_data.get("command", "")
-        return f"Run command:\n```{cmd[:800]}```"
+        cwd = input_data.get("cwd")
+        location = f"Working directory: {cwd}\n" if cwd else ""
+        return f"{location}Run command:\n```{cmd[:800]}```"
     if tool_name == "AskUserQuestion":
         return _describe_ask_user_question(input_data)
     import json

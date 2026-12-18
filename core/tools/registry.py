@@ -10,19 +10,21 @@ Per-provider differences are parameters, not module globals:
 - ``bash_timeout``    shell-command timeout in seconds (provider setting)
 - ``pipeline``        optional ToolResultPipeline -> adds ``tool_result_read``
 
-The Claude runner does NOT use this module: it relies on the SDK's built-in
-tools plus its own MCP directory-tools server.
+Claude uses the shared file and shell tools through MCP in workspace mode.
 """
 from __future__ import annotations
 
+import json
 import re
 import subprocess
-from dataclasses import dataclass
+import sys
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from core.tools.sandbox import WorkspaceSandbox
     from core.handoff import WorkflowSubmissionConfig
 
 
@@ -292,6 +294,63 @@ def _make_remember_directory(store) -> Callable[[dict], str]:
     return handler
 
 
+_WORKSPACE_TOOLS = {"Bash", "Read", "Write", "Edit", "Glob", "Grep"}
+
+
+def _file_worker() -> None:
+    name, args, output_cap = json.load(sys.stdin)
+    cwd = str(Path.cwd())
+    factories = {
+        "Read": lambda: _make_read(cwd, output_cap),
+        "Write": lambda: _make_write(cwd),
+        "Edit": lambda: _make_edit(cwd),
+        "Glob": lambda: _make_glob(cwd),
+        "Grep": lambda: _make_grep(cwd),
+    }
+    print(json.dumps(asdict(factories[name]().execute(args))))
+
+
+def _sandboxed_tools(tools: dict[str, Tool], sandbox: WorkspaceSandbox,
+                     output_cap: int, timeout: int) -> None:
+    # The isolated interpreter receives trusted tool code without mounting the
+    # AgentGate checkout or importing from the model's working directory.
+    worker = Path(__file__).read_text() + "\n_file_worker()\n"
+
+    def wrap(name: str, tool: Tool) -> Tool:
+        if name == "Bash":
+            tool.schema["function"]["description"] = "Run a sandboxed shell command. Defaults to the session workspace."
+            tool.schema["function"]["parameters"]["properties"]["cwd"] = {"type": "string"}
+
+        def execute(args: dict) -> ToolResult:
+            try:
+                if name == "Bash":
+                    cwd = sandbox.working_directory(args.get("cwd"))
+                    code, stdout, stderr = sandbox.run(["/bin/bash", "-c", args["command"]], cwd, timeout)
+                    text = (stdout + (b"\n[stderr]\n" + stderr if stderr else b"")).decode(errors="replace")
+                    if code:
+                        text += f"\n[exit {code}]"
+                    status = "failed" if code else "ok"
+                    return ToolResult(text[:output_cap] or "(no output)", status=status,
+                                      outcome={"status": status, "exit_code": code})
+                code, stdout, stderr = sandbox.run(
+                    [str(Path(sys.executable).resolve()), "-I", "-S", "-B", "-c", worker],
+                    sandbox.workspace, timeout, json.dumps([name, args, output_cap]).encode(), python=True,
+                )
+                if code:
+                    return ToolResult("ERROR: sandboxed file tool failed: " + stderr.decode(errors="replace")[:output_cap],
+                                      status="failed", failure_kind="sandbox_execution")
+                return ToolResult(**json.loads(stdout))
+            except subprocess.TimeoutExpired:
+                return ToolResult(f"ERROR: tool timed out after {timeout}s", status="failed", failure_kind="timeout")
+            except (ValueError, RuntimeError, OSError) as exc:
+                return ToolResult(f"ERROR: {exc}", status="failed", failure_kind="sandbox_execution")
+
+        return Tool(tool.schema, lambda args: execute(args).text, execute)
+
+    for name in sorted(_WORKSPACE_TOOLS):
+        tools[name] = wrap(name, tools[name])
+
+
 def build_tools(
     workspace_path: str,
     store,
@@ -307,6 +366,7 @@ def build_tools(
     workflow_id: str = "WF-001",
     requested_by: str = "agent",
     workflow_submission: WorkflowSubmissionConfig | None = None,
+    sandbox: WorkspaceSandbox | None = None,
 ) -> dict[str, Tool]:
     """Build the shared 8-tool registry (plus conditionals).
 
@@ -366,6 +426,8 @@ def build_tools(
             ["name", "path"], _make_remember_directory(store),
         ),
     }
+    if sandbox is not None:
+        _sandboxed_tools(tools, sandbox, output_cap, bash_timeout)
     if pipeline is not None:
         from core.context.tool_pipeline import tool_result_read_handler
         tools["tool_result_read"] = t(

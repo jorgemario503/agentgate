@@ -53,6 +53,7 @@ from core.reasoning import (
     resolve as resolve_reasoning,
 )
 from core.tools.registry import Tool, ToolResult, build_tools
+from core.tools.sandbox import WorkspaceSandbox
 from core.tools.arguments import (
     ExecutionLog,
     ExecutionRecord,
@@ -935,11 +936,17 @@ def _make_permission_callback(
     thread_id: str, post_fn, platform: PlatformConfig, runner_name: str,
     interrupt_requested: set[str],
     policy=None,
+    sandbox: WorkspaceSandbox | None = None,
 ):
     store = platform.session_store
 
     async def callback(tool_name: str, input_data: dict):
         try:
+            if sandbox is not None and tool_name == "Bash":
+                try:
+                    sandbox.working_directory(input_data.get("cwd"))
+                except ValueError as exc:
+                    return PermissionResultDeny(message=str(exc))
             target = (
                 input_data.get("command", "") if tool_name == "Bash"
                 else json.dumps(input_data, default=str)
@@ -1273,6 +1280,7 @@ class LocalRunner:
                 store.base, session_id=thread_id, workspace_id=workspace_path,
                 artifact_dir=artifact_dir,
             )
+        sandbox = WorkspaceSandbox(workspace_path) if _cfg.workspace_sandbox_enabled() else None
         client = LocalAgentClient(
             capture_store=self._capture,
             name=self.name,
@@ -1295,11 +1303,12 @@ class LocalRunner:
                 source_role="implementer",
                 requested_by=f"agent:{platform.agent_id if submission is not None else self.name}",
                 workflow_submission=submission,
+                sandbox=sandbox,
             ),
             system_prompt=system_prompt,
             can_use_tool=_make_permission_callback(
                 thread_id, post_fn, platform, self.name, self._interrupt_requested,
-                policy=self._tool_policy,
+                policy=self._tool_policy, sandbox=sandbox,
             ),
             session_id=thread_id,
             session_store=history_store,
