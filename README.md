@@ -109,16 +109,37 @@ Ask Codex to run commands in a normal chat message, for example
 `@bot run git status in my-repo`. Codex uses `lookup_directory` to find
 configured project directories and their active Git branches.
 
-- `CODEX_SANDBOX_MODE=local` (default) runs approved terminal commands on the
+- An unset or empty `SANDBOX_MODE` uses Codex’s native tools and default
+  permissions, with AgentGate chat approvals through the managed hook below.
+- `SANDBOX_MODE=local` runs approved terminal commands on the
   AgentGate host as the bot's OS user. The initial working directory can
   be the session workspace or a directory in `ADDITIONAL_DIRS`. Commands use
   the OS user's filesystem and network permissions, including access to local
   checkouts and Git credentials. AgentGate handles approval directly in this
   mode without the managed Codex hook.
-- `CODEX_SANDBOX_MODE=workspace` uses a network-disabled native sandbox.
+- `SANDBOX_MODE=workspace` uses a network-disabled native sandbox.
   Codex can write in the session workspace and inspect `ADDITIONAL_DIRS`.
   Set `CODEX_SHELL_READ_DIRS` for external read-only toolchain directories.
   Install the managed hook below to approve native shell commands and patches.
+
+Set `SANDBOX_MODE=workspace` in `.env` or pass `--sandbox-mode workspace` to
+`run.py` to enable workspace sandboxing for Codex, Claude, and Ollama/MLX. The
+flag takes precedence over `.env`. Pass `--sandbox-mode=` to clear the selection
+for that launch. `local` selects Codex's local terminal mode and is treated as
+unset by other runners. An empty setting leaves every runner on its default.
+
+Claude and Ollama/MLX workspace tools currently require macOS and a Codex CLI
+with `codex sandbox --permission-profile` support.
+They use that native launcher for shell and file tools. Claude uses AgentGate's
+MCP tools in this mode, with built-in tools and project settings disabled.
+Fireworks and DeepInfra keep their existing tool behavior.
+
+Workspace tools can write to the session workspace and private scratch, read
+`ADDITIONAL_DIRS` and optional toolchain paths in `CODEX_SHELL_READ_DIRS`, and
+cannot make network requests. Runtime and system files required by the sandbox
+launcher are readable. Model API calls and Ollama/MLX inference connections
+continue outside the tool sandbox. Register checkout paths in `ADDITIONAL_DIRS`
+to use them as shell working directories or read their files.
 
 AgentGate posts proposed actions in the originating chat and waits for
 `yes` or `no` when auto-approval is off. Set the mode in `.env` and restart
@@ -132,7 +153,7 @@ in numbered parts before asking for a reply. `autoapprove off` restores prompts.
 A restart starts the bot with prompts enabled.
 
 When Codex needs clarification, its `ask_user` tool posts the question in the
-same chat and waits for an answer in either mode. In Slack, reply
+same chat and waits for an answer. In Slack, reply
 `@bot <your answer>` in the same thread. Telegram accepts a plain reply in
 the same chat. Questions still wait for a human while shell auto-approval is
 enabled.
@@ -141,10 +162,11 @@ Standalone Codex uses its own `/permissions` menu. Its **Approve for me**
 option uses Codex automatic review when allowed by the host's Codex policy.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
-#### Managed hook for workspace mode
+#### Managed hook for Codex native tools
 
-Set `CODEX_SANDBOX_MODE=workspace` to opt in to this setup. The default local
-mode handles chat approvals through AgentGate without a managed hook.
+Codex uses the managed hook when `SANDBOX_MODE` is unset, empty, or
+`workspace`. With `SANDBOX_MODE=local`, AgentGate handles chat approvals
+through its terminal bridge.
 
 Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
 from the same AgentGate checkout you run. For the configuration below:

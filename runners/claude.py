@@ -37,8 +37,11 @@ from core.config import (
     ADDITIONAL_DIRS,
     BLOCKED_PATTERNS,
     SDK_ALLOWED_TOOLS,
+    sandbox_mode_for,
 )
 from core.prompts import build_hard_rules
+from core.tools.registry import build_tools
+from core.tools.sandbox import WorkspaceSandbox
 from runners.base import (
     PlatformConfig, TaskInterrupted, check_blocked,
     _describe_ask_user_question, _resolve_ask_user_answer, _describe_tool_call,
@@ -86,6 +89,8 @@ async def _haiku_summarize(prompt: str) -> str:
         options = ClaudeAgentOptions(
             model=_SUMMARY_MODEL,
             allowed_tools=[],
+            **({"tools": [], "setting_sources": [], "strict_mcp_config": True}
+               if sandbox_mode_for("claude") == "workspace" else {}),
             permission_mode="auto",
             max_turns=1,
         )
@@ -146,6 +151,35 @@ def _make_directory_tools_server(store):
         name="directory_tools",
         tools=[lookup_directory, remember_directory],
     )
+
+
+
+def _make_workspace_tools_server(workspace_path, store, authorize):
+    sandbox = WorkspaceSandbox(workspace_path)
+    registry = build_tools(workspace_path, store, output_cap=24_000, bash_timeout=120, sandbox=sandbox)
+
+    def bind(name):
+        entry = registry[name]
+        schema = entry.schema["function"]
+
+        @tool(name, schema["description"], schema["parameters"])
+        async def invoke(args):
+            if name == "Bash":
+                try:
+                    sandbox.working_directory(args.get("cwd"))
+                except ValueError as exc:
+                    return {"content": [{"type": "text", "text": str(exc)}], "is_error": True}
+            decision = await authorize(name, args, None)
+            if isinstance(decision, PermissionResultDeny):
+                return {"content": [{"type": "text", "text": decision.message}], "is_error": True}
+            result = await asyncio.to_thread(entry.execute, args)
+            return {"content": [{"type": "text", "text": result.text}], "is_error": result.status != "ok"}
+
+        return invoke
+
+    names = ("Bash", "Read", "Write", "Edit", "Glob", "Grep")
+    return (create_sdk_mcp_server(name="workspace", tools=[bind(name) for name in names]),
+            [f"mcp__workspace__{name}" for name in names])
 
 
 
@@ -377,19 +411,37 @@ class ClaudeRunner:
                       f"(likely from another backend) — starting a fresh session.")
                 resume = None
 
+        authorize = self._make_permission_callback(thread_id, post_fn, platform)
+        servers = {"directory_tools": _make_directory_tools_server(platform.session_store)}
+        allowed_tools = SDK_ALLOWED_TOOLS + DIRECTORY_TOOL_NAMES
+        tool_options = {"setting_sources": ["project"], "add_dirs": ADDITIONAL_DIRS}
+        sandbox_enabled = sandbox_mode_for("claude") == "workspace"
+        if sandbox_enabled:
+            server, workspace_tools = _make_workspace_tools_server(workspace_path, platform.session_store, authorize)
+            servers["workspace"] = server
+            allowed_tools = DIRECTORY_TOOL_NAMES + workspace_tools
+            tool_options = {"tools": [], "setting_sources": [], "strict_mcp_config": True}
+
+            async def sandbox_permissions(name, args, context):
+                if name in workspace_tools:
+                    # The MCP handler always asks AgentGate before execution.
+                    return PermissionResultAllow()
+                if name in DIRECTORY_TOOL_NAMES:
+                    return await authorize(name, args, context)
+                return PermissionResultDeny(message="This tool is unavailable in workspace sandbox mode.")
+
         options = ClaudeAgentOptions(
             cwd=workspace_path,
-            allowed_tools=SDK_ALLOWED_TOOLS + DIRECTORY_TOOL_NAMES,
-            mcp_servers={"directory_tools": _make_directory_tools_server(platform.session_store)},
+            allowed_tools=allowed_tools,
+            mcp_servers=servers,
             permission_mode="default",
-            can_use_tool=self._make_permission_callback(thread_id, post_fn, platform),
+            can_use_tool=sandbox_permissions if sandbox_enabled else authorize,
             system_prompt={
                 "type": "preset",
                 "preset": "claude_code",
                 "append": build_hard_rules(),
             },
-            setting_sources=["project"],
-            add_dirs=ADDITIONAL_DIRS,
+            **tool_options,
             resume=resume,
             **_claude_reasoning_options(thread_id),
         )

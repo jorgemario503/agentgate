@@ -91,6 +91,19 @@ def parse_argv(argv: list[str]) -> tuple[list[BotSpec], bool, dict[str, str]]:
             list_bots = True
             i += 1
             continue
+        if tok == "--sandbox-mode" or tok.startswith("--sandbox-mode="):
+            _, separator, raw = tok.partition("=")
+            if not separator:
+                i += 1
+                if i >= len(argv) or argv[i].startswith("--"):
+                    raise SystemExit("--sandbox-mode expects workspace, local, or an empty value.")
+                raw = argv[i]
+            try:
+                overrides["SANDBOX_MODE"] = core.config.normalize_sandbox_mode(raw) or ""
+            except ValueError as exc:
+                raise SystemExit(str(exc)) from None
+            i += 1
+            continue
         if tok == "--set" or tok.startswith("--set="):
             if tok == "--set":
                 if i + 1 >= len(argv):
@@ -303,7 +316,7 @@ def main() -> int:
     if not specs:
         print(
             "usage: run.py [--slack [runner [model]]] [--telegram [runner [bot_id [model]]]]\n"
-            "              [--whatsapp [runner [model]]] | --list-bots\n"
+            "              [--whatsapp [runner [model]]] [--sandbox-mode workspace|local] | --list-bots\n"
             "       runner: claude (default) | codex | deepinfra | fireworks | ollama | mlx\n"
             "\n"
             "examples:\n"

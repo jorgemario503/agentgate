@@ -23,7 +23,7 @@ SESSION_ID = "0199a213-81c0-7800-8aa1-bbab2a035a53"
 
 @pytest.fixture
 def fake_codex(tmp_path, monkeypatch):
-    monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", "workspace")
+    monkeypatch.setenv("SANDBOX_MODE", "workspace")
     monkeypatch.setattr("runners.codex.require_managed_hook", lambda: None)
     codex = tmp_path / "codex"
     codex.write_text(f"#!{sys.executable}\n" + """
@@ -384,7 +384,13 @@ def test_codex_cancel_reaps_the_child(fake_codex):
 
 
 @pytest.mark.parametrize("response", ["yes", "no"])
-def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
+@pytest.mark.parametrize("mode", [None, "", "workspace"])
+def test_native_codex_patch_waits_for_chat_approval(fake_codex, response, mode, monkeypatch):
+    if mode is None:
+        monkeypatch.delenv("SANDBOX_MODE", raising=False)
+    else:
+        monkeypatch.setenv("SANDBOX_MODE", mode)
+
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent
@@ -401,7 +407,11 @@ def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
         await asyncio.wait_for(posted.wait(), timeout=5)
         argv = json.loads(fake_codex.read_text())["argv"]
         assert 'approval_policy="never"' in argv
-        assert 'default_permissions="agentgate"' in argv
+        assert ('default_permissions="agentgate"' in argv) == (mode == "workspace")
+        assert 'default_permissions="agentgate_no_native_tools"' not in argv
+        assert not any(arg.startswith("mcp_servers.agentgate_directories.tools.run_terminal.") for arg in argv)
+        mcp_args = next(arg for arg in argv if arg.startswith("mcp_servers.agentgate_directories.args="))
+        assert "--local-terminal" not in json.loads(mcp_args.split("=", 1)[1])
         assert 'features.code_mode.direct_only_tool_namespaces=["functions"]' in argv
         assert "shell_tool" not in argv
         assert 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]' in argv
@@ -499,7 +509,7 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         project.mkdir()
         subprocess.run(["git", "init", "-q", str(project)], check=True)
         monkeypatch.setattr("runners.codex.ADDITIONAL_DIRS", [str(project)])
-        monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", "local")
+        monkeypatch.setenv("SANDBOX_MODE", "local")
         monkeypatch.setenv("SLACK_BOT_TOKEN", "must-not-be-inherited")
 
         def reject_managed_hook():
@@ -568,8 +578,8 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
             assert result["exit_code"] == 0
             assert result["output"] == "verified"
             assert posted.empty()
-            assert "blocked" in (await invoke("generated blocked command"))["error"]
-            assert "blocked" in (await invoke("pwd", root))["error"]
+            assert "command policy" in (await invoke("generated blocked command"))["error"]
+            assert "outside the session workspace" in (await invoke("pwd", root))["error"]
             turn = asyncio.create_task(invoke("printf '%s' \"$$\" > shell.pid; sleep 20"))
             async with asyncio.timeout(10):
                 while not (project / "shell.pid").is_file() or not (project / "shell.pid").stat().st_size:
@@ -589,7 +599,7 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
 @pytest.mark.parametrize("mode", ["local", "workspace"])
 def test_codex_mcp_question_waits_for_this_threads_answer(fake_codex, monkeypatch, mode):
     async def scenario():
-        monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", mode)
+        monkeypatch.setenv("SANDBOX_MODE", mode)
         runner = await select_runner("codex")
         workspace = fake_codex.parent.resolve()
         platform = PlatformConfig(SessionStore(workspace / "sessions"))
@@ -630,7 +640,10 @@ def test_codex_hook_denies_without_bridge(monkeypatch):
     assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-def test_codex_rejects_missing_managed_hook(fake_codex, monkeypatch):
+@pytest.mark.parametrize("mode", ["", "workspace"])
+def test_codex_rejects_missing_managed_hook(fake_codex, monkeypatch, mode):
+    monkeypatch.setenv("SANDBOX_MODE", mode)
+
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent.resolve()

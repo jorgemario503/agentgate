@@ -66,7 +66,22 @@ ADDITIONAL_DIR_CHECKS = _validate_additional_dirs(
 #: snapshot and the orientation block cannot disagree about what is configured.
 ADDITIONAL_DIRS = [c.path for c in ADDITIONAL_DIR_CHECKS if c.usable]
 
-CODEX_SANDBOX_MODE = os.environ.get("CODEX_SANDBOX_MODE", "local").strip().lower() or "local"
+def normalize_sandbox_mode(raw: str) -> str | None:
+    mode = raw.strip().lower()
+    if mode not in {"", "local", "workspace"}:
+        raise ValueError("SANDBOX_MODE must be workspace, local, or empty.")
+    return mode or None
+
+
+def sandbox_mode_for(runner: str) -> str | None:
+    from core.providers import cli_overrides_from_env
+
+    raw = cli_overrides_from_env().get("SANDBOX_MODE", os.environ.get("SANDBOX_MODE"))
+    mode = normalize_sandbox_mode(raw or "")
+    if runner == "codex" or (mode == "workspace" and runner in {"claude", "ollama", "mlx", "local"}):
+        return mode
+    return None
+
 
 # Optional read-only runtime installations for Codex's command sandbox.
 CODEX_SHELL_READ_DIRS = [

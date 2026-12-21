@@ -225,3 +225,41 @@ def test_botspec_script_argv_slack_default_runner_omits_flag():
     from run import BotSpec
     argv = BotSpec(channel="slack", runner="claude").script_argv()
     assert argv == ["-m", "bots.slack"]
+
+
+def test_sandbox_mode_flag_reaches_child_and_overrides_environment(monkeypatch):
+    import os
+    import subprocess
+    import sys
+
+    import run
+
+    monkeypatch.setenv("SANDBOX_MODE", "workspace")
+    monkeypatch.setattr(sys, "argv", ["run.py", "--slack", "codex", "--sandbox-mode="])
+
+    async def run_child(bots, env_extra):
+        child = subprocess.run(
+            [sys.executable, "-c", "from core.config import sandbox_mode_for; "
+             "assert sandbox_mode_for('codex') is None"],
+            env={**os.environ, **env_extra}, capture_output=True, text=True,
+        )
+        assert child.returncode == 0, child.stderr
+        return 0
+
+    monkeypatch.setattr(run, "run_all", run_child)
+    assert run.main() == 0
+
+
+@pytest.mark.parametrize("mode", ["workspace", "local"])
+def test_sandbox_mode_flag_accepts_supported_modes(mode):
+    from run import parse_argv
+
+    _, _, overrides = parse_argv(["--sandbox-mode", mode, "--slack", "codex"])
+    assert overrides == {"SANDBOX_MODE": mode}
+
+
+def test_sandbox_mode_flag_rejects_unknown_mode():
+    from run import parse_argv
+
+    with pytest.raises(SystemExit, match="workspace, local, or empty"):
+        parse_argv(["--slack", "codex", "--sandbox-mode=unknown"])
