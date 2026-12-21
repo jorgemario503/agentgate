@@ -77,9 +77,10 @@ def sandbox_mode_for(runner: str) -> str | None:
     from core.providers import cli_overrides_from_env
 
     raw = cli_overrides_from_env().get("SANDBOX_MODE", os.environ.get("SANDBOX_MODE"))
-    legacy_workspace = os.environ.get("CODEX_SANDBOX_MODE", "").strip().lower() == "workspace"
-    if raw is None and runner == "codex" and legacy_workspace:
-        raise ValueError("Replace CODEX_SANDBOX_MODE=workspace with SANDBOX_MODE=workspace.")
+    if raw is None and runner == "codex":
+        # Preserve existing Codex isolation until an operator sets or clears the new option.
+        if os.environ.get("CODEX_SANDBOX_MODE", "").strip().lower() == "workspace":
+            return "workspace"
     mode = normalize_sandbox_mode(raw or "")
     if runner == "codex" or (mode == "workspace" and runner in {"claude", "ollama", "mlx", "local"}):
         return mode

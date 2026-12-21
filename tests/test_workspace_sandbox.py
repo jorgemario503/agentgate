@@ -177,13 +177,21 @@ def test_sandbox_mode_selection(raw, expected, monkeypatch):
     assert [sandbox_mode_for(runner) for runner in runners] == expected
 
 
-def test_legacy_codex_workspace_requires_explicit_migration(monkeypatch):
+def test_legacy_codex_workspace_migrates_without_changing_other_runners(monkeypatch):
     from core.config import sandbox_mode_for
 
     monkeypatch.delenv("SANDBOX_MODE", raising=False)
     monkeypatch.delenv("AGENTGATE_SET", raising=False)
     monkeypatch.setenv("CODEX_SANDBOX_MODE", "workspace")
-    with pytest.raises(ValueError, match="Replace CODEX_SANDBOX_MODE=workspace"):
-        sandbox_mode_for("codex")
+    assert sandbox_mode_for("codex") == "workspace"
+    assert sandbox_mode_for("claude") is None
+    assert sandbox_mode_for("ollama") is None
+
+    monkeypatch.setenv("SANDBOX_MODE", "local")
+    assert sandbox_mode_for("codex") == "local"
     monkeypatch.setenv("SANDBOX_MODE", "")
+    assert sandbox_mode_for("codex") is None
+
+    monkeypatch.delenv("SANDBOX_MODE")
+    monkeypatch.setenv("AGENTGATE_SET", "SANDBOX_MODE=")
     assert sandbox_mode_for("codex") is None
