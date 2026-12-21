@@ -384,7 +384,13 @@ def test_codex_cancel_reaps_the_child(fake_codex):
 
 
 @pytest.mark.parametrize("response", ["yes", "no"])
-def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
+@pytest.mark.parametrize("mode", [None, "", "workspace"])
+def test_native_codex_patch_waits_for_chat_approval(fake_codex, response, mode, monkeypatch):
+    if mode is None:
+        monkeypatch.delenv("SANDBOX_MODE", raising=False)
+    else:
+        monkeypatch.setenv("SANDBOX_MODE", mode)
+
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent
@@ -401,7 +407,11 @@ def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
         await asyncio.wait_for(posted.wait(), timeout=5)
         argv = json.loads(fake_codex.read_text())["argv"]
         assert 'approval_policy="never"' in argv
-        assert 'default_permissions="agentgate"' in argv
+        assert ('default_permissions="agentgate"' in argv) == (mode == "workspace")
+        assert 'default_permissions="agentgate_no_native_tools"' not in argv
+        assert not any(arg.startswith("mcp_servers.agentgate_directories.tools.run_terminal.") for arg in argv)
+        mcp_args = next(arg for arg in argv if arg.startswith("mcp_servers.agentgate_directories.args="))
+        assert "--local-terminal" not in json.loads(mcp_args.split("=", 1)[1])
         assert 'features.code_mode.direct_only_tool_namespaces=["functions"]' in argv
         assert "shell_tool" not in argv
         assert 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]' in argv
@@ -630,7 +640,10 @@ def test_codex_hook_denies_without_bridge(monkeypatch):
     assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-def test_codex_rejects_missing_managed_hook(fake_codex, monkeypatch):
+@pytest.mark.parametrize("mode", ["", "workspace"])
+def test_codex_rejects_missing_managed_hook(fake_codex, monkeypatch, mode):
+    monkeypatch.setenv("SANDBOX_MODE", mode)
+
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent.resolve()

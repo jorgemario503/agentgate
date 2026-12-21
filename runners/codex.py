@@ -65,15 +65,7 @@ def _native_sandbox(workspace: Path, scratch: Path, executable: str) -> list[str
     if binary.name == "codex.js":
         launcher_binaries.update(binary.parents[2].glob("codex-*/vendor/*/bin/codex"))
     policy = workspace_profile(workspace, scratch, read_dirs, launcher_binaries)
-    return [
-        "-c", 'default_permissions="agentgate"', "-c", policy,
-        "-c", "allow_login_shell=false",
-        "-c", "shell_environment_policy.filters={PATH=\"include\",LANG=\"include\",LC_ALL=\"include\","
-        "LC_CTYPE=\"include\",TZ=\"include\",TMPDIR=\"include\"}",
-        "-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(scratch), ensure_ascii=False),
-        # Keep native tool calls attached to the turn while chat approval is pending.
-        "-c", 'features.code_mode.direct_only_tool_namespaces=["functions"]',
-    ]
+    return ["-c", 'default_permissions="agentgate"', "-c", policy]
 
 
 @dataclass
@@ -86,14 +78,13 @@ class CodexRunner:
     name = "codex"
 
     def __init__(self, model: str | None = None):
-        mode = sandbox_mode_for(self.name)
+        self._sandbox_mode = sandbox_mode_for(self.name)
         executable = shutil.which("codex")
         if executable is None:
             raise RuntimeError("Codex CLI is required. Install codex and put it on PATH.")
         # Codex re-executes its own launcher inside the filesystem sandbox.
         # Launch it by the same path that the sandbox permits.
         self._executable = str(Path(executable).resolve())
-        self._local_terminal = mode != "workspace"
         self._model = model
         self._active: dict[str, _Turn] = {}
         self._sessions: dict[str, str] = {}
@@ -135,14 +126,15 @@ class CodexRunner:
         platform: PlatformConfig | None = None, scratch: Path | None = None,
         local_terminal: bool = False,
     ) -> list[str]:
-        sandbox = (
-            _native_sandbox(workspace, scratch, self._executable)
-            if scratch is not None else [
-                # Managed requirements can force native shell tools on.
+        sandbox = []
+        if scratch is None:
+            # Managed requirements can force native shell tools on.
+            sandbox = [
                 "-c", 'default_permissions="agentgate_no_native_tools"',
                 "-c", 'permissions.agentgate_no_native_tools={filesystem={"/"="deny"},network={enabled=false}}',
             ]
-        )
+        elif self._sandbox_mode == "workspace":
+            sandbox = _native_sandbox(workspace, scratch, self._executable)
         argv = [
             self._executable, "exec", *sandbox, "--ignore-user-config", "--ignore-rules", "--cd", str(workspace),
             "-c", 'approval_policy="never"',
@@ -162,6 +154,15 @@ class CodexRunner:
                 "-c", 'shell_environment_policy.inherit="none"',
                 # Parent repository files are outside the native-tool profile.
                 "-c", "project_doc_max_bytes=0",
+            ))
+        else:
+            argv.extend((
+                "-c", "allow_login_shell=false",
+                "-c", 'shell_environment_policy.filters={PATH="include",LANG="include",LC_ALL="include",'
+                'LC_CTYPE="include",TZ="include",TMPDIR="include"}',
+                "-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(scratch), ensure_ascii=False),
+                # Keep native tool calls attached to the turn while chat approval is pending.
+                "-c", 'features.code_mode.direct_only_tool_namespaces=["functions"]',
             ))
         if reasoning_effort is not None:
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)))
@@ -216,7 +217,7 @@ class CodexRunner:
                 *self._argv(
                     resume_id, workspace, reasoning_effort=reasoning_effort,
                     platform=platform, scratch=scratch,
-                    local_terminal=approval_env is not None and self._local_terminal,
+                    local_terminal=approval_env is not None and self._sandbox_mode == "local",
                 ), cwd=workspace, env={**os.environ, **approval_env} if approval_env else None,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -273,14 +274,15 @@ class CodexRunner:
         turn = self._active[thread_id] = _Turn()
         try:
             workspace = Path(workspace_path).resolve()
+            local_terminal = self._sandbox_mode == "local"
             bridge = nullcontext((None, None))
             if platform is not None and post_fn is not None:
-                if not self._local_terminal:
+                if not local_terminal:
                     require_managed_hook()
                 bridge = approval_bridge(
                     thread_id, workspace, platform, post_fn,
                     additional_dirs=tuple(ADDITIONAL_DIRS),
-                    local_terminal=self._local_terminal,
+                    local_terminal=local_terminal,
                 )
             try:
                 async with bridge as (approval_env, scratch):
@@ -288,7 +290,7 @@ class CodexRunner:
                         turn, workspace, prompt, resume_id,
                         reasoning_effort="none" if effort == "off" else effort,
                         approval_env=approval_env, platform=platform,
-                        scratch=None if self._local_terminal else scratch,
+                        scratch=None if local_terminal else scratch,
                     )
             except OSError:
                 raise RuntimeError("Could not open the Codex approval socket.") from None
