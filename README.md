@@ -125,10 +125,6 @@ Set `SANDBOX_MODE=workspace` in `.env` or pass `--sandbox-mode workspace` to
 flag takes precedence over `.env`. Pass `--sandbox-mode=` to clear the selection
 for that launch. `local` selects Codex's local terminal mode and is treated as
 unset by other runners. An empty setting leaves every runner on its default.
-Existing `CODEX_SANDBOX_MODE=workspace` configurations keep Codex sandboxed
-during an upgrade when the new variable and flag are both absent. Setting
-`SANDBOX_MODE=workspace` opts in all supported runners. An explicitly empty
-`SANDBOX_MODE` or `--sandbox-mode=` clears the legacy selection as well.
 
 Claude and Ollama/MLX workspace tools currently require macOS and a Codex CLI
 with `codex sandbox --permission-profile` support.

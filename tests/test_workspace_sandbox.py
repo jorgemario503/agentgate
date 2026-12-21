@@ -168,7 +168,6 @@ def test_sandbox_mode_selection(raw, expected, monkeypatch):
     from core.config import sandbox_mode_for
 
     monkeypatch.delenv("AGENTGATE_SET", raising=False)
-    monkeypatch.delenv("CODEX_SANDBOX_MODE", raising=False)
     if raw is None:
         monkeypatch.delenv("SANDBOX_MODE", raising=False)
     else:
@@ -177,21 +176,13 @@ def test_sandbox_mode_selection(raw, expected, monkeypatch):
     assert [sandbox_mode_for(runner) for runner in runners] == expected
 
 
-def test_legacy_codex_workspace_migrates_without_changing_other_runners(monkeypatch):
+@pytest.mark.parametrize("legacy_key", ["CODEX_SANDBOX_MODE", "AGENTGATE_SANDBOX_MODE"])
+def test_legacy_sandbox_mode_is_ignored(legacy_key, monkeypatch):
     from core.config import sandbox_mode_for
 
     monkeypatch.delenv("SANDBOX_MODE", raising=False)
     monkeypatch.delenv("AGENTGATE_SET", raising=False)
-    monkeypatch.setenv("CODEX_SANDBOX_MODE", "workspace")
-    assert sandbox_mode_for("codex") == "workspace"
+    monkeypatch.setenv(legacy_key, "workspace")
+    assert sandbox_mode_for("codex") is None
     assert sandbox_mode_for("claude") is None
     assert sandbox_mode_for("ollama") is None
-
-    monkeypatch.setenv("SANDBOX_MODE", "local")
-    assert sandbox_mode_for("codex") == "local"
-    monkeypatch.setenv("SANDBOX_MODE", "")
-    assert sandbox_mode_for("codex") is None
-
-    monkeypatch.delenv("SANDBOX_MODE")
-    monkeypatch.setenv("AGENTGATE_SET", "SANDBOX_MODE=")
-    assert sandbox_mode_for("codex") is None
