@@ -37,7 +37,7 @@ from core.config import (
     ADDITIONAL_DIRS,
     BLOCKED_PATTERNS,
     SDK_ALLOWED_TOOLS,
-    workspace_sandbox_enabled,
+    sandbox_mode_for,
 )
 from core.prompts import build_hard_rules
 from core.tools.registry import build_tools
@@ -90,7 +90,7 @@ async def _haiku_summarize(prompt: str) -> str:
             model=_SUMMARY_MODEL,
             allowed_tools=[],
             **({"tools": [], "setting_sources": [], "strict_mcp_config": True}
-               if workspace_sandbox_enabled() else {}),
+               if sandbox_mode_for("claude") == "workspace" else {}),
             permission_mode="auto",
             max_turns=1,
         )
@@ -415,7 +415,7 @@ class ClaudeRunner:
         servers = {"directory_tools": _make_directory_tools_server(platform.session_store)}
         allowed_tools = SDK_ALLOWED_TOOLS + DIRECTORY_TOOL_NAMES
         tool_options = {"setting_sources": ["project"], "add_dirs": ADDITIONAL_DIRS}
-        sandbox_enabled = workspace_sandbox_enabled()
+        sandbox_enabled = sandbox_mode_for("claude") == "workspace"
         if sandbox_enabled:
             server, workspace_tools = _make_workspace_tools_server(workspace_path, platform.session_store, authorize)
             servers["workspace"] = server

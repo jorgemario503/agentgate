@@ -1280,7 +1280,9 @@ class LocalRunner:
                 store.base, session_id=thread_id, workspace_id=workspace_path,
                 artifact_dir=artifact_dir,
             )
-        sandbox = WorkspaceSandbox(workspace_path) if _cfg.workspace_sandbox_enabled() else None
+        sandbox = None
+        if _cfg.sandbox_mode_for(self.name) == "workspace":
+            sandbox = WorkspaceSandbox(workspace_path)
         client = LocalAgentClient(
             capture_store=self._capture,
             name=self.name,

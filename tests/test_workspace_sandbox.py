@@ -88,7 +88,7 @@ def test_claude_workspace_exposes_only_scoped_tools_and_checks_approval(tmp_path
             pass
 
     monkeypatch.setattr(claude, "ClaudeSDKClient", FakeClient)
-    monkeypatch.setattr(claude, "workspace_sandbox_enabled", lambda: True)
+    monkeypatch.setenv("SANDBOX_MODE", "workspace")
     monkeypatch.setattr(claude, "create_sdk_mcp_server", lambda *, name, tools: {t.name: t for t in tools})
     runner = claude.ClaudeRunner()
     platform = PlatformConfig(SessionStore(str(tmp_path)))
@@ -121,10 +121,10 @@ def test_claude_workspace_exposes_only_scoped_tools_and_checks_approval(tmp_path
 
 
 def test_local_runner_checks_sandbox_even_with_auto_approval(sandbox, monkeypatch):
-    from core import approvals, config
+    from core import approvals
     from runners.local import LocalRunner, PermissionResultAllow
 
-    monkeypatch.setattr(config, "AGENTGATE_SANDBOX_MODE", "workspace")
+    monkeypatch.setenv("SANDBOX_MODE", "workspace")
     workspace, project = sandbox.roots
     platform = PlatformConfig(SessionStore(str(workspace.parent / "sessions")))
     runner = LocalRunner(name="ollama", base_url="http://127.0.0.1:11434", model="testing")
@@ -153,3 +153,37 @@ def test_local_runner_checks_sandbox_even_with_auto_approval(sandbox, monkeypatc
         asyncio.run(scenario())
     finally:
         approvals.disable_auto_approve(thread)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (None, [None, None, None, None, None, None]),
+        ("", [None, None, None, None, None, None]),
+        ("local", ["local", None, None, None, None, None]),
+        ("workspace", ["workspace", "workspace", "workspace", "workspace", None, None]),
+    ],
+)
+def test_sandbox_mode_selection(raw, expected, monkeypatch):
+    from core.config import sandbox_mode_for
+
+    monkeypatch.delenv("AGENTGATE_SET", raising=False)
+    monkeypatch.delenv("CODEX_SANDBOX_MODE", raising=False)
+    if raw is None:
+        monkeypatch.delenv("SANDBOX_MODE", raising=False)
+    else:
+        monkeypatch.setenv("SANDBOX_MODE", raw)
+    runners = ("codex", "claude", "ollama", "mlx", "fireworks", "deepinfra")
+    assert [sandbox_mode_for(runner) for runner in runners] == expected
+
+
+def test_legacy_codex_workspace_requires_explicit_migration(monkeypatch):
+    from core.config import sandbox_mode_for
+
+    monkeypatch.delenv("SANDBOX_MODE", raising=False)
+    monkeypatch.delenv("AGENTGATE_SET", raising=False)
+    monkeypatch.setenv("CODEX_SANDBOX_MODE", "workspace")
+    with pytest.raises(ValueError, match="Replace CODEX_SANDBOX_MODE=workspace"):
+        sandbox_mode_for("codex")
+    monkeypatch.setenv("SANDBOX_MODE", "")
+    assert sandbox_mode_for("codex") is None

@@ -14,7 +14,7 @@ from uuid import UUID
 from core.commands import reasoning_state_for
 from core.config import (
     ADDITIONAL_DIRS, APPROVAL_TIMEOUT_SECONDS, BLOCKED_PATTERNS,
-    CODEX_SANDBOX_MODE, CODEX_SHELL_READ_DIRS,
+    CODEX_SHELL_READ_DIRS, sandbox_mode_for,
 )
 from core.prompts import build_codex_instructions
 from core.tools.sandbox import workspace_profile
@@ -86,15 +86,14 @@ class CodexRunner:
     name = "codex"
 
     def __init__(self, model: str | None = None):
-        if CODEX_SANDBOX_MODE not in {"local", "workspace"}:
-            raise ValueError("CODEX_SANDBOX_MODE must be local or workspace.")
+        mode = sandbox_mode_for(self.name)
         executable = shutil.which("codex")
         if executable is None:
             raise RuntimeError("Codex CLI is required. Install codex and put it on PATH.")
         # Codex re-executes its own launcher inside the filesystem sandbox.
         # Launch it by the same path that the sandbox permits.
         self._executable = str(Path(executable).resolve())
-        self._local_terminal = CODEX_SANDBOX_MODE == "local"
+        self._local_terminal = mode != "workspace"
         self._model = model
         self._active: dict[str, _Turn] = {}
         self._sessions: dict[str, str] = {}

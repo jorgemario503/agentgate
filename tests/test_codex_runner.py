@@ -23,7 +23,7 @@ SESSION_ID = "0199a213-81c0-7800-8aa1-bbab2a035a53"
 
 @pytest.fixture
 def fake_codex(tmp_path, monkeypatch):
-    monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", "workspace")
+    monkeypatch.setenv("SANDBOX_MODE", "workspace")
     monkeypatch.setattr("runners.codex.require_managed_hook", lambda: None)
     codex = tmp_path / "codex"
     codex.write_text(f"#!{sys.executable}\n" + """
@@ -499,7 +499,7 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         project.mkdir()
         subprocess.run(["git", "init", "-q", str(project)], check=True)
         monkeypatch.setattr("runners.codex.ADDITIONAL_DIRS", [str(project)])
-        monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", "local")
+        monkeypatch.setenv("SANDBOX_MODE", "local")
         monkeypatch.setenv("SLACK_BOT_TOKEN", "must-not-be-inherited")
 
         def reject_managed_hook():
@@ -589,7 +589,7 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
 @pytest.mark.parametrize("mode", ["local", "workspace"])
 def test_codex_mcp_question_waits_for_this_threads_answer(fake_codex, monkeypatch, mode):
     async def scenario():
-        monkeypatch.setattr("runners.codex.CODEX_SANDBOX_MODE", mode)
+        monkeypatch.setenv("SANDBOX_MODE", mode)
         runner = await select_runner("codex")
         workspace = fake_codex.parent.resolve()
         platform = PlatformConfig(SessionStore(workspace / "sessions"))

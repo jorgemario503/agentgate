@@ -109,21 +109,27 @@ Ask Codex to run commands in a normal chat message, for example
 `@bot run git status in my-repo`. Codex uses `lookup_directory` to find
 configured project directories and their active Git branches.
 
-- `CODEX_SANDBOX_MODE=local` (default) runs approved terminal commands on the
+- `SANDBOX_MODE=local` (the Codex default when unset) runs approved terminal commands on the
   AgentGate host as the bot's OS user. The initial working directory can
   be the session workspace or a directory in `ADDITIONAL_DIRS`. Commands use
   the OS user's filesystem and network permissions, including access to local
   checkouts and Git credentials. AgentGate handles approval directly in this
   mode without the managed Codex hook.
-- `CODEX_SANDBOX_MODE=workspace` uses a network-disabled native sandbox.
+- `SANDBOX_MODE=workspace` uses a network-disabled native sandbox.
   Codex can write in the session workspace and inspect `ADDITIONAL_DIRS`.
   Set `CODEX_SHELL_READ_DIRS` for external read-only toolchain directories.
   Install the managed hook below to approve native shell commands and patches.
 
-Set `AGENTGATE_SANDBOX_MODE=workspace` to apply the workspace policy to Codex,
-Claude, and Ollama/MLX. `CODEX_SANDBOX_MODE` overrides the shared setting for
-Codex. The default is `local`. Claude and Ollama/MLX workspace tools currently
-require macOS and a Codex CLI with `codex sandbox --permission-profile` support.
+Set `SANDBOX_MODE=workspace` in `.env` or pass `--sandbox-mode workspace` to
+`run.py` to enable workspace sandboxing for Codex, Claude, and Ollama/MLX. The
+flag takes precedence over `.env`. Pass `--sandbox-mode=` to clear the selection
+for that launch. `local` selects Codex's local terminal mode and is treated as
+unset by other runners. An empty setting leaves every runner on its default.
+Replace existing `CODEX_SANDBOX_MODE` or `AGENTGATE_SANDBOX_MODE` entries with
+`SANDBOX_MODE`.
+
+Claude and Ollama/MLX workspace tools currently require macOS and a Codex CLI
+with `codex sandbox --permission-profile` support.
 They use that native launcher for shell and file tools. Claude uses AgentGate's
 MCP tools in this mode, with built-in tools and project settings disabled.
 Fireworks and DeepInfra keep their existing tool behavior.
@@ -158,7 +164,7 @@ option uses Codex automatic review when allowed by the host's Codex policy.
 
 #### Managed hook for workspace mode
 
-Set `CODEX_SANDBOX_MODE=workspace` to opt in to this setup. The default local
+Set `SANDBOX_MODE=workspace` to opt in to this setup. The default local
 mode handles chat approvals through AgentGate without a managed hook.
 
 Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
