@@ -109,9 +109,8 @@ Ask Codex to run commands in a normal chat message, for example
 `@bot run git status in my-repo`. Codex uses `lookup_directory` to find
 configured project directories and their active Git branches.
 
-- An unset or empty `SANDBOX_MODE` uses Codex’s native tools and default
-  permissions, with AgentGate chat approvals through the managed hook below.
-- `SANDBOX_MODE=local` runs approved terminal commands on the
+- Codex defaults to local mode when `SANDBOX_MODE` is unset or empty.
+  This is equivalent to `SANDBOX_MODE=local`. Approved commands run on the
   AgentGate host as the bot's OS user. The initial working directory can
   be the session workspace or a directory in `ADDITIONAL_DIRS`. Commands use
   the OS user's filesystem and network permissions, including access to local
@@ -164,9 +163,8 @@ option uses Codex automatic review when allowed by the host's Codex policy.
 
 #### Managed hook for Codex native tools
 
-Codex uses the managed hook when `SANDBOX_MODE` is unset, empty, or
-`workspace`. With `SANDBOX_MODE=local`, AgentGate handles chat approvals
-through its terminal bridge.
+Only `SANDBOX_MODE=workspace` requires this setup. By default, AgentGate
+handles chat approvals through its local terminal bridge.
 
 Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
 from the same AgentGate checkout you run. For the configuration below:
