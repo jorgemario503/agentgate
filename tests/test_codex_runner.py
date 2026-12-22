@@ -384,13 +384,7 @@ def test_codex_cancel_reaps_the_child(fake_codex):
 
 
 @pytest.mark.parametrize("response", ["yes", "no"])
-@pytest.mark.parametrize("mode", [None, "", "workspace"])
-def test_native_codex_patch_waits_for_chat_approval(fake_codex, response, mode, monkeypatch):
-    if mode is None:
-        monkeypatch.delenv("SANDBOX_MODE", raising=False)
-    else:
-        monkeypatch.setenv("SANDBOX_MODE", mode)
-
+def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent
@@ -407,7 +401,7 @@ def test_native_codex_patch_waits_for_chat_approval(fake_codex, response, mode, 
         await asyncio.wait_for(posted.wait(), timeout=5)
         argv = json.loads(fake_codex.read_text())["argv"]
         assert 'approval_policy="never"' in argv
-        assert ('default_permissions="agentgate"' in argv) == (mode == "workspace")
+        assert 'default_permissions="agentgate"' in argv
         assert 'default_permissions="agentgate_no_native_tools"' not in argv
         assert not any(arg.startswith("mcp_servers.agentgate_directories.tools.run_terminal.") for arg in argv)
         mcp_args = next(arg for arg in argv if arg.startswith("mcp_servers.agentgate_directories.args="))
@@ -499,7 +493,8 @@ def test_codex_native_shell_waits_for_chat_and_checks_policy_with_autoapproval(f
     asyncio.run(scenario())
 
 
-def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_codex, monkeypatch):
+@pytest.mark.parametrize("mode", [None, "", "local"])
+def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_codex, monkeypatch, mode):
     async def scenario():
         root = fake_codex.parent.resolve()
         workspace = root / "workspace"
@@ -509,7 +504,10 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         project.mkdir()
         subprocess.run(["git", "init", "-q", str(project)], check=True)
         monkeypatch.setattr("runners.codex.ADDITIONAL_DIRS", [str(project)])
-        monkeypatch.setenv("SANDBOX_MODE", "local")
+        if mode is None:
+            monkeypatch.delenv("SANDBOX_MODE", raising=False)
+        else:
+            monkeypatch.setenv("SANDBOX_MODE", mode)
         monkeypatch.setenv("SLACK_BOT_TOKEN", "must-not-be-inherited")
 
         def reject_managed_hook():
@@ -640,10 +638,7 @@ def test_codex_hook_denies_without_bridge(monkeypatch):
     assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
-@pytest.mark.parametrize("mode", ["", "workspace"])
-def test_codex_rejects_missing_managed_hook(fake_codex, monkeypatch, mode):
-    monkeypatch.setenv("SANDBOX_MODE", mode)
-
+def test_codex_workspace_rejects_missing_managed_hook(fake_codex, monkeypatch):
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent.resolve()

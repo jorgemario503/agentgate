@@ -78,7 +78,7 @@ class CodexRunner:
     name = "codex"
 
     def __init__(self, model: str | None = None):
-        self._sandbox_mode = sandbox_mode_for(self.name)
+        self._sandbox_mode = sandbox_mode_for(self.name) or "local"
         executable = shutil.which("codex")
         if executable is None:
             raise RuntimeError("Codex CLI is required. Install codex and put it on PATH.")
@@ -126,14 +126,13 @@ class CodexRunner:
         platform: PlatformConfig | None = None, scratch: Path | None = None,
         local_terminal: bool = False,
     ) -> list[str]:
-        sandbox = []
         if scratch is None:
             # Managed requirements can force native shell tools on.
             sandbox = [
                 "-c", 'default_permissions="agentgate_no_native_tools"',
                 "-c", 'permissions.agentgate_no_native_tools={filesystem={"/"="deny"},network={enabled=false}}',
             ]
-        elif self._sandbox_mode == "workspace":
+        else:
             sandbox = _native_sandbox(workspace, scratch, self._executable)
         argv = [
             self._executable, "exec", *sandbox, "--ignore-user-config", "--ignore-rules", "--cd", str(workspace),
