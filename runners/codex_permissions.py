@@ -29,7 +29,8 @@ _TERMINAL_ENV = {
 
 @asynccontextmanager
 async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformConfig, post_fn, *,
-                          additional_dirs: tuple[str, ...] = (), sandbox_executable: str | None = None):
+                          additional_dirs: tuple[str, ...] = (), restrict_cwd: bool = True,
+                          sandbox_executable: str | None = None):
     """Expose a private turn endpoint for approvals and questions."""
     token = secrets.token_urlsafe(32)
     clients: set[asyncio.Task] = set()
@@ -63,6 +64,7 @@ async def approval_bridge(thread_id: str, workspace: Path, platform: PlatformCon
                     command = terminal["command"]
                     cwd, error = await _authorize_shell(
                         command, terminal["cwd"], roots, authorize, thread_id, platform,
+                        restrict_cwd=restrict_cwd or sandbox_executable is not None,
                         description=("Run a Codex command in the workspace sandbox?" if sandbox_executable
                                      else "Run a Codex terminal command on the AgentGate host?"),
                     )
@@ -181,7 +183,7 @@ async def _while_connected(reader, operation):
 
 
 async def _authorize_shell(command, workdir, roots, authorize, thread_id, platform: PlatformConfig, *,
-                           description="Run a Codex shell command?") -> tuple[Path | None, str | None]:
+                           restrict_cwd=True, description="Run a Codex shell command?") -> tuple[Path | None, str | None]:
     if not isinstance(command, str) or not command.strip() or "\x00" in command:
         return None, "Terminal command was blocked because the command was invalid."
 
@@ -204,7 +206,10 @@ async def _authorize_shell(command, workdir, roots, authorize, thread_id, platfo
     except (OSError, ValueError, TypeError, RuntimeError):
         audit("blocked", "invalid_working_directory")
         return None, "Terminal command was blocked because the working directory could not be resolved."
-    if not supplied.is_absolute() or not any(cwd.is_relative_to(root) for root in roots):
+    if not supplied.is_absolute():
+        audit("blocked", "invalid_working_directory")
+        return None, "Terminal command requires an absolute working directory."
+    if restrict_cwd and not any(cwd.is_relative_to(root) for root in roots):
         audit("blocked", "working_directory_outside_roots")
         return None, "Terminal command was blocked because its working directory is outside the session workspace and ADDITIONAL_DIRS."
     if not cwd.is_dir():

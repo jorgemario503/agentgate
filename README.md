@@ -109,13 +109,15 @@ Ask Codex to run commands in a normal chat message, for example
 `@bot run git status in my-repo`. Codex uses `lookup_directory` to find
 configured project directories and their active Git branches.
 
-- Codex defaults to local mode when `SANDBOX_MODE` is unset or empty.
-  This is equivalent to `SANDBOX_MODE=local`. Approved commands run on the
-  AgentGate host as the bot's OS user. The initial working directory can
-  be the session workspace or a directory in `ADDITIONAL_DIRS`. Commands use
-  the OS user's filesystem and network permissions, including access to local
-  checkouts and Git credentials. AgentGate handles approval directly in this
-  mode.
+- With `SANDBOX_MODE` unset or empty, Codex can start approved commands in
+  any existing directory accessible to the bot's OS user. Supply an absolute
+  path for a checkout outside the directories known to `lookup_directory`.
+- `SANDBOX_MODE=local` restricts the initial working directory to the session
+  workspace or `ADDITIONAL_DIRS` and their descendants. Set this explicitly
+  to preserve the previous default. This check only controls where commands
+  start. Both host modes use the bot user's filesystem and network permissions,
+  including potential access to Git credentials. AgentGate approval and
+  blocked-command checks apply in all three modes.
 - `SANDBOX_MODE=workspace` uses a network-disabled native sandbox.
   Codex can write in the session workspace and inspect `ADDITIONAL_DIRS`.
   Set `CODEX_SHELL_READ_DIRS` for external read-only toolchain directories.
