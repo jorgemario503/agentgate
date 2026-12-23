@@ -115,11 +115,11 @@ configured project directories and their active Git branches.
   be the session workspace or a directory in `ADDITIONAL_DIRS`. Commands use
   the OS user's filesystem and network permissions, including access to local
   checkouts and Git credentials. AgentGate handles approval directly in this
-  mode without the managed Codex hook.
+  mode.
 - `SANDBOX_MODE=workspace` uses a network-disabled native sandbox.
   Codex can write in the session workspace and inspect `ADDITIONAL_DIRS`.
   Set `CODEX_SHELL_READ_DIRS` for external read-only toolchain directories.
-  Install the managed hook below to approve native shell commands and patches.
+  AgentGate handles commands and edits through the same chat approval flow.
 
 Set `SANDBOX_MODE=workspace` in `.env` or pass `--sandbox-mode workspace` to
 `run.py` to enable workspace sandboxing for Codex, Claude, and Ollama/MLX. The
@@ -161,57 +161,29 @@ Standalone Codex uses its own `/permissions` menu. Its **Approve for me**
 option uses Codex automatic review when allowed by the host's Codex policy.
 [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode)
 
-#### Managed hook for Codex native tools
+#### Codex workspace setup
 
-Only `SANDBOX_MODE=workspace` requires this setup. By default, AgentGate
-handles chat approvals through its local terminal bridge.
-
-Install [the hook helper](scripts/codex_permission_hook.py) on the bot host
-from the same AgentGate checkout you run. For the configuration below:
+With Codex installed and authenticated, check that `codex sandbox --help`
+lists `--permission-profile`. Start Slack with workspace isolation using
 
 ```bash
-sudo install -d -m 0755 /etc/codex/hooks
-sudo install -m 0644 scripts/codex_permission_hook.py /etc/codex/hooks/codex_permission_hook.py
-sudo -e /etc/codex/requirements.toml
+python run.py --slack codex --sandbox-mode workspace
 ```
 
-Merge these settings, replacing the earlier AgentGate `PermissionRequest`
-hook and shell feature setting if present. Set the hook timeout above
-`APPROVAL_TIMEOUT_SECONDS` (14,400 seconds by default).
+For a persistent setting, put `SANDBOX_MODE=workspace` in `.env` and restart
+AgentGate. No managed hook or administrator installation is required. Commands
+and edits use `run_terminal`. Each approved command runs under `codex sandbox`
+with a temporary CLI home. If the launcher fails, the command fails without
+retrying on the host. Standalone Codex keeps its own permissions.
 
-```toml
-allow_managed_hooks_only = true
-
-[features]
-hooks = true
-shell_tool = true
-unified_exec = false
-
-[hooks]
-managed_dir = "/etc/codex/hooks"
-
-[[hooks.PreToolUse]]
-matcher = "^(Bash|apply_patch)$"
-
-[[hooks.PreToolUse.hooks]]
-type = "command"
-command = "/usr/bin/python3 -I /etc/codex/hooks/codex_permission_hook.py"
-timeout = 14430
-onFailure = "block"
-```
-
-The managed hook applies host-wide. It requires an AgentGate approval bridge
-for Bash and patches, including when a standalone Codex session requests them.
-Use a dedicated bot host for workspace mode if you also run standalone Codex
-with its own approvals. Restart AgentGate after installing the hook. The
-runner checks the policy and helper before starting a workspace-mode turn.
-
-AgentGate sets the reviewer to `user` on its own Codex subprocesses. The hook
-setup has no dependency on a host-wide `allowed_approvals_reviewers` setting.
-If an earlier AgentGate setup added `allowed_approvals_reviewers = ["user"]`,
-that setting restricts the standalone TUI too. The host administrator can
-remove the AgentGate-specific entry to restore the default reviewer choices.
-[Codex managed hook setup](https://learn.chatgpt.com/docs/hooks#managed-hooks-from-requirementstoml)
+**Upgrading from the managed hook.** AgentGate leaves existing host policy
+untouched. An old hook can still block standalone sessions. Ask the host
+administrator to restore the pre-AgentGate settings in
+`/etc/codex/requirements.toml`, preserving unrelated policies. Review the
+`PreToolUse` or older `PermissionRequest` entry pointing to
+`codex_permission_hook.py`, its managed directory, feature overrides,
+`allow_managed_hooks_only`, and any AgentGate-specific
+`allowed_approvals_reviewers` restriction. Restart affected sessions.
 
 Use `/reasoning low|medium|high` in Telegram or `@bot reasoning low|medium|high`
 in Slack to request the same reasoning effort that Codex exposes under

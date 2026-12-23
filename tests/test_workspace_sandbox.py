@@ -186,3 +186,34 @@ def test_legacy_sandbox_mode_is_ignored(legacy_key, monkeypatch):
     assert sandbox_mode_for("codex") is None
     assert sandbox_mode_for("claude") is None
     assert sandbox_mode_for("ollama") is None
+
+
+def test_codex_terminal_isolates_approved_commands(sandbox):
+    from runners.codex_permissions import _run_terminal
+
+    workspace, project = sandbox.roots
+
+    async def scenario():
+        for cwd, command, allowed in (
+            (workspace, "echo ok > result.txt", True),
+            (project, "cat source.txt", True),
+            (project, "touch forbidden", False),
+            (project, "cat .env", False),
+            (workspace, "cat ../outside.txt", False),
+        ):
+            result = await _run_terminal(command, cwd, sandbox.roots, sandbox.executable)
+            assert (result["exit_code"] == 0) == allowed, result
+        assert (workspace / "result.txt").read_text() == "ok\n"
+        assert not (project / "forbidden").exists()
+
+    asyncio.run(scenario())
+
+
+def test_codex_workspace_never_retries_on_host_when_launcher_missing(tmp_path):
+    from runners.codex_permissions import _run_terminal
+
+    result = asyncio.run(_run_terminal(
+        "touch unexpected", tmp_path, (tmp_path,), str(tmp_path / "missing-codex"),
+    ))
+    assert "error" in result
+    assert not (tmp_path / "unexpected").exists()

@@ -73,9 +73,8 @@ FALLBACK_CODEX = (
     "conversation and supplied context. Use lookup_directory for named folders "
     "and checkouts. Use run_terminal for commands and edits when available. "
     "Pass the verified checkout as the working directory for project tasks. "
-    "Before editing in local mode, use the approved terminal tool to read the "
-    "project's applicable AGENTS.md instructions. In workspace sandbox mode, "
-    "use the native shell and patch tools. Use ask_user for clarification "
+    "Before editing, use the approved terminal tool to read the "
+    "project's applicable AGENTS.md instructions. Use ask_user for clarification "
     "when available and wait for the user's reply."
 )
 
