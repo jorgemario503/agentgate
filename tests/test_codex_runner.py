@@ -14,7 +14,6 @@ from core.sessions import SessionStore
 from core.tools.directory_mcp import lookup_directory
 from run import parse_argv
 from runners.base import PlatformConfig, Runner, TaskInterrupted
-from runners import codex_permissions
 from runners.factory import select_runner
 
 
@@ -24,16 +23,20 @@ SESSION_ID = "0199a213-81c0-7800-8aa1-bbab2a035a53"
 @pytest.fixture
 def fake_codex(tmp_path, monkeypatch):
     monkeypatch.setenv("SANDBOX_MODE", "workspace")
-    monkeypatch.setattr("runners.codex.require_managed_hook", lambda: None)
     codex = tmp_path / "codex"
     codex.write_text(f"#!{sys.executable}\n" + """
 import asyncio
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import time
+
+if sys.argv[1] == "sandbox":
+    assert "AGENTGATE_CODEX_APPROVAL_TOKEN" not in os.environ
+    assert "SSH_AUTH_SOCK" not in os.environ
+    Path("sandbox.json").write_text(json.dumps([sys.argv[1:], os.environ["CODEX_HOME"]]))
+    sys.exit(0)
 
 prompt = sys.stdin.read()
 invocation = Path("invocation.tmp")
@@ -56,6 +59,9 @@ if (
     sys.exit(1)
 if prompt == "fail-project-instructions":
     print("failed to load AGENTS.md instructions: private workspace path", file=sys.stderr)
+    sys.exit(1)
+if prompt == "fail-mcp":
+    print("required MCP servers failed to initialize: agentgate_directories: private details", file=sys.stderr)
     sys.exit(1)
 if prompt == "fail":
     print("private upstream error", file=sys.stderr)
@@ -90,30 +96,6 @@ if prompt.startswith(("terminal ", "question ")):
             return json.loads(result.content[0].text)
 
     answer = json.dumps(asyncio.run(call_agentgate_tool()))
-if prompt.startswith("shell "):
-    cwd, command = prompt.removeprefix("shell ").split("|", 1)
-    if command == "generated blocked command":
-        command = "git reset --hard"
-    tool, target = "Bash", None
-elif prompt.startswith("patch "):
-    target = prompt.removeprefix("patch ")
-    tool = "apply_patch"
-    cwd = os.getcwd()
-    command = f"*** Begin Patch\\n*** Add File: {target}\\n+test\\n*** End Patch"
-if prompt.startswith(("patch ", "shell ")):
-    event = {
-        "hook_event_name": "PreToolUse",
-        "tool_name": tool,
-        "cwd": cwd,
-        "tool_input": {"command": command},
-    }
-    hook = subprocess.run(
-        [sys.executable, os.environ["TEST_CODEX_HOOK"]], input=json.dumps(event),
-        text=True, capture_output=True, check=True,
-    )
-    answer = "allow" if json.loads(hook.stdout).get("continue") else "deny"
-    if answer == "allow" and target is not None:
-        Path(target).write_text("test")
 events = [
     {"type": "thread.started", "thread_id": "0199a213-81c0-7800-8aa1-bbab2a035a53"},
     {"type": "item.completed", "item": {"type": "agent_message", "text": "Working"}},
@@ -127,8 +109,6 @@ for event in events:
 """)
     codex.chmod(0o755)
     monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), os.environ["PATH"])))
-    hook = Path(__file__).resolve().parents[1] / "scripts" / "codex_permission_hook.py"
-    monkeypatch.setenv("TEST_CODEX_HOOK", str(hook))
     return tmp_path / "invocation.json"
 
 
@@ -245,6 +225,9 @@ def test_codex_errors_stay_in_the_runner_boundary(fake_codex):
             await runner.run_prompt("chat", workspace, "fail", None, None)
         assert "private upstream error" not in str(exc.value)
 
+        with pytest.raises(RuntimeError, match="AgentGate tool server") as exc:
+            await runner.run_prompt("chat", workspace, "fail-mcp", None, None)
+        assert "private details" not in str(exc.value)
         with pytest.raises(RuntimeError, match="could not load project instructions") as exc:
             await runner.run_prompt("chat", workspace, "fail-project-instructions", None, None)
         assert "private workspace path" not in str(exc.value)
@@ -273,9 +256,9 @@ def test_admin_autoapprove_changes_only_this_chats_next_codex_turn(fake_codex):
             nonlocal current_thread
             current_thread = thread_id
             answer, _ = await runner.run_prompt(
-                thread_id, str(workspace), "patch edit.txt", None, post, platform=platform,
+                thread_id, str(workspace), f"terminal {workspace}|touch edit.txt", None, post, platform=platform,
             )
-            assert answer == decision
+            assert ("allow" if json.loads(answer).get("exit_code") == 0 else "deny") == decision
             return json.loads(fake_codex.read_text())["argv"]
 
         current_thread = admin.thread_id
@@ -313,7 +296,7 @@ def test_codex_uses_current_autoapproval_for_actions_in_a_running_turn(fake_code
         if setting == "off":
             enable_auto_approve(admin.thread_id)
         turn = asyncio.create_task(runner.run_prompt(
-            admin.thread_id, str(workspace), "hold patch edit.txt", None, post, platform=platform,
+            admin.thread_id, str(workspace), f"hold terminal {workspace}|touch edit.txt", None, post, platform=platform,
         ))
         try:
             async with asyncio.timeout(5):
@@ -322,7 +305,7 @@ def test_codex_uses_current_autoapproval_for_actions_in_a_running_turn(fake_code
             assert await dispatch(f"autoapprove {setting}", admin)
             (workspace / "continue-turn").touch()
             answer, _ = await asyncio.wait_for(turn, timeout=5)
-            assert answer == decision
+            assert ("allow" if json.loads(answer).get("exit_code") == 0 else "deny") == decision
             assert len(posted) == (1 if setting == "off" else 0)
         finally:
             turn.cancel()
@@ -384,7 +367,7 @@ def test_codex_cancel_reaps_the_child(fake_codex):
 
 
 @pytest.mark.parametrize("response", ["yes", "no"])
-def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
+def test_codex_workspace_edit_waits_for_chat_approval(fake_codex, response):
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent
@@ -392,35 +375,40 @@ def test_native_codex_patch_waits_for_chat_approval(fake_codex, response):
         posted = asyncio.Event()
 
         async def post(text):
-            assert "Add File: result.txt" in text
+            assert "touch result.txt" in text
             posted.set()
 
         turn = asyncio.create_task(runner.run_prompt(
-            "chat", str(workspace), "patch result.txt", None, post, platform=platform,
+            "chat", str(workspace), f"terminal {workspace}|touch result.txt", None, post, platform=platform,
         ))
         await asyncio.wait_for(posted.wait(), timeout=5)
         argv = json.loads(fake_codex.read_text())["argv"]
         assert 'approval_policy="never"' in argv
-        assert 'default_permissions="agentgate"' in argv
-        assert 'default_permissions="agentgate_no_native_tools"' not in argv
-        assert not any(arg.startswith("mcp_servers.agentgate_directories.tools.run_terminal.") for arg in argv)
-        mcp_args = next(arg for arg in argv if arg.startswith("mcp_servers.agentgate_directories.args="))
-        assert "--local-terminal" not in json.loads(mcp_args.split("=", 1)[1])
-        assert 'features.code_mode.direct_only_tool_namespaces=["functions"]' in argv
-        assert "shell_tool" not in argv
-        assert 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]' in argv
+        assert 'default_permissions="agentgate_no_native_tools"' in argv
+        assert {"hooks", "shell_tool"} <= set(argv)
+        assert not (workspace / "sandbox.json").exists()
         assert has_pending("chat")
         assert not (workspace / "result.txt").exists()
         assert try_resolve("chat", response)
         answer, _ = await asyncio.wait_for(turn, timeout=5)
-        assert answer == ("allow" if response == "yes" else "deny")
-        assert (workspace / "result.txt").exists() == (response == "yes")
+        log = workspace / "sandbox.json"
+        if response == "yes":
+            assert json.loads(answer)["exit_code"] == 0
+            args, home = json.loads(log.read_text())
+            assert args[-6:] == ["-P", "agentgate", "--", "/bin/bash", "-c", "touch result.txt"]
+            policy = tomllib.loads(args[args.index("-c") + 1])["permissions"]["agentgate"]
+            assert policy["network"]["enabled"] is False
+            assert policy["filesystem"][str(workspace.resolve())]["."] == "write"
+            assert not Path(home).exists()
+        else:
+            assert "declined" in json.loads(answer)["error"]
+            assert not log.exists()
         assert not has_pending("chat")
 
     asyncio.run(scenario())
 
 
-def test_codex_hook_cancels_pending_approval_and_rejects_outside_edits(fake_codex):
+def test_codex_workspace_cancels_pending_approval_and_rejects_outside_cwd(fake_codex):
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent
@@ -432,13 +420,13 @@ def test_codex_hook_cancels_pending_approval_and_rejects_outside_edits(fake_code
             await asyncio.Event().wait()
 
         answer, _ = await asyncio.wait_for(runner.run_prompt(
-            "chat", str(workspace), "patch ../outside.txt", None, post, platform=platform,
+            "chat", str(workspace), f"terminal {workspace.parent}|touch outside.txt", None, post, platform=platform,
         ), timeout=5)
-        assert answer == "deny"
+        assert "outside" in json.loads(answer)["error"]
         assert not posting.is_set()
 
         turn = asyncio.create_task(runner.run_prompt(
-            "chat", str(workspace), "patch cancelled.txt", None, post, platform=platform,
+            "chat", str(workspace), f"terminal {workspace}|touch cancelled.txt", None, post, platform=platform,
         ))
         await asyncio.wait_for(posting.wait(), timeout=5)
         assert await runner.cancel("chat")
@@ -450,7 +438,7 @@ def test_codex_hook_cancels_pending_approval_and_rejects_outside_edits(fake_code
     asyncio.run(scenario())
 
 
-def test_codex_native_shell_waits_for_chat_and_checks_policy_with_autoapproval(fake_codex, monkeypatch):
+def test_codex_workspace_shell_waits_for_chat_and_checks_policy_with_autoapproval(fake_codex, monkeypatch):
     async def scenario():
         runner = await select_runner("codex")
         workspace = fake_codex.parent.resolve()
@@ -466,9 +454,10 @@ def test_codex_native_shell_waits_for_chat_and_checks_policy_with_autoapproval(f
             posted.set()
 
         async def invoke(command, cwd=project):
-            return await runner.run_prompt(
-                thread, str(workspace), f"shell {cwd}|{command}", None, post, platform=platform,
+            answer, _ = await runner.run_prompt(
+                thread, str(workspace), f"terminal {cwd}|{command}", None, post, platform=platform,
             )
+            return json.loads(answer)
 
         try:
             for reply, decision in (("no", "deny"), ("yes", "allow")):
@@ -477,15 +466,15 @@ def test_codex_native_shell_waits_for_chat_and_checks_policy_with_autoapproval(f
                 await asyncio.wait_for(posted.wait(), timeout=5)
                 assert not turn.done()
                 assert try_resolve(thread, reply)
-                assert (await asyncio.wait_for(turn, timeout=5))[0] == decision
+                assert ((await asyncio.wait_for(turn, timeout=10)).get("exit_code") == 0) == (decision == "allow")
                 assert not has_pending(thread)
 
             posted.clear()
             enable_auto_approve(thread)
-            assert (await invoke("generated blocked command"))[0] == "deny"
-            assert (await invoke("git status", workspace.parent))[0] == "deny"
-            assert (await invoke("git status --short"))[0] == "allow"
-            assert (await invoke("printf ok # " + "x" * 4600))[0] == "allow"
+            assert "command policy" in (await invoke("generated blocked command"))["error"]
+            assert "outside" in (await invoke("git status", workspace.parent))["error"]
+            assert (await invoke("git status --short"))["exit_code"] == 0
+            assert (await invoke("printf ok # " + "x" * 4600))["exit_code"] == 0
             assert not posted.is_set()
         finally:
             disable_auto_approve(thread)
@@ -510,10 +499,6 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
             monkeypatch.setenv("SANDBOX_MODE", mode)
         monkeypatch.setenv("SLACK_BOT_TOKEN", "must-not-be-inherited")
 
-        def reject_managed_hook():
-            raise RuntimeError("No managed host policy")
-
-        monkeypatch.setattr("runners.codex.require_managed_hook", reject_managed_hook)
         runner = await select_runner("codex")
         platform = PlatformConfig(SessionStore(root / "sessions"))
         posted = asyncio.Queue()
@@ -627,72 +612,23 @@ def test_codex_mcp_question_waits_for_this_threads_answer(fake_codex, monkeypatc
     asyncio.run(scenario())
 
 
-def test_codex_hook_denies_without_bridge(monkeypatch):
-    monkeypatch.delenv("AGENTGATE_CODEX_APPROVAL_SOCKET", raising=False)
-    monkeypatch.delenv("AGENTGATE_CODEX_APPROVAL_TOKEN", raising=False)
-    event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "pwd"}}
-    result = subprocess.run(
-        [sys.executable, str(codex_permissions._HOOK_SCRIPT)],
-        input=json.dumps(event), capture_output=True, text=True, check=True,
-    )
-    assert json.loads(result.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
-
-
-def test_codex_workspace_rejects_missing_managed_hook(fake_codex, monkeypatch):
-    async def scenario():
-        runner = await select_runner("codex")
-        workspace = fake_codex.parent.resolve()
-        platform = PlatformConfig(session_store=SessionStore(workspace / "sessions"))
-        monkeypatch.setattr("runners.codex.require_managed_hook", codex_permissions.require_managed_hook)
-        monkeypatch.setattr(codex_permissions, "_REQUIREMENTS", workspace / "requirements.toml")
-
-        async def post(text):
-            pytest.fail(text)
-
-        with pytest.raises(RuntimeError, match="managed AgentGate PreToolUse hook"):
-            await runner.run_prompt("chat", str(workspace), "shell", None, post, platform=platform)
-        assert not fake_codex.exists()
-        assert not runner.has_client("chat")
-
-    asyncio.run(scenario())
-
-
-def test_codex_managed_hook_matches_documented_policy(tmp_path, monkeypatch):
-    readme = codex_permissions._HOOK_SCRIPT.parents[1].joinpath("README.md").read_text()
-    config = readme.split("```toml\nallow_managed_hooks_only", 1)[1].split("```", 1)[0]
-    config = ("allow_managed_hooks_only" + config).replace("/etc/codex/hooks", str(tmp_path))
-    assert tomllib.loads(config).get("allowed_approvals_reviewers") is None
-    requirements = tmp_path / "requirements.toml"
-    helper = tmp_path / codex_permissions._HOOK_SCRIPT.name
-    monkeypatch.setattr(codex_permissions, "_REQUIREMENTS", requirements)
-    monkeypatch.setattr(codex_permissions, "_trusted_file", Path.is_file)
-
-    helper.write_bytes(codex_permissions._HOOK_SCRIPT.read_bytes())
-    requirements.write_text(config)
-    codex_permissions.require_managed_hook()
-    for unsafe in ('onFailure = "block"', "unified_exec = false", "hooks = true"):
-        requirements.write_text(config.replace(unsafe, ""))
-        with pytest.raises(RuntimeError, match="managed AgentGate PreToolUse hook"):
-            codex_permissions.require_managed_hook()
-    requirements.write_text(config)
-    helper.write_text("print('stale hook')")
-    with pytest.raises(RuntimeError, match="managed AgentGate PreToolUse hook"):
-        codex_permissions.require_managed_hook()
-
-
-def test_codex_directory_mcp_lists_only_lookup_directory(tmp_path):
+@pytest.mark.parametrize("flags,expected", [
+    ([], ["lookup_directory"]),
+    (["--local-terminal", "--ask-user"], ["lookup_directory", "run_terminal", "ask_user"]),
+])
+def test_codex_directory_mcp_exposes_requested_tools(tmp_path, flags, expected):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     async def scenario():
         params = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "core.tools.directory_mcp", str(tmp_path / "sessions"), str(tmp_path)],
+            args=["-m", "core.tools.directory_mcp", str(tmp_path / "sessions"), str(tmp_path), *flags],
             env={"AGENTGATE_CODEX_APPROVAL_SOCKET": "/unused"},
         )
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
             await client.initialize()
             result = await client.list_tools()
-            assert [tool.name for tool in result.tools] == ["lookup_directory"]
+            assert [tool.name for tool in result.tools] == expected
 
     asyncio.run(scenario())

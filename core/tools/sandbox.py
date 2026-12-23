@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -29,6 +30,35 @@ def workspace_profile(workspace: Path, scratch: Path, read_dirs: set[Path],
     policy = 'permissions.agentgate={filesystem={":minimal"="read",' + ",".join(mounts)
     policy += '},network={enabled=false}}'
     return policy
+
+
+@contextmanager
+def sandbox_command(executable: str, roots: tuple[Path, ...], argv: list[str], *, python: bool = False):
+    """Keep the isolated CLI home and writable scratch alive until the command exits."""
+    workspace = roots[0]
+    read_dirs = {*roots, *(Path(path).resolve() for path in CODEX_SHELL_READ_DIRS)}
+    tools = Path("/Library/Developer/CommandLineTools")
+    if tools.is_dir():
+        read_dirs.add(tools)
+    read_dirs.discard(workspace)
+    if python:
+        read_dirs.add(Path(sys.base_prefix).resolve())
+    with TemporaryDirectory(prefix="agentgate-tool-") as directory:
+        private = Path(directory).resolve()
+        scratch = private / "scratch"
+        scratch.mkdir()
+        runtime = set()
+        if sys.platform.startswith("linux"):
+            # Codex re-executes its native launcher inside the Linux sandbox.
+            binary = Path(executable).resolve()
+            runtime.add(binary)
+            if binary.name == "codex.js":
+                runtime.update(binary.parents[2].glob("codex-*/vendor/*/bin/codex"))
+        profile = workspace_profile(workspace, scratch, read_dirs, runtime)
+        env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+               if key in os.environ}
+        env.update(CODEX_HOME=str(private), TMPDIR=str(scratch))
+        yield [executable, "sandbox", "-c", profile, "-P", "agentgate", "--", *argv], env
 
 
 class WorkspaceSandbox:
@@ -55,23 +85,9 @@ class WorkspaceSandbox:
             python: bool = False) -> tuple[int, bytes, bytes]:
         if sys.platform != "darwin" or self.executable is None:
             raise RuntimeError("Workspace sandbox requires macOS and the Codex CLI.")
-        read_dirs = {*self.roots, *(Path(path).resolve() for path in CODEX_SHELL_READ_DIRS)}
-        tools = Path("/Library/Developer/CommandLineTools")
-        if tools.is_dir():
-            read_dirs.add(tools)
-        read_dirs.discard(self.workspace)
-        if python:
-            read_dirs.add(Path(sys.base_prefix).resolve())
-        with TemporaryDirectory(prefix="agentgate-tool-") as directory:
-            private = Path(directory).resolve()
-            scratch = private / "scratch"
-            scratch.mkdir()
-            profile = workspace_profile(self.workspace, scratch, read_dirs, set())
-            env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
-                   if key in os.environ}
-            env.update(CODEX_HOME=str(private), TMPDIR=str(scratch))
+        with sandbox_command(self.executable, self.roots, argv, python=python) as (command, env):
             with subprocess.Popen(
-                [self.executable, "sandbox", "-c", profile, "-P", "agentgate", "--", *argv],
+                command,
                 cwd=cwd, env=env, start_new_session=True, stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             ) as process:

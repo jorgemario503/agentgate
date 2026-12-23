@@ -14,12 +14,11 @@ from uuid import UUID
 from core.commands import reasoning_state_for
 from core.config import (
     ADDITIONAL_DIRS, APPROVAL_TIMEOUT_SECONDS, BLOCKED_PATTERNS,
-    CODEX_SHELL_READ_DIRS, sandbox_mode_for,
+    sandbox_mode_for,
 )
 from core.prompts import build_codex_instructions
-from core.tools.sandbox import workspace_profile
 from runners.base import PlatformConfig, TaskInterrupted, check_blocked
-from runners.codex_permissions import TERMINAL_TIMEOUT_SECONDS, approval_bridge, require_managed_hook
+from runners.codex_permissions import TERMINAL_TIMEOUT_SECONDS, approval_bridge
 
 
 def _thread_id(value: str | None) -> str | None:
@@ -51,21 +50,6 @@ def _read_result(output: bytes) -> tuple[str, str]:
     if not completed or not session_id or not isinstance(answer, str) or not answer.strip():
         raise RuntimeError("Codex did not return a complete reply and session ID.")
     return answer, session_id
-
-
-def _native_sandbox(workspace: Path, scratch: Path, executable: str) -> list[str]:
-    read_dirs = {Path(directory).resolve() for directory in (*CODEX_SHELL_READ_DIRS, *ADDITIONAL_DIRS)}
-    mac_tools = Path("/Library/Developer/CommandLineTools")
-    if sys.platform == "darwin" and mac_tools.is_dir():
-        read_dirs.add(mac_tools)
-    read_dirs.discard(workspace)
-    # On Linux Codex starts its sandbox by re-executing the native binary.
-    binary = Path(executable).resolve()
-    launcher_binaries = {binary}
-    if binary.name == "codex.js":
-        launcher_binaries.update(binary.parents[2].glob("codex-*/vendor/*/bin/codex"))
-    policy = workspace_profile(workspace, scratch, read_dirs, launcher_binaries)
-    return ["-c", 'default_permissions="agentgate"', "-c", policy]
 
 
 @dataclass
@@ -123,17 +107,14 @@ class CodexRunner:
     def _argv(
         self, resume_id: str | None, workspace: Path, *,
         reasoning_effort: str | None = None,
-        platform: PlatformConfig | None = None, scratch: Path | None = None,
-        local_terminal: bool = False,
+        platform: PlatformConfig | None = None,
+        terminal: bool = False,
     ) -> list[str]:
-        if scratch is None:
-            # Managed requirements can force native shell tools on.
-            sandbox = [
-                "-c", 'default_permissions="agentgate_no_native_tools"',
-                "-c", 'permissions.agentgate_no_native_tools={filesystem={"/"="deny"},network={enabled=false}}',
-            ]
-        else:
-            sandbox = _native_sandbox(workspace, scratch, self._executable)
+        # All commands and edits must pass through the AgentGate terminal.
+        sandbox = [
+            "-c", 'default_permissions="agentgate_no_native_tools"',
+            "-c", 'permissions.agentgate_no_native_tools={filesystem={"/"="deny"},network={enabled=false}}',
+        ]
         argv = [
             self._executable, "exec", *sandbox, "--ignore-user-config", "--ignore-rules", "--cd", str(workspace),
             "-c", 'approval_policy="never"',
@@ -145,36 +126,20 @@ class CodexRunner:
             "--disable", "multi_agent", "--disable", "multi_agent_v2",
             "-c", 'web_search="disabled"',
             "-c", "developer_instructions=" + json.dumps(build_codex_instructions(), ensure_ascii=False),
+            "--disable", "shell_tool", "--disable", "hooks",
+            "-c", "allow_login_shell=false",
+            "-c", 'shell_environment_policy.inherit="none"',
+            "-c", "project_doc_max_bytes=0",
         ]
-        if scratch is None:
-            argv.extend((
-                "--disable", "shell_tool", "--disable", "hooks",
-                "-c", "allow_login_shell=false",
-                "-c", 'shell_environment_policy.inherit="none"',
-                # Parent repository files are outside the native-tool profile.
-                "-c", "project_doc_max_bytes=0",
-            ))
-        else:
-            argv.extend((
-                "-c", "allow_login_shell=false",
-                "-c", 'shell_environment_policy.filters={PATH="include",LANG="include",LC_ALL="include",'
-                'LC_CTYPE="include",TZ="include",TMPDIR="include"}',
-                "-c", "shell_environment_policy.set.TMPDIR=" + json.dumps(str(scratch), ensure_ascii=False),
-                # Keep native tool calls attached to the turn while chat approval is pending.
-                "-c", 'features.code_mode.direct_only_tool_namespaces=["functions"]',
-            ))
         if reasoning_effort is not None:
             argv.extend(("-c", "model_reasoning_effort=" + json.dumps(reasoning_effort)))
         if platform is not None:
-            has_bridge = local_terminal or scratch is not None
             mcp_args = [
                 "-m", "core.tools.directory_mcp", str(Path(platform.session_store.base).resolve()),
                 str(workspace), *ADDITIONAL_DIRS,
             ]
-            if local_terminal:
-                mcp_args.append("--local-terminal")
-            if has_bridge:
-                mcp_args.append("--ask-user")
+            if terminal:
+                mcp_args.extend(("--terminal", "--ask-user"))
             project_root = Path(__file__).resolve().parents[1]
             argv.extend((
                 "-c", "mcp_servers.agentgate_directories.command=" + json.dumps(sys.executable),
@@ -182,18 +147,13 @@ class CodexRunner:
                 "-c", "mcp_servers.agentgate_directories.cwd=" + json.dumps(str(project_root)),
             ))
             argv.extend(("-c", 'mcp_servers.agentgate_directories.omit_tools_from=["code_mode","deferred"]'))
-            if has_bridge:
-                timeout = APPROVAL_TIMEOUT_SECONDS + 15
-                if local_terminal:
-                    timeout += TERMINAL_TIMEOUT_SECONDS
+            if terminal:
+                timeout = APPROVAL_TIMEOUT_SECONDS + 15 + TERMINAL_TIMEOUT_SECONDS
                 # AgentGate handles chat interaction inside the tools.
                 argv.extend((
                     "-c", 'mcp_servers.agentgate_directories.env_vars=["AGENTGATE_CODEX_APPROVAL_SOCKET","AGENTGATE_CODEX_APPROVAL_TOKEN"]',
                     "-c", 'mcp_servers.agentgate_directories.tools.ask_user.approval_mode="approve"',
                     "-c", f"mcp_servers.agentgate_directories.tool_timeout_sec={timeout}",
-                ))
-            if local_terminal:
-                argv.extend((
                     "-c", 'mcp_servers.agentgate_directories.tools.run_terminal.approval_mode="approve"',
                     "-c", "mcp_servers.agentgate_directories.required=true",
                 ))
@@ -209,14 +169,13 @@ class CodexRunner:
     async def _invoke(
         self, turn: _Turn, workspace: Path, prompt: str, resume_id: str | None,
         *, reasoning_effort: str | None, approval_env: dict | None,
-        platform: PlatformConfig | None, scratch: Path | None,
+        platform: PlatformConfig | None,
     ) -> bytes:
         try:
             process = await asyncio.create_subprocess_exec(
                 *self._argv(
                     resume_id, workspace, reasoning_effort=reasoning_effort,
-                    platform=platform, scratch=scratch,
-                    local_terminal=approval_env is not None and self._sandbox_mode == "local",
+                    platform=platform, terminal=approval_env is not None,
                 ), cwd=workspace, env={**os.environ, **approval_env} if approval_env else None,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -233,6 +192,11 @@ class CodexRunner:
             output, diagnostics = io.result()
             if process.returncode:
                 # Codex diagnostics can contain private paths and provider data.
+                if b"required MCP servers failed to initialize: agentgate_directories:" in diagnostics:
+                    raise RuntimeError(
+                        "Codex could not start the AgentGate tool server. "
+                        "Restart AgentGate after updates and check its Python dependencies."
+                    )
                 if b"failed to load AGENTS.md instructions" in diagnostics:
                     raise RuntimeError("Codex could not load project instructions for this session workspace.")
                 raise RuntimeError(
@@ -273,23 +237,19 @@ class CodexRunner:
         turn = self._active[thread_id] = _Turn()
         try:
             workspace = Path(workspace_path).resolve()
-            local_terminal = self._sandbox_mode == "local"
-            bridge = nullcontext((None, None))
+            bridge = nullcontext(None)
             if platform is not None and post_fn is not None:
-                if not local_terminal:
-                    require_managed_hook()
                 bridge = approval_bridge(
                     thread_id, workspace, platform, post_fn,
                     additional_dirs=tuple(ADDITIONAL_DIRS),
-                    local_terminal=local_terminal,
+                    sandbox_executable=self._executable if self._sandbox_mode == "workspace" else None,
                 )
             try:
-                async with bridge as (approval_env, scratch):
+                async with bridge as approval_env:
                     output = await self._invoke(
                         turn, workspace, prompt, resume_id,
                         reasoning_effort="none" if effort == "off" else effort,
                         approval_env=approval_env, platform=platform,
-                        scratch=None if local_terminal else scratch,
                     )
             except OSError:
                 raise RuntimeError("Could not open the Codex approval socket.") from None

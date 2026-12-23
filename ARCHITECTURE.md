@@ -79,7 +79,7 @@ AgentDB methods). Every backend implements it:
 | Runner | Backend | Permission gate |
 |---|---|---|
 | `claude.py` | Claude Agent SDK (spawns the local `claude` CLI) | SDK `can_use_tool` callback |
-| `codex.py` | Local Codex CLI (`codex exec --json`) | Managed native shell and patch hook |
+| `codex.py` | Local Codex CLI (`codex exec --json`) | AgentGate terminal bridge |
 | `deepinfra.py` | DeepInfra (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `fireworks.py` | Fireworks (`AsyncOpenAI` + `base_url`) | tool-call loop, before execution |
 | `local.py` | Ollama / MLX / llama.cpp (raw `httpx`) | tool-call loop, before execution |
@@ -94,12 +94,12 @@ Codex reads the prompt from stdin and returns the final agent message and
 conversation ID as JSON events. AgentGate tags the ID in its session registry
 and passes it back to Codex on resume. Codex stores the transcript and handles
 its own conversation history. The directory MCP server exposes
-`lookup_directory`. In local mode (the default) it also relays terminal
-requests to AgentGate over an authenticated turn-scoped socket. AgentGate
-validates each command, applies the chat approval flow in `core/approvals.py`,
-and runs approved commands with the bot's OS permissions. In explicit workspace
-mode, Codex uses a network-disabled sandbox and a managed `PreToolUse` hook
-to relay native shell and patch approvals.
+`lookup_directory` and relays terminal requests over an authenticated
+turn-scoped socket. Both modes restrict native tools. AgentGate validates
+commands and edits and applies chat approvals in `core/approvals.py`.
+Local commands run with the bot's OS permissions. Workspace commands run
+through `codex sandbox` with the shared filesystem profile, disabled network
+and a temporary CLI home. The launcher receives no approval credentials.
 
 ### DeepInfra execution evidence
 

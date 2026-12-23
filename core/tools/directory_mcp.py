@@ -116,7 +116,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session_base")
     parser.add_argument("directories", nargs="+", type=Path)
-    parser.add_argument("--local-terminal", action="store_true")
+    # Running bots may still launch a new helper with the previous flag.
+    parser.add_argument("--terminal", "--local-terminal", action="store_true")
     parser.add_argument("--ask-user", action="store_true")
     args = parser.parse_args()
     store = SessionStore(args.session_base)
@@ -128,10 +129,10 @@ def main() -> None:
         """Find a known folder and inspect its Git checkout and active branch."""
         return lookup_directory(name, store, roots)
 
-    if args.local_terminal:
+    if args.terminal:
         @server.tool()
         async def run_terminal(command: str, cwd: str | None = None) -> dict:
-            """Run an approved shell command on the AgentGate host. Pass an absolute working directory for a project."""
+            """Run an approved shell command through AgentGate. Pass an absolute working directory for a project."""
             return await request_terminal(command, cwd if cwd is not None else str(args.directories[0]))
 
     if args.ask_user:
