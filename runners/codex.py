@@ -192,6 +192,11 @@ class CodexRunner:
             output, diagnostics = io.result()
             if process.returncode:
                 # Codex diagnostics can contain private paths and provider data.
+                if b"required MCP servers failed to initialize: agentgate_directories:" in diagnostics:
+                    raise RuntimeError(
+                        "Codex could not start the AgentGate tool server. "
+                        "Restart AgentGate after updates and check its Python dependencies."
+                    )
                 if b"failed to load AGENTS.md instructions" in diagnostics:
                     raise RuntimeError("Codex could not load project instructions for this session workspace.")
                 raise RuntimeError(

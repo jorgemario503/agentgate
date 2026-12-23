@@ -60,6 +60,9 @@ if (
 if prompt == "fail-project-instructions":
     print("failed to load AGENTS.md instructions: private workspace path", file=sys.stderr)
     sys.exit(1)
+if prompt == "fail-mcp":
+    print("required MCP servers failed to initialize: agentgate_directories: private details", file=sys.stderr)
+    sys.exit(1)
 if prompt == "fail":
     print("private upstream error", file=sys.stderr)
     sys.exit(5)
@@ -222,6 +225,9 @@ def test_codex_errors_stay_in_the_runner_boundary(fake_codex):
             await runner.run_prompt("chat", workspace, "fail", None, None)
         assert "private upstream error" not in str(exc.value)
 
+        with pytest.raises(RuntimeError, match="AgentGate tool server") as exc:
+            await runner.run_prompt("chat", workspace, "fail-mcp", None, None)
+        assert "private details" not in str(exc.value)
         with pytest.raises(RuntimeError, match="could not load project instructions") as exc:
             await runner.run_prompt("chat", workspace, "fail-project-instructions", None, None)
         assert "private workspace path" not in str(exc.value)
@@ -606,19 +612,23 @@ def test_codex_mcp_question_waits_for_this_threads_answer(fake_codex, monkeypatc
     asyncio.run(scenario())
 
 
-def test_codex_directory_mcp_lists_only_lookup_directory(tmp_path):
+@pytest.mark.parametrize("flags,expected", [
+    ([], ["lookup_directory"]),
+    (["--local-terminal", "--ask-user"], ["lookup_directory", "run_terminal", "ask_user"]),
+])
+def test_codex_directory_mcp_exposes_requested_tools(tmp_path, flags, expected):
     from mcp import ClientSession, StdioServerParameters
     from mcp.client.stdio import stdio_client
 
     async def scenario():
         params = StdioServerParameters(
             command=sys.executable,
-            args=["-m", "core.tools.directory_mcp", str(tmp_path / "sessions"), str(tmp_path)],
+            args=["-m", "core.tools.directory_mcp", str(tmp_path / "sessions"), str(tmp_path), *flags],
             env={"AGENTGATE_CODEX_APPROVAL_SOCKET": "/unused"},
         )
         async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as client:
             await client.initialize()
             result = await client.list_tools()
-            assert [tool.name for tool in result.tools] == ["lookup_directory"]
+            assert [tool.name for tool in result.tools] == expected
 
     asyncio.run(scenario())

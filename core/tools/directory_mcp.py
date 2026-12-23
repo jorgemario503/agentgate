@@ -116,7 +116,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("session_base")
     parser.add_argument("directories", nargs="+", type=Path)
-    parser.add_argument("--terminal", action="store_true")
+    # Running bots may still launch a new helper with the previous flag.
+    parser.add_argument("--terminal", "--local-terminal", action="store_true")
     parser.add_argument("--ask-user", action="store_true")
     args = parser.parse_args()
     store = SessionStore(args.session_base)
