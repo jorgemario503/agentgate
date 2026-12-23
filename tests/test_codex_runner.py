@@ -483,7 +483,7 @@ def test_codex_workspace_shell_waits_for_chat_and_checks_policy_with_autoapprova
 
 
 @pytest.mark.parametrize("mode", [None, "", "local"])
-def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_codex, monkeypatch, mode):
+def test_codex_host_terminal_runs_approved_commands_in_existing_checkout(fake_codex, monkeypatch, mode):
     async def scenario():
         root = fake_codex.parent.resolve()
         workspace = root / "workspace"
@@ -492,7 +492,7 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
         project = root / "project"
         project.mkdir()
         subprocess.run(["git", "init", "-q", str(project)], check=True)
-        monkeypatch.setattr("runners.codex.ADDITIONAL_DIRS", [str(project)])
+        monkeypatch.setattr("runners.codex.ADDITIONAL_DIRS", [str(project)] if mode == "local" else [])
         if mode is None:
             monkeypatch.delenv("SANDBOX_MODE", raising=False)
         else:
@@ -562,7 +562,10 @@ def test_codex_local_terminal_runs_approved_commands_in_existing_checkout(fake_c
             assert result["output"] == "verified"
             assert posted.empty()
             assert "command policy" in (await invoke("generated blocked command"))["error"]
-            assert "outside the session workspace" in (await invoke("pwd", root))["error"]
+            if mode == "local":
+                assert "outside the session workspace" in (await invoke("pwd", root))["error"]
+            else:
+                assert (await invoke("pwd", root))["output"].strip() == str(root)
             turn = asyncio.create_task(invoke("printf '%s' \"$$\" > shell.pid; sleep 20"))
             async with asyncio.timeout(10):
                 while not (project / "shell.pid").is_file() or not (project / "shell.pid").stat().st_size:

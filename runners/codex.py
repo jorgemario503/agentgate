@@ -62,7 +62,7 @@ class CodexRunner:
     name = "codex"
 
     def __init__(self, model: str | None = None):
-        self._sandbox_mode = sandbox_mode_for(self.name) or "local"
+        self._sandbox_mode = sandbox_mode_for(self.name)
         executable = shutil.which("codex")
         if executable is None:
             raise RuntimeError("Codex CLI is required. Install codex and put it on PATH.")
@@ -242,6 +242,7 @@ class CodexRunner:
                 bridge = approval_bridge(
                     thread_id, workspace, platform, post_fn,
                     additional_dirs=tuple(ADDITIONAL_DIRS),
+                    restrict_cwd=self._sandbox_mode is not None,
                     sandbox_executable=self._executable if self._sandbox_mode == "workspace" else None,
                 )
             try:
